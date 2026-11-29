@@ -58,6 +58,25 @@ statusline input 不带 `maxOutputTokens`，默认按 20000 上限算。
 - **Provider 解析（`resolveStatusLineProvider`）**：按 `clientId`（`antigravity` → `agy`，其余 → `claude-code`）按「客户端显式绑定 → 兼容的默认 Provider → 第一个兼容 Provider」解析，不会把不兼容的默认 Provider（例如 `codex-subscription`）误用于 `agy` / `claude-code` 去发无效网络请求。
 - **网络预算（`STATUSLINE_QUOTA_TIMEOUT_MS = 2500`）**：`QuotaSegment` 调用 `getOfficialQuota(provider, { timeoutMs: 2500, skipCodexRpc: true })`，保证单次 statusline 刷新在最坏情况下也远早于宿主 5 秒强杀上限完成并落盘缓存，避免连续超时弹窗。
 
+## 命令生成（Windows cmd /C 兼容）
+
+`statusLine.command` 由 `buildStatusLineCommand()` 生成，同时写入 Claude Code 与
+Antigravity（`~/.gemini/antigravity-cli/settings.json`）的 `settings.json`。
+antigravity-cli 用 Go `exec.Command("cmd", "/C", command)` 执行：Go 把整个命令
+字符串包进一对双引号，内部 `"` 转义成 `\"`。cmd.exe 的引号解析把 `\"` 当字面量，
+于是套了双引号的路径会被当成命令名报 `is not recognized`；另外 cmd 执行批处理
+路径要求反斜杠，正斜杠同样失败。
+
+因此 Windows 下生成的命令一律**不套双引号**、路径用反斜杠；路径含空格或 cmd
+元字符（`& | < > ^ % ! "`）时逐字符加 `^` 转义，例如
+`C:\Users\First^ Last\.tako\bin\tako.cmd statusline`。POSIX 仍保持
+`"<path>" statusline` 不变。
+
+重新执行配置时，旧的坏值（`"C:/Users/.../tako.cmd" statusline`）经
+`isTakoStatusLineCommand` 规范化比较（剥引号、去 `^`、统一分隔符、忽略大小写）
+仍判为 Tako 自有配置，会被平滑覆盖成修复后的写法；不指向 tako bin 的用户自定义
+statusLine 不受影响。
+
 ## 依赖
 
 - `src/models/` - models.dev / bundled 模型目录
@@ -67,3 +86,4 @@ statusline input 不带 `maxOutputTokens`，默认按 20000 上限算。
 
 - `tests/unit.statusline-context.test.ts` - 窗口优先级、压缩阈值、剩余百分比
 - `tests/unit.agy-statusline.test.ts` - Antigravity 字段解析、兼容 provider 解析与配额超时防强杀回归
+- `tests/unit.statusline-command.test.ts` - Windows 命令生成（无空格 / 含空格 / cmd 元字符）、POSIX 零回归、旧坏值覆盖

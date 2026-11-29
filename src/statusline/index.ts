@@ -10,6 +10,7 @@ import { StatusLineRenderer } from "./renderer";
 
 export {
   buildStatusLineCommand,
+  toCommandPath,
   buildAgyStatusLineConfig,
   hasCustomNonTakoStatusLine,
   isTakoStatusLineCommand,
