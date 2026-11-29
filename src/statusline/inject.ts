@@ -94,26 +94,59 @@ function getTakoExecutablePath(): string {
 }
 
 /**
- * 将路径转换为命令行友好格式（Windows 需要处理反斜杠）
+ * cmd.exe 元字符。statusLine.command 最终由 antigravity-cli 用 Go
+ * exec.Command("cmd", "/C", command) 执行：Go 会把整个命令字符串包进一对
+ * 双引号（内部 " 转义成 \"）再交给 CreateProcess。cmd 的引号解析把 \" 当成
+ * 字面量反斜杠加引号，于是套了双引号的路径（"C:\...\tako.cmd"）会被当成
+ * 字面命令名报 "is not recognized"。
+ *
+ * 因此 Windows 下一律不套双引号，改用 cmd 转义：路径用反斜杠（cmd 不认
+ * 正斜杠分隔的带参批处理路径），空格与 cmd 元字符前加 ^。
+ * 实测（Windows 10, cmd /C，含 Go 风格外层引号包裹）：
+ *   C:\Users\dfy\.tako\bin\tako.cmd statusline            → exit 0
+ *   C:\Users\First^ Last\.tako\bin\tako.cmd statusline    → exit 0
+ *   C:\Users\a^&b\.tako\bin\tako.cmd statusline           → exit 0
+ *   "C:/Users/dfy/.tako/bin/tako.cmd" statusline          → exit 1（\"字面量）
+ *   "C:\Users\a&b\.tako\bin\tako.cmd" statusline          → exit 1（& 断开命令）
  */
-function toCommandPath(filePath: string): string {
-  if (isWindows) {
-    return filePath.replace(/\\/g, "/");
+const CMD_META = /[&|<>^%!"]/;
+
+/**
+ * 将路径转换为可嵌入 cmd /C 命令行的形式。
+ * Windows：反斜杠分隔，且不带引号（见 CMD_META 注释的实测依据）；
+ * 空格与 cmd 元字符逐字符加 ^ 转义。
+ * platform 参数仅供测试注入；生产调用走 process.platform。
+ */
+export function toCommandPath(filePath: string, platform: string = process.platform): string {
+  if (platform === "win32") {
+    return filePath
+      .replace(/\//g, "\\")
+      .split("")
+      .map((ch) => (ch === " " || CMD_META.test(ch) ? `^${ch}` : ch))
+      .join("");
   }
   return filePath;
 }
 
 /**
- * 构建 statusline 命令（dev 模式需要 bun 前缀）
+ * 构建 statusline 命令（dev 模式需要 bun 前缀）。
+ * exePath 仅供测试注入可执行文件路径；生产调用按当前环境解析。
  */
-export function buildStatusLineCommand(): string {
-  if (process.env.VERSION === "dev") {
+export function buildStatusLineCommand(
+  exePath?: string,
+  platform: string = process.platform,
+): string {
+  if (!exePath && process.env.VERSION === "dev") {
     const entryPath = process.argv[1];
     if (entryPath) {
-      return `bun "${toCommandPath(entryPath)}" statusline`;
+      return `bun "${toCommandPath(entryPath, platform)}" statusline`;
     }
   }
-  const takoPath = toCommandPath(getTakoExecutablePath());
+  const takoPath = toCommandPath(exePath ?? getTakoExecutablePath(), platform);
+  if (platform === "win32") {
+    // 无引号 + cmd 转义，兼容 Go exec.Command("cmd","/C", ...) 的 \" 转义
+    return `${takoPath} statusline`;
+  }
   return `"${takoPath}" statusline`;
 }
 
@@ -134,12 +167,27 @@ export function buildAgyStatusLineConfig(): {
  * 或与当前环境 buildStatusLineCommand() 产物完全相等）才判定为 Tako 自有。
  * 此前用 includes("statusline") 判别会把任何提及 statusline 的用户自定义
  * 命令误当自有配置，导致注入覆盖 / 移除误删。
+ *
+ * 比较前先规范化：剥掉引号与 cmd ^ 转义、统一分隔符并忽略大小写。这样历史坏值
+ * （"C:/Users/.../tako.cmd" statusline，正斜杠 + 双引号）也能被识别为自有配置，
+ * 重新执行配置时被平滑覆盖成修复后的写法。
  */
+function normalizeStatusLineCommand(command: string): string {
+  return command
+    .trim()
+    .replace(/["']/g, "")
+    .replace(/\^/g, "")
+    .replace(/\\/g, "/")
+    .toLowerCase();
+}
+
 export function isTakoStatusLineCommand(command: unknown): boolean {
   if (typeof command !== "string") return false;
   const trimmed = command.trim();
-  if (trimmed === buildStatusLineCommand().trim()) return true;
-  return /(?:^|[\s"'/\\])tako(?:\.(?:cmd|exe|bat))?["']?\s+statusline(?:\s|$)/.test(trimmed);
+  if (normalizeStatusLineCommand(trimmed) === normalizeStatusLineCommand(buildStatusLineCommand())) {
+    return true;
+  }
+  return /(?:^|[\s"'/\\])tako(?:\.(?:cmd|exe|bat))?["']?\s+statusline(?:\s|$)/i.test(trimmed);
 }
 
 /**
@@ -268,7 +316,7 @@ export async function injectStatusLineConfig(): Promise<void> {
       ? (settings.statusLine as Record<string, unknown>).command
       : null;
 
-  if (isTakoStatusLineCommand(currentCommand)) {
+  if (currentCommand === takoStatusLine.command) {
     return;
   }
 
