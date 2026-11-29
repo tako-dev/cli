@@ -115,9 +115,10 @@ const CMD_META = /[&|<>^%!"]/;
  * 将路径转换为可嵌入 cmd /C 命令行的形式。
  * Windows：反斜杠分隔，且不带引号（见 CMD_META 注释的实测依据）；
  * 空格与 cmd 元字符逐字符加 ^ 转义。
+ * platform 参数仅供测试注入；生产调用走 process.platform。
  */
-export function toCommandPath(filePath: string): string {
-  if (isWindows) {
+export function toCommandPath(filePath: string, platform: string = process.platform): string {
+  if (platform === "win32") {
     return filePath
       .replace(/\//g, "\\")
       .split("")
@@ -128,17 +129,21 @@ export function toCommandPath(filePath: string): string {
 }
 
 /**
- * 构建 statusline 命令（dev 模式需要 bun 前缀）
+ * 构建 statusline 命令（dev 模式需要 bun 前缀）。
+ * exePath 仅供测试注入可执行文件路径；生产调用按当前环境解析。
  */
-export function buildStatusLineCommand(): string {
-  if (process.env.VERSION === "dev") {
+export function buildStatusLineCommand(
+  exePath?: string,
+  platform: string = process.platform,
+): string {
+  if (!exePath && process.env.VERSION === "dev") {
     const entryPath = process.argv[1];
     if (entryPath) {
-      return `bun "${toCommandPath(entryPath)}" statusline`;
+      return `bun "${toCommandPath(entryPath, platform)}" statusline`;
     }
   }
-  const takoPath = toCommandPath(getTakoExecutablePath());
-  if (isWindows) {
+  const takoPath = toCommandPath(exePath ?? getTakoExecutablePath(), platform);
+  if (platform === "win32") {
     // 无引号 + cmd 转义，兼容 Go exec.Command("cmd","/C", ...) 的 \" 转义
     return `${takoPath} statusline`;
   }
