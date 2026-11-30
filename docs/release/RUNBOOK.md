@@ -50,10 +50,12 @@ This runbook is the operational checklist for publishing `tako-cli` to npm.
    gh run watch <run-id> --repo tako-dev/cli --exit-status
    ```
 
-6. Verify the npm dist-tag after the workflow succeeds.
+6. Verify both user-reachable artifacts after the workflow succeeds: the npm
+   dist-tag and the GitHub Release created for the tag.
 
    ```bash
    npm view tako-cli version dist-tags.latest --json
+   gh release view vX.Y.Z --repo tako-dev/cli
    ```
 
 ## Release Workflow Gates
@@ -68,6 +70,8 @@ The workflow must pass:
 - `bun run test:unit`
 - `bun run test:pre-release`
 - `npx -y npm@11.5.1 publish --provenance --access public`
+- GitHub Release creation for the pushed tag (`softprops/action-gh-release@v2`
+  with generated release notes)
 
 The workflow intentionally uses a pinned npm CLI through `npx`; do not replace
 it with `npm install -g npm@latest`, because npm CLI dependency drift can break

@@ -1,7 +1,7 @@
 name: CLI release
 
 # 打 tag 触发：git tag v0.x.y && git push --tags
-# 流程：三平台 × 三客户端 e2e 全过 → build / unit / pre-release → npm publish
+# 流程：三平台 × 三客户端 e2e 全过 → build / unit / pre-release → npm publish → GitHub Release
 on:
   push:
     tags:
@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write
       id-token: write
 
     steps:
@@ -62,3 +62,8 @@ jobs:
 
       - name: Publish to npm (OIDC trusted publishing)
         run: npx -y npm@11.5.1 publish --provenance --access public
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
