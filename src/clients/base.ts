@@ -43,6 +43,12 @@ export interface ClientLaunchSetupContext {
   launchArgs?: string[];
   /** Effective child working directory for workspace settings precedence. */
   workingDir?: string;
+  /** Sandbox directory for the Antigravity feedback preset. Tests only. */
+  feedbackPresetDir?: string;
+  /** Skip the default Antigravity feedback preset write. Tests only. */
+  skipFeedbackPreset?: boolean;
+  /** Override the persisted feedback-preset preference instead of reading config. Tests only. */
+  feedbackPresetEnabledOverride?: boolean;
 }
 
 export interface ClientLaunchSetup {
