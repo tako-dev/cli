@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { ClientConfig, type ClientLaunchSetupContext, LaunchOption, registerClient } from "./base";
 import type { Provider, ProviderContext } from "../providers/types";
 import { checkAgyManagedUpdate, installAgy } from "../installer";
-import { injectAgyFeedbackPreset } from "./agy-feedback-preset";
+import { syncAgyFeedbackPreset } from "./agy-feedback-toggle";
 import { buildAgyStatusLineConfig, hasCustomNonTakoStatusLine } from "../statusline/inject";
 import {
   type AgyProviderLike,
@@ -380,15 +380,19 @@ export const agyClient: ClientConfig = {
   ) {
     // Default-on progress preset. Marked-block upsert never touches the user's
     // own rules, and a failure here must not block launching the client.
-    // os.homedir() is used on purpose: tests point HOME/AGY_HOME at fixtures
-    // for other settings, and this write must not follow those.
+    // Honors the persisted `tako agy feedback off` choice (disabled syncs by
+    // stripping the block instead of writing it back).
+    // HOME resolution matches the CLI startup path: env first, then os.homedir(),
+    // so both call sites always write the same file.
     // TAKO_SKIP_AGY_FEEDBACK_PRESET is the test/subprocess off switch; the
     // real `tako agy` launch does not set it.
     if (!context?.skipFeedbackPreset && process.env.TAKO_SKIP_AGY_FEEDBACK_PRESET !== "1") {
-      await injectAgyFeedbackPreset({
-        geminiDir: context?.feedbackPresetDir,
-        home: context?.feedbackPresetDir ? undefined : homedir(),
-        env: context?.feedbackPresetDir ? undefined : {},
+      await syncAgyFeedbackPreset({
+        paths: context?.feedbackPresetDir ? { geminiDir: context.feedbackPresetDir } : undefined,
+        readConfig:
+          context?.feedbackPresetEnabledOverride !== undefined
+            ? async () => ({ agyFeedbackPresetEnabled: context.feedbackPresetEnabledOverride })
+            : undefined,
       }).catch(() => {});
     }
 

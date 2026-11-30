@@ -9,7 +9,7 @@ import { t } from "./i18n";
 import { track, identify, shutdown } from "./analytics";
 import { statusLineCommand, injectStatusLineConfig, injectAgyStatusLineConfig } from "./statusline";
 import { runTakoMcpServer, injectAgyMcpConfig } from "./mcp";
-import { injectAgyFeedbackPreset } from "./clients/agy-feedback-preset";
+import { syncAgyFeedbackPreset, runAgyFeedbackCommand } from "./clients/agy-feedback-toggle";
 import { selectProviderForClient } from "./ui/providers";
 import { buildPassthroughArgs } from "./quick-launch-args";
 import { loadCatalog, refreshCatalog } from "./models";
@@ -109,6 +109,7 @@ ${t("cli.shortcutAgy")}
 Commands:
   tako update                  Update Tako CLI to the latest version
   tako update agy [--check]    Independently check/update Antigravity (agy) via Tako managed channel
+  tako agy feedback [on|off]   Toggle the Antigravity progress preset in ~/.gemini/GEMINI.md (persistent)
   tako install <client>        Install AI coding tool
   tako quota                   Print Tako quota as JSON
   tako agent [--model X]       Start agent mode
@@ -227,7 +228,7 @@ async function quickLaunch(
   if (clientId === "agy") {
     await injectAgyStatusLineConfig().catch(() => {});
     if (process.env.TAKO_SKIP_AGY_FEEDBACK_PRESET !== "1") {
-      await injectAgyFeedbackPreset().catch(() => {});
+      await syncAgyFeedbackPreset().catch(() => {});
     }
     if (providerContext.type === "tako") {
       await injectAgyMcpConfig().catch(() => {});
@@ -291,6 +292,14 @@ export async function runCli(main: UiMain): Promise<void> {
       return;
     }
     await runUpdateCommand();
+    return;
+  }
+
+  // agy feedback 命令：tako agy feedback [on|off|status]
+  // 持久化用户开关，必须先于 `tako agy` 快捷启动拦截。
+  if ((args[0] === "agy" || args[0] === "antigravity") && args[1] === "feedback") {
+    const code = await runAgyFeedbackCommand(args.slice(2));
+    if (code !== 0) process.exit(code);
     return;
   }
 
@@ -371,7 +380,7 @@ export async function runCli(main: UiMain): Promise<void> {
   injectStatusLineConfig().catch(() => {});
   injectAgyMcpConfig().catch(() => {});
   if (process.env.TAKO_SKIP_AGY_FEEDBACK_PRESET !== "1") {
-    injectAgyFeedbackPreset().catch(() => {});
+    syncAgyFeedbackPreset().catch(() => {});
   }
 
   // 模型目录：先同步加载本地缓存，再后台刷新最新（不阻塞主程序）

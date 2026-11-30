@@ -47,6 +47,8 @@ export interface ClientLaunchSetupContext {
   feedbackPresetDir?: string;
   /** Skip the default Antigravity feedback preset write. Tests only. */
   skipFeedbackPreset?: boolean;
+  /** Override the persisted feedback-preset preference instead of reading config. Tests only. */
+  feedbackPresetEnabledOverride?: boolean;
 }
 
 export interface ClientLaunchSetup {
