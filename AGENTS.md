@@ -34,12 +34,16 @@ Normal release flow:
    gh run watch <run-id> --repo tako-dev/cli --exit-status
    ```
 
-5. Only call the release complete after both checks pass:
+5. Only call the release complete after all three checks pass:
 
    ```bash
    gh run view <run-id> --repo tako-dev/cli --json status,conclusion
    npm view tako-cli version dist-tags.latest --registry=https://registry.npmjs.org/ --json
+   gh release view vX.Y.Z --repo tako-dev/cli
    ```
 
 The actual npm publish happens in GitHub Actions with OIDC trusted publishing.
+The workflow also creates a GitHub Release for every pushed `v*` tag with
+generated release notes; every released version must be visible both in the
+npm registry and on the GitHub Releases page.
 See `docs/release/RUNBOOK.md` for the full runbook and recovery steps.
