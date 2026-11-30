@@ -387,9 +387,9 @@ describe("Antigravity session-only --settings & workspace trust", () => {
     const provider = { type: "tako" as const, baseUrl: "https://tako.example.test", apiKey: "cr_1" };
 
     // Non-launch (e.g. provider switch) -> undefined
-    expect(await agyClient.setupConfigFiles?.(provider, ["skip-permissions"])).toBeUndefined();
+    expect(await agyClient.setupConfigFiles?.(provider, ["skip-permissions"], { skipFeedbackPreset: true })).toBeUndefined();
     expect(
-      await agyClient.setupConfigFiles?.(provider, ["skip-permissions"], { forLaunch: false, workingDir: workDir }),
+      await agyClient.setupConfigFiles?.(provider, ["skip-permissions"], { forLaunch: false, workingDir: workDir, skipFeedbackPreset: true }),
     ).toBeUndefined();
 
     // Launch without skip-permissions (e.g. unchecked or --no-skip-permissions) -> undefined (pure argv)
@@ -398,6 +398,7 @@ describe("Antigravity session-only --settings & workspace trust", () => {
         forLaunch: true,
         launchArgs: ["--model", "claude-opus-4-6"],
         workingDir: workDir,
+        skipFeedbackPreset: true,
       }),
     ).toBeUndefined();
     expect(
@@ -405,6 +406,7 @@ describe("Antigravity session-only --settings & workspace trust", () => {
         forLaunch: true,
         launchArgs: ["-p", "hi"],
         workingDir: workDir,
+        skipFeedbackPreset: true,
       }),
     ).toBeUndefined();
 
@@ -414,6 +416,7 @@ describe("Antigravity session-only --settings & workspace trust", () => {
         forLaunch: true,
         launchArgs: [AGY_SKIP_PERMISSIONS_FLAG, "--settings", '{"toolPermission":"ask"}'],
         workingDir: workDir,
+        skipFeedbackPreset: true,
       }),
     ).toBeUndefined();
     expect(
@@ -421,6 +424,7 @@ describe("Antigravity session-only --settings & workspace trust", () => {
         forLaunch: true,
         launchArgs: [AGY_SKIP_PERMISSIONS_FLAG, '--settings={"toolPermission":"ask"}'],
         workingDir: workDir,
+        skipFeedbackPreset: true,
       }),
     ).toBeUndefined();
 
@@ -429,6 +433,7 @@ describe("Antigravity session-only --settings & workspace trust", () => {
       forLaunch: true,
       launchArgs: [AGY_SKIP_PERMISSIONS_FLAG],
       workingDir: workDir,
+      skipFeedbackPreset: true,
     });
     // --settings 值是会话临时文件路径（不是内联 JSON）：内联 JSON 的引号会被
     // Windows PowerShell 5.1 handoff 拆碎，agy 严格校验即拒启动。
@@ -448,6 +453,7 @@ describe("Antigravity session-only --settings & workspace trust", () => {
       forLaunch: true,
       launchArgs: [],
       workingDir: workDir,
+      skipFeedbackPreset: true,
     });
     const selectedPath = fromSelected?.args?.[1] ?? "";
     expect(fromSelected?.args?.[0]).toBe("--settings");
@@ -587,6 +593,7 @@ describe("Quick-launch --no-skip-permissions, --yolo, LauncherChrome flag visibi
           projectPath: tmp,
           args: ["--dangerously-skip-permissions", "--version"],
           providerContext: { type: "tako", baseUrl: "https://tako.example.test", apiKey: "cr_1" },
+          skipFeedbackPreset: true,
         });
         expect(logs).toContain("正在启动 Antigravity (agy) (--dangerously-skip-permissions)...");
 
@@ -595,6 +602,7 @@ describe("Quick-launch --no-skip-permissions, --yolo, LauncherChrome flag visibi
           projectPath: tmp,
           args: ["--version"],
           providerContext: { type: "tako", baseUrl: "https://tako.example.test", apiKey: "cr_1" },
+          skipFeedbackPreset: true,
         });
         expect(logs).toContain("正在启动 Antigravity (agy)...");
       }

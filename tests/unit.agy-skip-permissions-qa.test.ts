@@ -387,6 +387,7 @@ describe("SKIP-02: agy default --dangerously-skip-permissions & session-scoped -
       forLaunch: true,
       launchArgs: ["--dangerously-skip-permissions"],
       workingDir: tmpWorkDir,
+      skipFeedbackPreset: true,
     });
     expect(byArgs).toBeDefined();
     expect(byArgs?.args?.[0]).toBe("--settings");
@@ -410,6 +411,7 @@ describe("SKIP-02: agy default --dangerously-skip-permissions & session-scoped -
       forLaunch: true,
       launchArgs: [],
       workingDir: tmpWorkDir,
+      skipFeedbackPreset: true,
     });
     expect(byOptionId).toBeDefined();
     expect(byOptionId?.args?.[0]).toBe("--settings");
@@ -426,6 +428,7 @@ describe("SKIP-02: agy default --dangerously-skip-permissions & session-scoped -
       forLaunch: true,
       launchArgs: [],
       workingDir: tmpWorkDir,
+      skipFeedbackPreset: true,
     });
     expect(withoutSkip).toBeUndefined();
 
@@ -433,6 +436,7 @@ describe("SKIP-02: agy default --dangerously-skip-permissions & session-scoped -
       forLaunch: true,
       launchArgs: ["--model", "claude-opus-4-6"],
       workingDir: tmpWorkDir,
+      skipFeedbackPreset: true,
     });
     expect(modelOnly).toBeUndefined();
 
@@ -441,6 +445,7 @@ describe("SKIP-02: agy default --dangerously-skip-permissions & session-scoped -
       forLaunch: true,
       launchArgs: ["--dangerously-skip-permissions", "--settings", '{"toolPermission":"strict"}'],
       workingDir: tmpWorkDir,
+      skipFeedbackPreset: true,
     });
     expect(explicitSeparate).toBeUndefined();
 
@@ -448,17 +453,21 @@ describe("SKIP-02: agy default --dangerously-skip-permissions & session-scoped -
       forLaunch: true,
       launchArgs: ["--dangerously-skip-permissions", '--settings={"toolPermission":"strict"}'],
       workingDir: tmpWorkDir,
+      skipFeedbackPreset: true,
     });
     expect(explicitEquals).toBeUndefined();
 
     // 4. Non-launch scenario (provider switch config sync without forLaunch: true) -> undefined
-    const nonLaunchNoCtx = await agyClient.setupConfigFiles!(providerCtx, ["skip-permissions"]);
+    const nonLaunchNoCtx = await agyClient.setupConfigFiles!(providerCtx, ["skip-permissions"], {
+      skipFeedbackPreset: true,
+    });
     expect(nonLaunchNoCtx).toBeUndefined();
 
     const nonLaunchFalse = await agyClient.setupConfigFiles!(providerCtx, ["skip-permissions"], {
       forLaunch: false,
       launchArgs: ["--dangerously-skip-permissions"],
       workingDir: tmpWorkDir,
+      skipFeedbackPreset: true,
     });
     expect(nonLaunchFalse).toBeUndefined();
   });
@@ -558,6 +567,7 @@ describe("SKIP-03: Quick launch tako agy / tako --agy args & real subprocess E2E
       const result = await launchClientUnified(agyClient, {
         args: ["--dangerously-skip-permissions"],
         projectPath: ${JSON.stringify(tmpWorkDir)},
+        skipFeedbackPreset: true,
         providerContext: {
           type: "custom",
           apiKey: "sk-test-e2e",

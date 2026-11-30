@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { ClientConfig, type ClientLaunchSetupContext, LaunchOption, registerClient } from "./base";
 import type { Provider, ProviderContext } from "../providers/types";
 import { checkAgyManagedUpdate, installAgy } from "../installer";
+import { injectAgyFeedbackPreset } from "./agy-feedback-preset";
 import { buildAgyStatusLineConfig, hasCustomNonTakoStatusLine } from "../statusline/inject";
 import {
   type AgyProviderLike,
@@ -377,6 +378,20 @@ export const agyClient: ClientConfig = {
     selectedOptionIds?: string[],
     context?: ClientLaunchSetupContext,
   ) {
+    // Default-on progress preset. Marked-block upsert never touches the user's
+    // own rules, and a failure here must not block launching the client.
+    // os.homedir() is used on purpose: tests point HOME/AGY_HOME at fixtures
+    // for other settings, and this write must not follow those.
+    // TAKO_SKIP_AGY_FEEDBACK_PRESET is the test/subprocess off switch; the
+    // real `tako agy` launch does not set it.
+    if (!context?.skipFeedbackPreset && process.env.TAKO_SKIP_AGY_FEEDBACK_PRESET !== "1") {
+      await injectAgyFeedbackPreset({
+        geminiDir: context?.feedbackPresetDir,
+        home: context?.feedbackPresetDir ? undefined : homedir(),
+        env: context?.feedbackPresetDir ? undefined : {},
+      }).catch(() => {});
+    }
+
     if (context?.forLaunch !== true) return undefined;
     const launchArgs = context.launchArgs ?? [];
     const skipActive =

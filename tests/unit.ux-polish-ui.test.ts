@@ -198,6 +198,7 @@ describe("isClientInstalledFast & UX Polish UI / CLI contracts", () => {
         ...process.env,
         TAKO_HOME: takoHome,
         TAKO_DEV: "1",
+        TAKO_SKIP_AGY_FEEDBACK_PRESET: "1",
         AGY_PATH: mockAgy,
       },
     });

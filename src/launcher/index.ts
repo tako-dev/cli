@@ -45,6 +45,8 @@ export interface LaunchOptions {
    * 外层 wrapper 才会执行 handoff）。
    */
   relaunchTakoOnWindows?: boolean;
+  /** Test-only: do not write the Antigravity feedback preset during setup. */
+  skipFeedbackPreset?: boolean;
 }
 
 export interface LaunchResult {
@@ -213,7 +215,7 @@ export async function launchClientUnified(
       const setupResult = await installClient.setupConfigFiles(
         providerContext,
         options?.selectedOptionIds,
-        { forLaunch: true, launchEnvVars, launchArgs: effectiveArgs, workingDir },
+        { forLaunch: true, launchEnvVars, launchArgs: effectiveArgs, workingDir, skipFeedbackPreset: options?.skipFeedbackPreset },
       );
       if (setupResult && typeof setupResult === "object") {
         setupLaunchArgs = setupResult.args ?? [];
