@@ -28,9 +28,10 @@ const DEFAULT_FALLBACK_MODELS = [
   "gemini-3.5-flash-lite",
 ] as const;
 const DEFAULT_FALLBACK_CSV = [
-  "gemini-4-hydrogen",
-  "gemini-3.1-pro-high",
-  "gemini-3.1-pro-low",
+  "gemini-4-hydrogen-high",
+  "gemini-4-hydrogen-medium",
+  "gemini-4-hydrogen-low",
+  "gemini-3.1-pro-preview",
   "gemini-3.8-flash-high",
   "gemini-3.8-flash-medium",
   "gemini-3.8-flash-low",
@@ -38,12 +39,6 @@ const DEFAULT_FALLBACK_CSV = [
 ].join(",");
 
 const AGY_ALLOWED_MODELS = [
-  "claude-opus-4-6",
-  "claude-sonnet-4-6",
-  "claude-opus-5-5",
-  "claude-sonnet-5-5",
-  "claude-haiku-4-5",
-  "claude-opus-4-6-thinking",
   "gemini-3.8-flash",
   "gemini-3.8-flash-medium",
   "gemini-3.5-flash-lite",
@@ -51,6 +46,20 @@ const AGY_ALLOWED_MODELS = [
   "gemini-4-argon",
   "gpt-oss-120b",
   "gpt-oss-120b-medium",
+] as const;
+
+// Claude family matches the shape allowlist but is unusable in agy end-to-end
+// (upstream rejects agy's genai tool schema with 400); hydrogen-sonar returns
+// moderation JSON rather than chat. Filtered everywhere since 2026-12-02.
+const AGY_UNHEALTHY_MODELS = [
+  "claude-opus-4-6",
+  "claude-sonnet-4-6",
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "claude-haiku-4-5",
+  "claude-opus-4-6-thinking",
+  "gemini-4-hydrogen-sonar",
+  "gemini-4-hydrogen-sonar-high",
 ] as const;
 
 const AGY_REJECTED_MODELS = [
@@ -167,9 +176,19 @@ describe("AGY-CACHE-01 (AC-1): isAgySupportedModelId strict allowlist", () => {
       expect(isAgySupportedModelId(`models/${id.toUpperCase()}`)).toBe(true);
     }
 
-    expect(isAgySupportedModelId("Claude-Opus-4-6")).toBe(true);
     expect(isAgySupportedModelId("models/Gemini-3.8-Flash-Medium")).toBe(true);
-    expect(isAgySupportedModelId("  models/claude-haiku-4-5  ")).toBe(true);
+  });
+
+  it("rejects the live-verified unhealthy Claude family and gemini-4-hydrogen-sonar in all casings", () => {
+    const isAgySupportedModelId = getIsAgySupportedModelId();
+
+    for (const id of AGY_UNHEALTHY_MODELS) {
+      expect(isAgySupportedModelId(id)).toBe(false);
+      expect(isAgySupportedModelId(`models/${id}`)).toBe(false);
+      expect(isAgySupportedModelId(id.toUpperCase())).toBe(false);
+    }
+    expect(isAgySupportedModelId("Claude-Opus-4-6")).toBe(false);
+    expect(isAgySupportedModelId("  models/claude-haiku-4-5  ")).toBe(false);
   });
 
   it("rejects non-Antigravity, official-only, media, open-weights, third-party vendor, and invalid IDs", () => {
@@ -374,19 +393,17 @@ describe("AGY-CACHE-03 (AC-3): buildAgyModelOptions strict agy filtering & cold-
 
     const modelOptions = buildAgyModelOptions(provider);
     expect(modelOptions.map((o) => o.id)).toEqual([
-      "model-claude-opus-4-6",
-      "model-claude-sonnet-4-6",
       "model-gemini-3.5-flash-lite",
       "model-gemini-3.8-flash",
     ]);
     expect(modelOptions.map((o) => o.args)).toEqual([
-      ["--model", "claude-opus-4-6"],
-      ["--model", "claude-sonnet-4-6"],
       ["--model", "gemini-3.5-flash-lite"],
       ["--model", "gemini-3.8-flash"],
     ]);
 
     for (const forbidden of [
+      "model-claude-opus-4-6",
+      "model-claude-sonnet-4-6",
       "model-gemini-2.5-pro",
       "model-gemini-3-pro-image",
       "model-gemma-4-31b-it",
@@ -398,8 +415,6 @@ describe("AGY-CACHE-03 (AC-3): buildAgyModelOptions strict agy filtering & cold-
 
     const fullLaunchOptions = getClientLaunchOptions(agyClient, provider);
     expect(fullLaunchOptions.filter((o) => o.group === "model").map((o) => o.id)).toEqual([
-      "model-claude-opus-4-6",
-      "model-claude-sonnet-4-6",
       "model-gemini-3.5-flash-lite",
       "model-gemini-3.8-flash",
     ]);
@@ -422,8 +437,6 @@ describe("AGY-CACHE-03 (AC-3): buildAgyModelOptions strict agy filtering & cold-
 
     const options = buildAgyModelOptions(makeTakoProvider());
     expect(options.map((o) => o.id)).toEqual([
-      "model-claude-opus-4-6",
-      "model-claude-sonnet-4-6",
       "model-gemini-3.5-flash-lite",
       "model-gemini-3.8-flash",
     ]);
@@ -518,15 +531,19 @@ describe("AGY-CACHE-04 (AC-4): AGY_LLM_GATEWAY_MODELS & AGY_LLM_GATEWAY_TIER_* e
       expect(env.AGY_LLM_GATEWAY_URL).toBe(BASE_URL);
       expect(env.AGY_LLM_GATEWAY_API_KEY).toBe(API_KEY);
       expect(env.AGY_LLM_GATEWAY_MODELS).toBe(
-        "claude-opus-4-6,claude-sonnet-4-6,gemini-3.5-flash-lite,gemini-3.8-flash-high,gemini-3.8-flash-medium,gemini-3.8-flash-low",
+        "gemini-3.5-flash-lite,gemini-3.8-flash-high,gemini-3.8-flash-medium,gemini-3.8-flash-low",
       );
       expectValidTierEnvVars(env);
-      expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-4-6");
-      expect(["claude-sonnet-4-6", "gemini-3.8-flash"]).toContain(env.AGY_LLM_GATEWAY_TIER_FLASH!);
+      // No claude-opus/gemini-4/gemini-3.1-pro candidate in this catalog -> pro
+      // tier degrades to the first list entry; all tier values are always IDs
+      // that exist in the expanded model list (no duplicate /model rows).
+      expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-3.5-flash-lite");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
       expect(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
     }
 
-    // Also verify Gemini-4 pro-tier catalog strips models/ prefixes cleanly
+    // Also verify Gemini-4 pro-tier catalog strips models/ prefixes cleanly and
+    // dirty-cache effort variants normalize+dedupe to their base model
     writeFileSync(
       cacheFile,
       JSON.stringify({
@@ -549,11 +566,11 @@ describe("AGY-CACHE-04 (AC-4): AGY_LLM_GATEWAY_MODELS & AGY_LLM_GATEWAY_TIER_* e
     const geminiProClientVars = agyClient.getEnvVars(providerCtx);
     for (const env of [geminiProPrepared, geminiProClientVars]) {
       expect(env.AGY_LLM_GATEWAY_MODELS).toBe(
-        "gemini-4-carbon-high,claude-sonnet-4-6,gemini-3.5-flash-lite",
+        "gemini-4-carbon-high,gemini-4-carbon-medium,gemini-4-carbon-low,gemini-3.5-flash-lite",
       );
       expectValidTierEnvVars(env);
-      expect(["gemini-4-carbon-high", "claude-opus-4-6"]).toContain(env.AGY_LLM_GATEWAY_TIER_PRO!);
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("claude-sonnet-4-6");
+      expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-4-carbon-high");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-4-carbon-high");
       expect(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
     }
   });
@@ -567,8 +584,8 @@ describe("AGY-CACHE-04 (AC-4): AGY_LLM_GATEWAY_MODELS & AGY_LLM_GATEWAY_TIER_* e
     for (const env of [coldPrepared, coldClientVars]) {
       expect(env.AGY_LLM_GATEWAY_MODELS).toBe(DEFAULT_FALLBACK_CSV);
       expectValidTierEnvVars(env);
-      expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-4-hydrogen");
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash");
+      expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-4-hydrogen-high");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
       expect(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
     }
 
@@ -637,9 +654,9 @@ describe("AGY-CACHE-04 (AC-4): AGY_LLM_GATEWAY_MODELS & AGY_LLM_GATEWAY_TIER_* e
       providerCtx,
     );
     expect(emptyOverridePrepared.AGY_LLM_GATEWAY_MODELS).toBe(
-      "claude-opus-4-6,gemini-3.8-flash-high,gemini-3.8-flash-medium,gemini-3.8-flash-low",
+      "gemini-3.8-flash-high,gemini-3.8-flash-medium,gemini-3.8-flash-low",
     );
-    expect(emptyOverridePrepared.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-4-6");
+    expect(emptyOverridePrepared.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-3.8-flash-high");
     expect(emptyOverridePrepared.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-medium");
     expect(typeof emptyOverridePrepared.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("string");
     expect(emptyOverridePrepared.AGY_LLM_GATEWAY_TIER_FLASH_LITE!.length).toBeGreaterThan(0);

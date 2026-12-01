@@ -212,8 +212,8 @@ describe("Antigravity environment & gateway URL preparation", () => {
     expect(childEnv.AGY_LLM_GATEWAY_MODELS).toBe(
       expandAgyGatewayModelsWithEffort(DEFAULT_AGY_GATEWAY_MODELS).join(","),
     );
-    expect(childEnv.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-4-hydrogen");
-    expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash");
+    expect(childEnv.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-4-hydrogen-high");
+    expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
     expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
   });
 
@@ -235,7 +235,7 @@ describe("Antigravity environment & gateway URL preparation", () => {
 
     expect(childEnv.AGY_LLM_GATEWAY_MODELS).toBe("claude-opus-5-5,gemini-3.8-flash");
     expect(childEnv.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-5-5");
-    expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash");
+    expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
     expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gpt-oss-120b");
     expect(childEnv.AGY_LLM_GATEWAY_WIRE_PROTOCOL).toBe("openai");
     expect(childEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("0");
@@ -270,7 +270,7 @@ describe("Antigravity environment & gateway URL preparation", () => {
         AGY_CLI_DISABLE_AUTO_UPDATE: "1",
         AGY_LLM_GATEWAY_MODELS: "claude-sonnet-5-5,gemini-3.5-flash-lite",
         AGY_LLM_GATEWAY_TIER_PRO: "gemini-4-pro",
-        AGY_LLM_GATEWAY_TIER_FLASH: "gemini-3.8-flash",
+        AGY_LLM_GATEWAY_TIER_FLASH: "gemini-3.8-flash-high",
         AGY_LLM_GATEWAY_TIER_FLASH_LITE: "gemini-3.5-flash-lite",
       });
     } finally {
@@ -394,19 +394,11 @@ describe("Antigravity models, filtering, tier resolution & quick-launch args", (
     ]);
 
     const supported = [
-      "claude-opus-4-6",
-      "models/claude-opus-4-6",
-      "claude-sonnet-4-6",
-      "claude-opus-5-5",
-      "claude-sonnet-5-5",
-      "claude-haiku-4-5",
-      "claude-opus-4-6-thinking",
-      "claude-sonnet-4-6-high",
-      "claude-haiku-4-5-20251001",
       "gemini-3.8-flash",
       "gemini-3.8-flash-high",
       "gemini-3.5-flash-lite",
       "gemini-3.5-flash-lite-low",
+      "gemini-3.1-pro-preview",
       "gemini-4-pro",
       "gemini-4-flash-preview",
       "gpt-oss-120b",
@@ -420,6 +412,21 @@ describe("Antigravity models, filtering, tier resolution & quick-launch args", (
       "",
       "   ",
       "models/",
+      // Claude family matches the shape allowlist but is unusable in agy
+      // end-to-end (upstream rejects agy's genai tool schema with 400);
+      // filtered everywhere since 2026-12-02 verification.
+      "claude-opus-4-6",
+      "models/claude-opus-4-6",
+      "claude-sonnet-4-6",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-4-5",
+      "claude-opus-4-6-thinking",
+      "claude-sonnet-4-6-high",
+      "claude-haiku-4-5-20251001",
+      // hydrogen-sonar returns safety-moderation JSON, not chat
+      "gemini-4-hydrogen-sonar",
+      "gemini-4-hydrogen-sonar-high",
       "anthropic/claude-opus-4-6",
       "claude-opus-4.6",
       "claude-opus-4-6[1m]",
@@ -454,24 +461,27 @@ describe("Antigravity models, filtering, tier resolution & quick-launch args", (
   });
 
   it("resolves tier models with expected fallbacks in resolveAgyTierModels", () => {
+    // Tiers resolve to canonical effort variants present in the expanded model
+    // list — never bare base IDs, which agy would insert as duplicate /model rows.
     expect(resolveAgyTierModels(DEFAULT_AGY_GATEWAY_MODELS)).toEqual({
-      pro: "gemini-4-hydrogen",
-      flash: "gemini-3.8-flash",
+      pro: "gemini-4-hydrogen-high",
+      flash: "gemini-3.8-flash-high",
       flashLite: "gemini-3.5-flash-lite",
     });
 
     expect(resolveAgyTierModels([])).toEqual({
-      pro: "gemini-4-hydrogen",
-      flash: "gemini-3.8-flash",
+      pro: "gemini-4-hydrogen-high",
+      flash: "gemini-3.8-flash-high",
       flashLite: "gemini-3.5-flash-lite",
     });
 
     expect(resolveAgyTierModels(["gemini-4-pro", "gemini-3.8-flash", "gpt-oss-120b"])).toEqual({
-      pro: "gemini-4-pro",
-      flash: "gemini-3.8-flash",
+      pro: "gemini-4-pro-high",
+      flash: "gemini-3.8-flash-high",
       flashLite: "gpt-oss-120b",
     });
 
+    // Models outside every fallback effort family keep their bare IDs as tiers
     expect(resolveAgyTierModels(["claude-haiku-4-5", "claude-sonnet-4-6"])).toEqual({
       pro: "claude-haiku-4-5",
       flash: "claude-sonnet-4-6",
@@ -485,16 +495,17 @@ describe("Antigravity models, filtering, tier resolution & quick-launch args", (
       undefined,
       {},
     );
-    expect(models).toEqual(["claude-opus-4-6", "gemini-3.8-flash", "gpt-oss-120b"]);
+    // claude-opus-4-6 entries are filtered (unusable in agy end-to-end)
+    expect(models).toEqual(["gemini-3.8-flash", "gpt-oss-120b"]);
 
     const env = prepareAgyEnv({}, { baseUrl: `${BASE}/v1`, apiKey: "cr_unused", agyApiKey: KEY });
     expect(env.AGY_LLM_GATEWAY_URL).toBe(BASE);
     expect(env.AGY_LLM_GATEWAY_API_KEY).toBe(KEY);
     expect(env.AGY_LLM_GATEWAY_MODELS).toBe(
-      "claude-opus-4-6,gemini-3.8-flash-high,gemini-3.8-flash-medium,gemini-3.8-flash-low,gpt-oss-120b",
+      "gemini-3.8-flash-high,gemini-3.8-flash-medium,gemini-3.8-flash-low,gpt-oss-120b",
     );
-    expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-4-6");
-    expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash");
+    expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-3.8-flash-high");
+    expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
     expect(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gpt-oss-120b");
   });
 
@@ -582,12 +593,11 @@ describe("Antigravity models, filtering, tier resolution & quick-launch args", (
 
     const modelOpts = options.filter((o) => o.group === "model");
     expect(modelOpts.map((o) => o.id)).toEqual([
-      "model-claude-opus-4-6",
       "model-gemini-3.8-flash",
       "model-gpt-oss-120b",
     ]);
-    expect(modelOpts[0]?.args).toEqual(["--model", "claude-opus-4-6"]);
-    expect(modelOpts[0]?.shortLabel).toBe("Claude Opus 4.6");
+    expect(modelOpts[0]?.args).toEqual(["--model", "gemini-3.8-flash"]);
+    expect(modelOpts[0]?.shortLabel).toBe("Gemini 3.8 Flash");
   });
 
   it("wires --agy passthrough args with inherited --dangerously-skip-permissions and model normalization", async () => {
