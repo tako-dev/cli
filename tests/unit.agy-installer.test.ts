@@ -386,8 +386,8 @@ writeFileSync(${JSON.stringify(dumpFile)}, JSON.stringify({
         expect(handoffText).toContain(
           `$env:AGY_LLM_GATEWAY_MODELS = '${expandAgyGatewayModelsWithEffort(DEFAULT_AGY_GATEWAY_MODELS).join(",")}'`,
         );
-        expect(handoffText).toContain("$env:AGY_LLM_GATEWAY_TIER_PRO = 'claude-opus-4-6'");
-        expect(handoffText).toContain("$env:AGY_LLM_GATEWAY_TIER_FLASH = 'claude-sonnet-4-6'");
+        expect(handoffText).toContain("$env:AGY_LLM_GATEWAY_TIER_PRO = 'gemini-4-hydrogen'");
+        expect(handoffText).toContain("$env:AGY_LLM_GATEWAY_TIER_FLASH = 'gemini-3.8-flash'");
         expect(handoffText).toContain("$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = 'gemini-3.5-flash-lite'");
         for (const conflictKey of AGY_CONFLICTING_ENV_KEYS) {
           expect(handoffText).toContain(`Remove-Item -Path Env:${conflictKey} -ErrorAction SilentlyContinue`);
@@ -412,8 +412,8 @@ writeFileSync(${JSON.stringify(dumpFile)}, JSON.stringify({
           AGY_LLM_GATEWAY_URL: "https://tako.shiroha.tech",
           AGY_LLM_GATEWAY_API_KEY: "cr_agy_dedicated",
           AGY_LLM_GATEWAY_MODELS: expandAgyGatewayModelsWithEffort(DEFAULT_AGY_GATEWAY_MODELS).join(","),
-          AGY_LLM_GATEWAY_TIER_PRO: "claude-opus-4-6",
-          AGY_LLM_GATEWAY_TIER_FLASH: "claude-sonnet-4-6",
+          AGY_LLM_GATEWAY_TIER_PRO: "gemini-4-hydrogen",
+          AGY_LLM_GATEWAY_TIER_FLASH: "gemini-3.8-flash",
           AGY_LLM_GATEWAY_TIER_FLASH_LITE: "gemini-3.5-flash-lite",
           hasGeminiBase: false,
           hasGeminiKey: false,

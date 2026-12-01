@@ -52,9 +52,13 @@ export function resolveAgyApiKey(
   );
 }
 
+// 冷缓存兜底清单：线上 /v1beta/models?client=agy 实际下发、且经 agy CLI
+// 端到端冒烟确认可路由的模型（2026-12-01 核验）。`claude-*` 系列裸 ID 在网关
+// 层可路由，但 agy CLI 生成的 genai 请求体被上游通道以 REQUEST_BODY_INVALID
+// 拒绝（服务端路由问题），因此不进兜底，避免冷缓存下选中必挂的模型。
 export const DEFAULT_AGY_GATEWAY_MODELS = [
-  "claude-opus-4-6",
-  "claude-sonnet-4-6",
+  "gemini-4-hydrogen",
+  "gemini-3.1-pro-preview",
   "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
 ] as const;

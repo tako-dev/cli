@@ -968,8 +968,9 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
     expect(resolveAgyGatewayModels(providerCtx)).toEqual([...DEFAULT_AGY_GATEWAY_MODELS]);
     const offlinePrepared = prepareAgyEnv({}, providerCtx);
     expect(offlinePrepared.AGY_LLM_GATEWAY_MODELS.split(",")).toEqual([
-      "claude-opus-4-6",
-      "claude-sonnet-4-6",
+      "gemini-4-hydrogen",
+      "gemini-3.1-pro-high",
+      "gemini-3.1-pro-low",
       "gemini-3.8-flash-high",
       "gemini-3.8-flash-medium",
       "gemini-3.8-flash-low",

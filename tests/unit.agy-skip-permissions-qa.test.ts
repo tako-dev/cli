@@ -237,7 +237,7 @@ describe("SKIP-01: First-launch defaultOn preservation contract (launcher-data.t
             type: "custom",
             apiKey: "sk-test-agy",
             baseUrl: "https://gateway.example.invalid/v1",
-            model: "claude-sonnet-4-6",
+            model: "gemini-4-hydrogen",
             supportedClients: ["agy"],
           },
         ],
@@ -287,7 +287,7 @@ describe("SKIP-01: First-launch defaultOn preservation contract (launcher-data.t
       enabled: string[];
     };
     expect(parsed.enabled).toContain("skip-permissions");
-    expect(parsed.enabled).toContain("model-claude-sonnet-4-6");
+    expect(parsed.enabled).toContain("model-gemini-4-hydrogen");
   });
 });
 
