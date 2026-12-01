@@ -255,7 +255,14 @@ export function resolveAgyTierModels(
   effortByModel?: ReadonlyMap<string, readonly string[]>,
 ): { pro: string; flash: string; flashLite: string } {
   const list = models.length > 0 ? models : DEFAULT_AGY_GATEWAY_MODELS;
-  const proBase = list.find((m) => /^claude-opus-|^gemini-4-|^gemini-3\.1-pro/.test(m)) ?? list[0];
+  // pro 档优先选有 xhigh 变体的旗舰（gemini-4/claude-opus 家族里能力上限最高的），
+  // 没有 xhigh 旗舰才退到列表里第一个 pro 形态模型；gemini-3.1-pro 仅作最后兜底。
+  const flagshipBases = list.filter((m) => /^claude-opus-|^gemini-4-/.test(m));
+  const xhighFlagship = flagshipBases.find((m) =>
+    canonicalAgyEffortVariants(m, resolveAgyEffortLevels(m, effortByModel)).some((id) => id.endsWith("-xhigh")),
+  );
+  const proBase =
+    xhighFlagship ?? flagshipBases[0] ?? list.find((m) => /^gemini-3\.1-pro/.test(m)) ?? list[0];
   const flashBase = list.find((m) => /^claude-sonnet-|^gemini-3\.\d+-flash(?!-lite)/.test(m)) ?? list[0];
   const flashLiteBase = list.find((m) => /flash-lite|^gpt-oss-/.test(m)) ?? flashBase;
   // TIER_* 不能写裸 base：agy 会把裸 base 当作额外模型插进 `/model`，
