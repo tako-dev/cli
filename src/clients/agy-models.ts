@@ -69,18 +69,55 @@ export const GEMINI_38_FLASH_EFFORT_VARIANTS = [
   "gemini-3.8-flash-low",
 ] as const;
 
-export const GEMINI_31_PRO_EFFORT_VARIANTS = [
-  "gemini-3.1-pro-high",
-  "gemini-3.1-pro-low",
-] as const;
-
 export const AGY_EFFORT_LEVEL_ORDER = ["max", "xhigh", "high", "medium", "low", "minimal"] as const;
 const AGY_EFFORT_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|max)$/;
+const AGY_CANONICAL_EFFORT_SUFFIX_RE = /^(.+)-(high|medium|low|xhigh)$/;
+
+/**
+ * agy CLI 1.5.x 的官方 effort 变体不是任意服务端声明组合：
+ * - gemini-4-*：high/medium/low 恒有，xhigh 仅当服务端显式声明（carbon 不支持）；
+ * - gemini-3.x-flash：固定 high/medium/low；
+ * - gemini-3.1-pro-preview：agy 只对 `-low` 有内置目录条目，`-high` 是历史误传；
+ *   直接保留裸 preview ID，避免 `/model` 里同时出现两个都叫 Gemini 3.1 Pro 的行。
+ */
+const GEMINI_FLASH_EFFORTS = ["high", "medium", "low"] as const;
+const GEMINI_4_BASE_EFFORTS = ["high", "medium", "low"] as const;
+
+function normalizeAgyModelBase(modelId: string): string {
+  const normalized = normalizeAgyModelId(modelId).toLowerCase();
+  const stripped = normalized.match(AGY_EFFORT_SUFFIX_RE)?.[1] ?? normalized;
+  return stripped === "gemini-3.1-pro" ? "gemini-3.1-pro-preview" : stripped;
+}
+
+function defaultAgyEffortLevels(base: string): readonly string[] {
+  if (/^gemini-3\.\d+-flash(?:-lite)?$/.test(base) && base !== "gemini-3.5-flash-lite") return GEMINI_FLASH_EFFORTS;
+  if (/^gemini-4-[a-z0-9-]+$/.test(base)) return GEMINI_4_BASE_EFFORTS;
+  return [];
+}
+
+function resolveAgyEffortLevels(base: string, effortByModel?: ReadonlyMap<string, readonly string[]>): readonly string[] {
+  const fallback = defaultAgyEffortLevels(base);
+  const configured = effortByModel?.get(base);
+  const declared = configured?.filter((level): level is string => typeof level === "string").map((level) => level.trim().toLowerCase()) ?? [];
+  const merged = new Set([...fallback, ...declared]);
+  return AGY_EFFORT_LEVEL_ORDER.filter((level) => merged.has(level));
+}
+
+function canonicalAgyEffortVariants(base: string, levels: readonly string[]): string[] {
+  return levels
+    .filter((level) => AGY_CANONICAL_EFFORT_SUFFIX_RE.test(`${base}-${level}`))
+    .map((level) => `${base}-${level}`);
+}
+
+function selectAgyTierVariant(base: string, effortByModel?: ReadonlyMap<string, readonly string[]>): string {
+  const variants = canonicalAgyEffortVariants(base, resolveAgyEffortLevels(base, effortByModel));
+  return variants.find((id) => id.endsWith("-xhigh")) ?? variants.find((id) => id.endsWith("-high")) ?? variants[0] ?? base;
+}
 
 /**
  * 为 agy 网关模式展开官方 Effort 滑块变体（按 max -> minimal 降序）：
  * 已带后缀或存在同 base 显式后缀变体的模型原样保留；优先按 `effortByModel` 动态展开，
- * 未配置时对 `gemini-3.8-flash`（`high/medium/low`）与 `gemini-3.1-pro(-preview)`（`high/low`）提供回退。
+ * Gemini 4 / Gemini 3.x Flash 家族叠加 agy CLI 内置的固定 high/medium/low 变体。
  */
 export function expandAgyGatewayModelsWithEffort(
   models: readonly string[],
@@ -89,7 +126,7 @@ export function expandAgyGatewayModelsWithEffort(
   const explicitEffortBases = new Set<string>();
   for (const raw of models) {
     const base = normalizeAgyModelId(raw).toLowerCase().match(AGY_EFFORT_SUFFIX_RE)?.[1];
-    if (base) explicitEffortBases.add(base);
+    if (base) explicitEffortBases.add(base === "gemini-3.1-pro" ? "gemini-3.1-pro-preview" : base);
   }
   const effortLookup = new Map<string, readonly string[]>();
   if (effortByModel) {
@@ -112,30 +149,29 @@ export function expandAgyGatewayModelsWithEffort(
     const trimmed = raw.trim();
     if (!trimmed) continue;
     const normalized = normalizeAgyModelId(trimmed).toLowerCase();
-    const variantBase = normalized === "gemini-3.1-pro-preview" ? "gemini-3.1-pro" : normalized;
-    if (AGY_EFFORT_SUFFIX_RE.test(normalized) || explicitEffortBases.has(normalized) || explicitEffortBases.has(variantBase)) {
+    const base = normalizeAgyModelBase(trimmed);
+    if (AGY_EFFORT_SUFFIX_RE.test(normalized) || explicitEffortBases.has(base)) {
       pushUnique(trimmed);
       continue;
     }
-    const configured = effortLookup.get(normalized) ?? (variantBase !== normalized ? effortLookup.get(variantBase) : undefined);
-    if (configured !== undefined) {
-      const present = new Set(configured.filter((l): l is string => typeof l === "string").map((l) => l.trim().toLowerCase()));
-      const ordered = AGY_EFFORT_LEVEL_ORDER.filter((tier) => present.has(tier));
-      if (ordered.length > 0) for (const level of ordered) pushUnique(`${variantBase}-${level}`);
-      else pushUnique(trimmed);
-    } else if (normalized === "gemini-3.8-flash") {
-      for (const variant of GEMINI_38_FLASH_EFFORT_VARIANTS) pushUnique(variant);
-    } else if (normalized === "gemini-3.1-pro-preview" || normalized === "gemini-3.1-pro") {
-      for (const variant of GEMINI_31_PRO_EFFORT_VARIANTS) pushUnique(variant);
-    } else {
-      pushUnique(trimmed);
-    }
+    const levels = resolveAgyEffortLevels(base, effortLookup);
+    const variants = canonicalAgyEffortVariants(base, levels);
+    if (variants.length > 0) for (const variant of variants) pushUnique(variant);
+    else pushUnique(trimmed);
   }
   return expanded;
 }
 
 const AGY_NON_CHAT_MODEL_RE = /(?:^|-)(?:image|video|audio|tts|asr|embedding|veo|lyria|aqa)(?:$|-)/i;
 const AGY_GEMMA_MODEL_RE = /^gemma-/i;
+/**
+ * 服务端 /v1beta/models 目录仍会广播这些 ID，但 2026-12-02 经 agy CLI
+ * 端到端实测不可作为反重力聊天模型使用：Claude 系列（裸名与全部 effort 变体）
+ * 都被上游 Kiro/Claude 通道以 `custom.input_schema` 400 拒绝；
+ * `gemini-4-hydrogen-sonar` 实际返回的是规则/安全 JSON，而不是聊天响应。
+ * CLI 必须在注入 AGY_LLM_GATEWAY_MODELS 前过滤，否则用户会在 `/model` 里点到必挂项。
+ */
+const AGY_UNHEALTHY_MODEL_RE = /^(?:claude-(?:opus|sonnet|haiku)-\d|gemini-4-hydrogen-sonar$|gemini-4-hydrogen-sonar-(?:low|medium|high|xhigh|max|minimal)$)/i;
 const AGY_SUPPORTED_MODEL_PATTERNS = [
   /^claude-(?:opus|sonnet|haiku)-\d+(?:-\d+)*(?:-(?:thinking|low|medium|high|minimal|xhigh|max))?$/,
   /^gemini-3\.1-pro(?:-preview)?(?:-(?:low|medium|high|minimal|xhigh|max))?$/,
@@ -154,7 +190,7 @@ export function normalizeAgyModelId(modelId: string): string {
 export function isAgySupportedModelId(modelId: string): boolean {
   const id = normalizeAgyModelId(modelId).toLowerCase();
   if (!id || id.includes("/")) return false;
-  if (AGY_NON_CHAT_MODEL_RE.test(id) || AGY_GEMMA_MODEL_RE.test(id)) return false;
+  if (AGY_NON_CHAT_MODEL_RE.test(id) || AGY_GEMMA_MODEL_RE.test(id) || AGY_UNHEALTHY_MODEL_RE.test(id)) return false;
   return AGY_SUPPORTED_MODEL_PATTERNS.some((pattern) => pattern.test(id));
 }
 
@@ -180,7 +216,18 @@ export function resolveAgyGatewayModels(
 ): string[] {
   const entries = getCachedAgyChatEntries(providerOrConfig, fallbackApiKey, env);
   if (entries?.length) {
-    const filtered = [...new Set(entries.map((entry) => normalizeAgyModelId(entry.id).toLowerCase()))];
+    const filtered: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      const id = normalizeAgyModelId(entry.id).toLowerCase();
+      // 旧缓存/旧服务端可能广播手写 effort ID。agy 只认一小撮内置变体；
+      // 其余先归一到 base，再由 expandAgyGatewayModelsWithEffort 生成有效变体，
+      // 这样升级新版后脏缓存不会继续原样泄漏进 `/model`。
+      const base = normalizeAgyModelBase(id);
+      if (!base || seen.has(base)) continue;
+      seen.add(base);
+      filtered.push(base);
+    }
     if (filtered.length > 0) return filtered;
   }
   return [...DEFAULT_AGY_GATEWAY_MODELS];
@@ -197,7 +244,7 @@ export function resolveAgyGatewayEffortMap(
   for (const entry of entries) {
     const levels = entry.supportedEffortLevels;
     if (!Array.isArray(levels) || levels.length === 0) continue;
-    const normalized = normalizeAgyModelId(entry.id).toLowerCase();
+    const normalized = normalizeAgyModelBase(entry.id);
     if (!effortMap.has(normalized)) effortMap.set(normalized, levels);
   }
   return effortMap.size > 0 ? effortMap : undefined;
@@ -205,12 +252,20 @@ export function resolveAgyGatewayEffortMap(
 
 export function resolveAgyTierModels(
   models: readonly string[],
+  effortByModel?: ReadonlyMap<string, readonly string[]>,
 ): { pro: string; flash: string; flashLite: string } {
   const list = models.length > 0 ? models : DEFAULT_AGY_GATEWAY_MODELS;
-  const pro = list.find((m) => /^claude-opus-|^gemini-4-|^gemini-3\.1-pro/.test(m)) ?? list[0];
-  const flash = list.find((m) => /^claude-sonnet-|^gemini-3\.\d+-flash(?!-lite)/.test(m)) ?? list[0];
-  const flashLite = list.find((m) => /flash-lite|^gpt-oss-/.test(m)) ?? flash;
-  return { pro, flash, flashLite };
+  const proBase = list.find((m) => /^claude-opus-|^gemini-4-|^gemini-3\.1-pro/.test(m)) ?? list[0];
+  const flashBase = list.find((m) => /^claude-sonnet-|^gemini-3\.\d+-flash(?!-lite)/.test(m)) ?? list[0];
+  const flashLiteBase = list.find((m) => /flash-lite|^gpt-oss-/.test(m)) ?? flashBase;
+  // TIER_* 不能写裸 base：agy 会把裸 base 当作额外模型插进 `/model`，
+  // 与 AGY_LLM_GATEWAY_MODELS 里的 effort 变体形成重复行。统一选列表中已有的
+  // 最高档官方变体；没有变体的模型才保留裸 ID。
+  return {
+    pro: selectAgyTierVariant(proBase, effortByModel),
+    flash: selectAgyTierVariant(flashBase, effortByModel),
+    flashLite: selectAgyTierVariant(flashLiteBase, effortByModel),
+  };
 }
 
 export function computeAgyGatewayEnvVars(
@@ -221,8 +276,8 @@ export function computeAgyGatewayEnvVars(
   const gatewayUrl = resolveAgyGatewayUrl(providerOrConfig?.baseUrl, baseEnv);
   const gatewayKey = resolveAgyApiKey(providerOrConfig, fallbackApiKey, baseEnv);
   const models = resolveAgyGatewayModels(providerOrConfig, fallbackApiKey, baseEnv);
-  const tiers = resolveAgyTierModels(models);
   const effortMap = resolveAgyGatewayEffortMap(providerOrConfig, fallbackApiKey, baseEnv);
+  const tiers = resolveAgyTierModels(models, effortMap);
   const gatewayModels = expandAgyGatewayModelsWithEffort(models, effortMap);
 
   const envVars: Record<string, string> = {};
@@ -251,8 +306,10 @@ export function buildAgyModelOptions(provider?: Provider): LaunchOption[] {
   const seen = new Set<string>();
   const options: LaunchOption[] = [];
   for (const entry of entries) {
-    const modelId = normalizeAgyModelId(entry.id).toLowerCase();
-    if (seen.has(modelId)) continue;
+    // 与 resolveAgyGatewayModels 一样归一到 base：旧缓存里的手写 effort ID
+    // （如 gemini-3.1-pro-high/low）不能在 Launcher picker 里继续作为独立行出现。
+    const modelId = normalizeAgyModelBase(entry.id);
+    if (!modelId || seen.has(modelId)) continue;
     seen.add(modelId);
     options.push({
       id: `model-${modelId}`,

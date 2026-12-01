@@ -772,13 +772,13 @@ describe("EFFORT-01: gemini-3.8-flash effort slider expansion (src/clients/agy.t
     expect(expand([])).toEqual([]);
   });
 
-  it("TC-EFFORT01-03: prepareAgyEnv & agyClient.getEnvVars emit expanded AGY_LLM_GATEWAY_MODELS while keeping AGY_LLM_GATEWAY_TIER_FLASH bare canonical", () => {
+  it("TC-EFFORT01-03: prepareAgyEnv & agyClient.getEnvVars emit expanded AGY_LLM_GATEWAY_MODELS with TIER_* pointing at canonical variants already in the list", () => {
     const dir = makeTempDir("tako-effort-env-");
     const emptyCache = join(dir, "empty-cache.json");
     _setCachePathForTest(emptyCache);
     _resetTakoCatalog();
 
-    // 1) Default fallback (includes claude-sonnet-4-6 + gemini-3.8-flash)
+    // 1) Default fallback
     const providerCtx = makeProviderContext();
     const envVars = agyClient.getEnvVars(providerCtx);
     const prepared = prepareAgyEnv({}, providerCtx);
@@ -789,19 +789,25 @@ describe("EFFORT-01: gemini-3.8-flash effort slider expansion (src/clients/agy.t
       );
       const list = env.AGY_LLM_GATEWAY_MODELS.split(",");
       expect(list).toEqual([
-        "gemini-4-hydrogen",
-        "gemini-3.1-pro-high",
-        "gemini-3.1-pro-low",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low",
+        "gemini-3.1-pro-preview",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
         "gemini-3.5-flash-lite",
       ]);
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash");
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).not.toMatch(/-(low|medium|high)$/);
+      // TIER_FLASH must be a canonical variant already present in the list —
+      // a bare base ID would be inserted by agy as a duplicate /model row.
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
+      expect(list).toContain(env.AGY_LLM_GATEWAY_TIER_FLASH);
+      expect(list).toContain(env.AGY_LLM_GATEWAY_TIER_PRO);
+      expect(list).toContain(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE);
     }
 
-    // 2) Cached catalog WITHOUT claude-sonnet-4-6: TIER_FLASH must be bare "gemini-3.8-flash", NEVER suffixed!
+    // 2) Cached catalog: claude entries are filtered (unusable in agy end-to-end);
+    // TIER_FLASH is the canonical high variant, never a bare duplicate-inducing ID
     const flashOnlyCache = join(dir, "flash-only-cache.json");
     writeAgyModelCache(flashOnlyCache, [
       "claude-opus-4-6",
@@ -816,13 +822,12 @@ describe("EFFORT-01: gemini-3.8-flash effort slider expansion (src/clients/agy.t
         "gemini-3.8-flash-high,gemini-3.8-flash-medium,gemini-3.8-flash-low",
       );
       expect(env.AGY_LLM_GATEWAY_MODELS.split(",")).toEqual([
-        "claude-opus-4-6",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
         "gemini-3.5-flash-lite",
       ]);
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
     }
   });
 

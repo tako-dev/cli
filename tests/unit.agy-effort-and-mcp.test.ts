@@ -50,9 +50,10 @@ const PNG_1X1_BYTES = Buffer.from(PNG_1X1_BASE64, "base64");
 describe("Feature 1: Official Effort Slider expansion for gemini-3.8-flash", () => {
   it("expands bare gemini-3.8-flash in-place into high/medium/low variants and deduplicates preserving order", () => {
     expect(expandAgyGatewayModelsWithEffort(DEFAULT_AGY_GATEWAY_MODELS)).toEqual([
-      "gemini-4-hydrogen",
-      "gemini-3.1-pro-high",
-      "gemini-3.1-pro-low",
+      "gemini-4-hydrogen-high",
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-low",
+      "gemini-3.1-pro-preview",
       "gemini-3.8-flash-high",
       "gemini-3.8-flash-medium",
       "gemini-3.8-flash-low",
@@ -101,8 +102,8 @@ describe("Feature 1: Official Effort Slider expansion for gemini-3.8-flash", () 
     const canonical = resolveAgyGatewayModels(provider, undefined, {});
     expect(canonical).toEqual([...DEFAULT_AGY_GATEWAY_MODELS]);
     expect(resolveAgyTierModels(["gemini-3.8-flash", "gemini-3.5-flash-lite"])).toEqual({
-      pro: "gemini-3.8-flash",
-      flash: "gemini-3.8-flash",
+      pro: "gemini-3.8-flash-high",
+      flash: "gemini-3.8-flash-high",
       flashLite: "gemini-3.5-flash-lite",
     });
 
@@ -258,16 +259,30 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
       expect(isAgySupportedModelId(bad)).toBe(false);
     }
 
+    // 2026-12-02 端到端实测：Claude 全系在 agy genai 请求下被上游以
+    // input_schema 400 拒绝；hydrogen-sonar 返回安全审核 JSON 而非聊天响应。
+    // 服务端目录仍广播这些 ID，客户端必须过滤，不能让它们进 /model。
+    for (const unhealthy of [
+      "claude-opus-5-5",
+      "claude-opus-5-5-high",
+      "claude-sonnet-5-5",
+      "claude-sonnet-5-5-low",
+      "claude-haiku-4-5",
+      "gemini-4-hydrogen-sonar",
+      "gemini-4-hydrogen-sonar-high",
+    ]) {
+      expect(isAgySupportedModelId(unhealthy)).toBe(false);
+    }
+
     expect(expandAgyGatewayModelsWithEffort(["gemini-3.1-pro-preview"])).toEqual([
-      "gemini-3.1-pro-high",
-      "gemini-3.1-pro-low",
+      "gemini-3.1-pro-preview",
     ]);
 
     expect(
       resolveAgyTierModels(["claude-opus-4-6", "gemini-3.5-flash-lite", "gemini-3.9-flash"]),
     ).toEqual({
       pro: "claude-opus-4-6",
-      flash: "gemini-3.9-flash",
+      flash: "gemini-3.9-flash-high",
       flashLite: "gemini-3.5-flash-lite",
     });
   });
@@ -285,18 +300,16 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
         effortMap,
       ),
     ).toEqual([
-      "claude-opus-4-6-max",
       "claude-opus-4-6-xhigh",
       "claude-opus-4-6-high",
       "claude-opus-4-6-medium",
       "claude-opus-4-6-low",
       "gemini-3.9-flash-high",
+      "gemini-3.9-flash-medium",
       "gemini-3.9-flash-low",
-      "gemini-3.9-flash-minimal",
       "gemini-3.8-flash-high",
       "gemini-3.8-flash-medium",
       "gemini-3.8-flash-low",
-      "gemini-3.8-flash-minimal",
       "gemini-3.5-flash-lite",
     ]);
 
@@ -324,22 +337,24 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
       ),
     ).toEqual(["claude-opus-4-6-max"]);
 
-    // Explicit empty / off-only entry in effortByModel keeps bare model as-is (even for gemini-3.8-flash)
+    // Invalid entries in effortByModel contribute nothing, but flash family
+    // fallback high/medium/low still applies (server declaring nothing useful
+    // cannot revoke agy's built-in flash variants)
     expect(
       expandAgyGatewayModelsWithEffort(
         ["gemini-3.8-flash"],
         new Map([["gemini-3.8-flash", ["off", "invalid"]]]),
       ),
-    ).toEqual(["gemini-3.8-flash"]);
+    ).toEqual(["gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low"]);
 
-    // When gemini-3.8-flash is NOT in effortByModel, it still falls back to default high/medium/low
+    // When gemini-3.8-flash is NOT in effortByModel, it still falls back to default high/medium/low;
+    // non-canonical levels like max never produce variants (agy strips only canonical suffixes)
     expect(
       expandAgyGatewayModelsWithEffort(
         ["claude-opus-4-6", "gemini-3.8-flash"],
         new Map([["claude-opus-4-6", ["low", "max"]]]),
       ),
     ).toEqual([
-      "claude-opus-4-6-max",
       "claude-opus-4-6-low",
       "gemini-3.8-flash-high",
       "gemini-3.8-flash-medium",
@@ -374,6 +389,13 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
             supportedEffortLevels: ["low", "medium", "high", "max"],
           },
           {
+            name: "models/gemini-4-hydrogen",
+            displayName: "Gemini 4 Hydrogen",
+            inputTokenLimit: 1000000,
+            supportedGenerationMethods: ["generateContent"],
+            supportedEffortLevels: ["low", "medium", "high", "xhigh"],
+          },
+          {
             name: "models/gemini-3.9-flash",
             displayName: "Gemini 3.9 Flash",
             inputTokenLimit: 1048576,
@@ -405,42 +427,45 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
 
     _resetTakoCatalog();
     const reloaded = getTakoModels(baseUrl, "gemini", apiKey);
-    expect(reloaded?.find((e) => e.id === "claude-opus-4-6")?.supportedEffortLevels).toEqual([
+    expect(reloaded?.find((e) => e.id === "gemini-4-hydrogen")?.supportedEffortLevels).toEqual([
       "low",
       "medium",
       "high",
-      "max",
+      "xhigh",
     ]);
 
     const effortMap = resolveAgyGatewayEffortMap(provider, undefined, {});
     expect(effortMap).toBeDefined();
-    expect(effortMap?.get("claude-opus-4-6")).toEqual(["low", "medium", "high", "max"]);
+    // claude-opus-4-6 与 deepseek 都被 isAgySupportedModelId 过滤（Claude 全系上游 400），
+    // 不进 effort map、不进模型列表、不进 picker。
+    expect(effortMap?.has("claude-opus-4-6")).toBe(false);
+    expect(effortMap?.get("gemini-4-hydrogen")).toEqual(["low", "medium", "high", "xhigh"]);
     expect(effortMap?.get("gemini-3.9-flash")).toEqual(["minimal", "low", "medium", "high"]);
     expect(effortMap?.has("gemini-3.5-flash-lite")).toBe(false);
     expect(effortMap?.has("deepseek-v4-flash")).toBe(false);
 
     // Launcher picker & resolveAgyGatewayModels remain bare single-row IDs
     expect(resolveAgyGatewayModels(provider, undefined, {})).toEqual([
-      "claude-opus-4-6",
+      "gemini-4-hydrogen",
       "gemini-3.9-flash",
       "gemini-3.5-flash-lite",
     ]);
     expect(buildAgyModelOptions(provider).map((o) => o.id)).toEqual([
-      "model-claude-opus-4-6",
+      "model-gemini-4-hydrogen",
       "model-gemini-3.9-flash",
       "model-gemini-3.5-flash-lite",
     ]);
 
-    // Gateway env expands dynamically while keeping TIER_* bare canonical
+    // Gateway env expands only canonical agy variants (xhigh/high/medium/low);
+    // max/minimal are never emitted because agy would render them as raw labels.
     const expectedModelsCsv = [
-      "claude-opus-4-6-max",
-      "claude-opus-4-6-high",
-      "claude-opus-4-6-medium",
-      "claude-opus-4-6-low",
+      "gemini-4-hydrogen-xhigh",
+      "gemini-4-hydrogen-high",
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-low",
       "gemini-3.9-flash-high",
       "gemini-3.9-flash-medium",
       "gemini-3.9-flash-low",
-      "gemini-3.9-flash-minimal",
       "gemini-3.5-flash-lite",
     ].join(",");
 
@@ -448,8 +473,10 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
     const clientVars = agyClient.getEnvVars(provider);
     for (const env of [prepared, clientVars]) {
       expect(env.AGY_LLM_GATEWAY_MODELS).toBe(expectedModelsCsv);
-      expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-4-6");
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.9-flash");
+      // TIER_* use the highest canonical variant, never a bare base — bare IDs
+      // would be inserted by agy as duplicate rows in /model.
+      expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-4-hydrogen-xhigh");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.9-flash-high");
       expect(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
     }
 
