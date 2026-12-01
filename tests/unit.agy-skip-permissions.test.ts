@@ -38,7 +38,7 @@ const SAMPLE_PROV: Provider = {
   apiKey: "cr_main",
   agyApiKey: "cr_agy",
   baseUrl: "https://tako.example.test/v1",
-  model: "claude-opus-4-6",
+  model: "gemini-4-hydrogen",
   createdAt: "2026-11-19T00:00:00.000Z",
 };
 
@@ -83,8 +83,8 @@ describe("resolveInitialClientOptionIds & loadLauncherData defaultOn preservatio
   const options: LaunchOption[] = buildAgyLaunchOptions(SAMPLE_PROV);
 
   it("preserves defaultOn (skip-permissions) alongside provider.model on first launch (savedIds = [])", () => {
-    const resolved = resolveInitialClientOptionIds([], options, "claude-opus-4-6");
-    expect(resolved).toEqual(["skip-permissions", "model-claude-opus-4-6"]);
+    const resolved = resolveInitialClientOptionIds([], options, "gemini-4-hydrogen");
+    expect(resolved).toEqual(["skip-permissions", "model-gemini-4-hydrogen"]);
   });
 
   it("preserves defaultOn alongside fallbackModelId when savedIds = []", () => {
@@ -104,11 +104,11 @@ describe("resolveInitialClientOptionIds & loadLauncherData defaultOn preservatio
 
   it("strictly respects user memory when skip-permissions was manually unchecked (savedIds > 0)", () => {
     const resolved = resolveInitialClientOptionIds(
-      ["model-claude-sonnet-4-6", "removed-stale-flag"],
+      ["model-gemini-3.1-pro-preview", "removed-stale-flag"],
       options,
-      "claude-opus-4-6",
+      "gemini-4-hydrogen",
     );
-    expect(resolved).toEqual(["model-claude-sonnet-4-6"]);
+    expect(resolved).toEqual(["model-gemini-3.1-pro-preview"]);
     expect(resolved).not.toContain("skip-permissions");
   });
 
@@ -116,7 +116,7 @@ describe("resolveInitialClientOptionIds & loadLauncherData defaultOn preservatio
     const resolved = resolveInitialClientOptionIds(
       [EXPLICIT_DEFAULT_MODEL_SENTINEL],
       options,
-      "claude-opus-4-6",
+      "gemini-4-hydrogen",
       "model-gemini-3.8-flash",
     );
     expect(resolved).toEqual([EXPLICIT_DEFAULT_MODEL_SENTINEL]);
@@ -143,7 +143,7 @@ describe("resolveInitialClientOptionIds & loadLauncherData defaultOn preservatio
               apiKey: "cr_main",
               agyApiKey: "cr_agy",
               baseUrl: "https://tako.example.test/v1",
-              model: "claude-opus-4-6",
+              model: "gemini-4-hydrogen",
               createdAt: "2026-11-19T00:00:00.000Z",
               supportedClients: ["agy", "claude-code", "codex", "pi", "grok"],
             },
@@ -176,7 +176,7 @@ describe("resolveInitialClientOptionIds & loadLauncherData defaultOn preservatio
       ]);
       expect(err).toBe("");
       expect(code).toBe(0);
-      expect(JSON.parse(out.trim())).toEqual(["skip-permissions", "model-claude-opus-4-6"]);
+      expect(JSON.parse(out.trim())).toEqual(["skip-permissions", "model-gemini-4-hydrogen"]);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -263,7 +263,7 @@ describe("Session resume preserves lastSelectedOptionIds", () => {
           process.execPath,
           "-e",
           `const { recordProjectLaunch, getLastSelectedOptionsForClient } = await import(${JSON.stringify(historyUrl)});
-           await recordProjectLaunch(${JSON.stringify(workDir)}, "agy", ["skip-permissions", "model-claude-opus-4-6"]);
+           await recordProjectLaunch(${JSON.stringify(workDir)}, "agy", ["skip-permissions", "model-gemini-4-hydrogen"]);
            await recordProjectLaunch(${JSON.stringify(workDir)}, "agy", undefined);
            console.log(JSON.stringify(await getLastSelectedOptionsForClient("agy", ${JSON.stringify(workDir)})));`,
         ],
@@ -275,7 +275,7 @@ describe("Session resume preserves lastSelectedOptionIds", () => {
       );
       const out = await new Response(proc.stdout).text();
       expect(await proc.exited).toBe(0);
-      expect(JSON.parse(out.trim())).toEqual(["skip-permissions", "model-claude-opus-4-6"]);
+      expect(JSON.parse(out.trim())).toEqual(["skip-permissions", "model-gemini-4-hydrogen"]);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

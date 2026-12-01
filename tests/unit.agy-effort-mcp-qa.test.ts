@@ -789,14 +789,15 @@ describe("EFFORT-01: gemini-3.8-flash effort slider expansion (src/clients/agy.t
       );
       const list = env.AGY_LLM_GATEWAY_MODELS.split(",");
       expect(list).toEqual([
-        "claude-opus-4-6",
-        "claude-sonnet-4-6",
+        "gemini-4-hydrogen",
+        "gemini-3.1-pro-high",
+        "gemini-3.1-pro-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
         "gemini-3.5-flash-lite",
       ]);
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("claude-sonnet-4-6");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash");
       expect(env.AGY_LLM_GATEWAY_TIER_FLASH).not.toMatch(/-(low|medium|high)$/);
     }
 

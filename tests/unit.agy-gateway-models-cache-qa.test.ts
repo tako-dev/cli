@@ -22,14 +22,15 @@ const BASE_URL = "https://agy-qa.example.test";
 const API_KEY = "cr_agy_qa_secret_key";
 const KEY_SHA256 = createHash("sha256").update(API_KEY).digest("hex");
 const DEFAULT_FALLBACK_MODELS = [
-  "claude-opus-4-6",
-  "claude-sonnet-4-6",
+  "gemini-4-hydrogen",
+  "gemini-3.1-pro-preview",
   "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
 ] as const;
 const DEFAULT_FALLBACK_CSV = [
-  "claude-opus-4-6",
-  "claude-sonnet-4-6",
+  "gemini-4-hydrogen",
+  "gemini-3.1-pro-high",
+  "gemini-3.1-pro-low",
   "gemini-3.8-flash-high",
   "gemini-3.8-flash-medium",
   "gemini-3.8-flash-low",
@@ -433,14 +434,14 @@ describe("AGY-CACHE-03 (AC-3): buildAgyModelOptions strict agy filtering & cold-
     const coldOptions = buildAgyModelOptions(takoProvider);
 
     expect(coldOptions.map((o) => o.id)).toEqual([
-      "model-claude-opus-4-6",
-      "model-claude-sonnet-4-6",
+      "model-gemini-4-hydrogen",
+      "model-gemini-3.1-pro-preview",
       "model-gemini-3.8-flash",
       "model-gemini-3.5-flash-lite",
     ]);
     expect(coldOptions.map((o) => o.args)).toEqual([
-      ["--model", "claude-opus-4-6"],
-      ["--model", "claude-sonnet-4-6"],
+      ["--model", "gemini-4-hydrogen"],
+      ["--model", "gemini-3.1-pro-preview"],
       ["--model", "gemini-3.8-flash"],
       ["--model", "gemini-3.5-flash-lite"],
     ]);
@@ -566,8 +567,8 @@ describe("AGY-CACHE-04 (AC-4): AGY_LLM_GATEWAY_MODELS & AGY_LLM_GATEWAY_TIER_* e
     for (const env of [coldPrepared, coldClientVars]) {
       expect(env.AGY_LLM_GATEWAY_MODELS).toBe(DEFAULT_FALLBACK_CSV);
       expectValidTierEnvVars(env);
-      expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-4-6");
-      expect(["claude-sonnet-4-6", "gemini-3.8-flash"]).toContain(env.AGY_LLM_GATEWAY_TIER_FLASH!);
+      expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-4-hydrogen");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash");
       expect(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
     }
 

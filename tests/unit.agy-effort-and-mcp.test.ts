@@ -50,8 +50,9 @@ const PNG_1X1_BYTES = Buffer.from(PNG_1X1_BASE64, "base64");
 describe("Feature 1: Official Effort Slider expansion for gemini-3.8-flash", () => {
   it("expands bare gemini-3.8-flash in-place into high/medium/low variants and deduplicates preserving order", () => {
     expect(expandAgyGatewayModelsWithEffort(DEFAULT_AGY_GATEWAY_MODELS)).toEqual([
-      "claude-opus-4-6",
-      "claude-sonnet-4-6",
+      "gemini-4-hydrogen",
+      "gemini-3.1-pro-high",
+      "gemini-3.1-pro-low",
       "gemini-3.8-flash-high",
       "gemini-3.8-flash-medium",
       "gemini-3.8-flash-low",
@@ -107,8 +108,8 @@ describe("Feature 1: Official Effort Slider expansion for gemini-3.8-flash", () 
 
     const pickerIds = buildAgyModelOptions(provider).map((o) => o.id);
     expect(pickerIds).toEqual([
-      "model-claude-opus-4-6",
-      "model-claude-sonnet-4-6",
+      "model-gemini-4-hydrogen",
+      "model-gemini-3.1-pro-preview",
       "model-gemini-3.8-flash",
       "model-gemini-3.5-flash-lite",
     ]);
