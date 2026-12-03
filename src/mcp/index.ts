@@ -32,6 +32,21 @@ export {
 } from "./server";
 
 export {
+  TAKO_MCP_BRIDGE_HEADER,
+  clearCloudMcpBridgeCache,
+  executeCloudMcpTool,
+  fetchCloudMcpCatalog,
+  isCloudBridgeDisabled,
+  stripToolMeta,
+  type CloudBridgeCallOutcome,
+  type CloudLocalInputSpec,
+  type CloudLocalOutputSpec,
+  type CloudMcpCatalog,
+  type CloudToolDefinition,
+  type CloudToolTakoMeta,
+} from "./bridge";
+
+export {
   MIN_MCP_VERSION,
   TAKO_MCP_SERVER_NAME,
   buildTakoMcpServerConfig,

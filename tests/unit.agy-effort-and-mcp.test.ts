@@ -1249,10 +1249,11 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
 
 describe("Feature 2b: Tako MCP stdio JSON-RPC 2.0 server", () => {
   it("handles initialize, ping, notifications, tools/list, resources/list, prompts/list, and server/discover", async () => {
+    const offlineDeps = { version: "0.3.58", env: { TAKO_MCP_CLOUD_BRIDGE: "0" } };
     expect(
       await handleMcpRequest(
         { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } },
-        { version: "0.3.58" },
+        offlineDeps,
       ),
     ).toEqual({
       jsonrpc: "2.0",
@@ -1266,36 +1267,36 @@ describe("Feature 2b: Tako MCP stdio JSON-RPC 2.0 server", () => {
     });
 
     // Notifications produce null (no stdout write)
-    expect(await handleMcpRequest({ jsonrpc: "2.0", method: "notifications/initialized" })).toBeNull();
-    expect(await handleMcpRequest({ jsonrpc: "2.0", method: "notifications/roots/list_changed" })).toBeNull();
-    expect(await handleMcpRequest({ jsonrpc: "2.0", method: "notifications/cancelled" })).toBeNull();
+    expect(await handleMcpRequest({ jsonrpc: "2.0", method: "notifications/initialized" }, offlineDeps)).toBeNull();
+    expect(await handleMcpRequest({ jsonrpc: "2.0", method: "notifications/roots/list_changed" }, offlineDeps)).toBeNull();
+    expect(await handleMcpRequest({ jsonrpc: "2.0", method: "notifications/cancelled" }, offlineDeps)).toBeNull();
 
     // Critical for agy 1.5.12: server/discover MUST return -32601 immediately
-    expect(await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "server/discover" })).toEqual({
+    expect(await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "server/discover" }, offlineDeps)).toEqual({
       jsonrpc: "2.0",
       id: 2,
       error: { code: -32601, message: "Method not found: server/discover" },
     });
 
-    expect(await handleMcpRequest({ jsonrpc: "2.0", id: 3, method: "ping" })).toEqual({
+    expect(await handleMcpRequest({ jsonrpc: "2.0", id: 3, method: "ping" }, offlineDeps)).toEqual({
       jsonrpc: "2.0",
       id: 3,
       result: {},
     });
 
-    expect(await handleMcpRequest({ jsonrpc: "2.0", id: 4, method: "tools/list" })).toEqual({
+    expect(await handleMcpRequest({ jsonrpc: "2.0", id: 4, method: "tools/list" }, offlineDeps)).toEqual({
       jsonrpc: "2.0",
       id: 4,
       result: { tools: TAKO_MCP_TOOLS },
     });
 
-    expect(await handleMcpRequest({ jsonrpc: "2.0", id: 5, method: "resources/list" })).toEqual({
+    expect(await handleMcpRequest({ jsonrpc: "2.0", id: 5, method: "resources/list" }, offlineDeps)).toEqual({
       jsonrpc: "2.0",
       id: 5,
       result: { resources: [] },
     });
 
-    expect(await handleMcpRequest({ jsonrpc: "2.0", id: 6, method: "prompts/list" })).toEqual({
+    expect(await handleMcpRequest({ jsonrpc: "2.0", id: 6, method: "prompts/list" }, offlineDeps)).toEqual({
       jsonrpc: "2.0",
       id: 6,
       result: { prompts: [] },
@@ -1303,12 +1304,15 @@ describe("Feature 2b: Tako MCP stdio JSON-RPC 2.0 server", () => {
 
     // Unknown tool returns MCP tool isError result
     expect(
-      await handleMcpRequest({
-        jsonrpc: "2.0",
-        id: 7,
-        method: "tools/call",
-        params: { name: "nonexistent_tool", arguments: {} },
-      }),
+      await handleMcpRequest(
+        {
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: { name: "nonexistent_tool", arguments: {} },
+        },
+        offlineDeps,
+      ),
     ).toEqual({
       jsonrpc: "2.0",
       id: 7,
@@ -1325,7 +1329,11 @@ describe("Feature 2b: Tako MCP stdio JSON-RPC 2.0 server", () => {
     const chunks: string[] = [];
     stdout.on("data", (c) => chunks.push(c.toString("utf8")));
 
-    const serverPromise = runTakoMcpServer({ stdin, stdout, deps: { version: "0.3.58" } });
+    const serverPromise = runTakoMcpServer({
+      stdin,
+      stdout,
+      deps: { version: "0.3.58", env: { TAKO_MCP_CLOUD_BRIDGE: "0" } },
+    });
 
     // Split a single JSON message across two chunks
     stdin.write('{"jsonrpc":"2.0","id":1,');
@@ -1364,7 +1372,7 @@ describe("Feature 2b: Tako MCP stdio JSON-RPC 2.0 server", () => {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, TAKO_DEV: "1" },
+      env: { ...process.env, TAKO_DEV: "1", TAKO_MCP_CLOUD_BRIDGE: "0" },
     });
 
     proc.stdin.write(
