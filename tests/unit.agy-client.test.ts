@@ -207,7 +207,7 @@ describe("Antigravity environment & gateway URL preparation", () => {
     expect(childEnv.PATH).toBe("/usr/bin:/bin");
     expect(childEnv.AGY_LLM_GATEWAY_URL).toBe("https://tako.shiroha.tech");
     expect(childEnv.AGY_LLM_GATEWAY_API_KEY).toBe("cr_dedicated_agy_key");
-    expect(childEnv.AGY_LLM_GATEWAY_WIRE_PROTOCOL).toBe("genai");
+    expect(childEnv.AGY_LLM_GATEWAY_WIRE_PROTOCOL).toBe("openai");
     expect(childEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("1");
     expect(childEnv.AGY_LLM_GATEWAY_MODELS).toBe(
       expandAgyGatewayModelsWithEffort(DEFAULT_AGY_GATEWAY_MODELS).join(","),
@@ -266,7 +266,7 @@ describe("Antigravity environment & gateway URL preparation", () => {
       expect(envVars).toEqual({
         AGY_LLM_GATEWAY_URL: "https://tako.shiroha.tech",
         AGY_LLM_GATEWAY_API_KEY: "cr_agy_key",
-        AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai",
+        AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
         AGY_CLI_DISABLE_AUTO_UPDATE: "1",
         AGY_LLM_GATEWAY_MODELS: "claude-sonnet-5-5,gemini-3.5-flash-lite",
         AGY_LLM_GATEWAY_TIER_PRO: "gemini-4-pro",
