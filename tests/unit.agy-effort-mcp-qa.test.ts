@@ -789,6 +789,8 @@ describe("EFFORT-01: gemini-3.8-flash effort slider expansion (src/clients/agy.t
       );
       const list = env.AGY_LLM_GATEWAY_MODELS.split(",");
       expect(list).toEqual([
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
         "gemini-4-hydrogen-high",
         "gemini-4-hydrogen-medium",
         "gemini-4-hydrogen-low",
@@ -798,15 +800,17 @@ describe("EFFORT-01: gemini-3.8-flash effort slider expansion (src/clients/agy.t
         "gemini-3.8-flash-low",
         "gemini-3.5-flash-lite",
       ]);
-      // TIER_FLASH must be a canonical variant already present in the list —
-      // a bare base ID would be inserted by agy as a duplicate /model row.
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
+      // TIER_FLASH must be an ID already present in the list — claude-sonnet-5-5
+      // is the first flash-tier model in the default list and stays bare because
+      // claude bases have no auto-generated canonical variants.
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("claude-sonnet-5-5");
       expect(list).toContain(env.AGY_LLM_GATEWAY_TIER_FLASH);
       expect(list).toContain(env.AGY_LLM_GATEWAY_TIER_PRO);
       expect(list).toContain(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE);
     }
 
-    // 2) Cached catalog: claude entries are filtered (unusable in agy end-to-end);
+    // 2) Cached catalog: claude entries are usable again (restored 2026-12-03);
+    // claude-opus-4-6 stays bare since the cache declares no effort levels.
     // TIER_FLASH is the canonical high variant, never a bare duplicate-inducing ID
     const flashOnlyCache = join(dir, "flash-only-cache.json");
     writeAgyModelCache(flashOnlyCache, [
@@ -822,6 +826,7 @@ describe("EFFORT-01: gemini-3.8-flash effort slider expansion (src/clients/agy.t
         "gemini-3.8-flash-high,gemini-3.8-flash-medium,gemini-3.8-flash-low",
       );
       expect(env.AGY_LLM_GATEWAY_MODELS.split(",")).toEqual([
+        "claude-opus-4-6",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",

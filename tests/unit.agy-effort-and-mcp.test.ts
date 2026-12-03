@@ -50,6 +50,8 @@ const PNG_1X1_BYTES = Buffer.from(PNG_1X1_BASE64, "base64");
 describe("Feature 1: Official Effort Slider expansion for gemini-3.8-flash", () => {
   it("expands bare gemini-3.8-flash in-place into high/medium/low variants and deduplicates preserving order", () => {
     expect(expandAgyGatewayModelsWithEffort(DEFAULT_AGY_GATEWAY_MODELS)).toEqual([
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-medium",
       "gemini-4-hydrogen-low",
@@ -109,6 +111,8 @@ describe("Feature 1: Official Effort Slider expansion for gemini-3.8-flash", () 
 
     const pickerIds = buildAgyModelOptions(provider).map((o) => o.id);
     expect(pickerIds).toEqual([
+      "model-claude-opus-5-5",
+      "model-claude-sonnet-5-5",
       "model-gemini-4-hydrogen",
       "model-gemini-3.1-pro-preview",
       "model-gemini-3.8-flash",
@@ -259,15 +263,19 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
       expect(isAgySupportedModelId(bad)).toBe(false);
     }
 
-    // 2026-12-02 端到端实测：Claude 全系在 agy genai 请求下被上游以
-    // input_schema 400 拒绝；hydrogen-sonar 返回安全审核 JSON 而非聊天响应。
-    // 服务端目录仍广播这些 ID，客户端必须过滤，不能让它们进 /model。
-    for (const unhealthy of [
+    // 2026-12-03 端到端实测：Claude 家族经反重力自研反代渠道对话与工具调用
+    // 全通（input_schema 400 根因已消除），恢复放行；hydrogen-sonar 仍返回安全
+    // 审核 JSON 而非聊天响应，客户端必须继续过滤，不能让它进 /model。
+    for (const healthy of [
       "claude-opus-5-5",
       "claude-opus-5-5-high",
       "claude-sonnet-5-5",
       "claude-sonnet-5-5-low",
       "claude-haiku-4-5",
+    ]) {
+      expect(isAgySupportedModelId(healthy)).toBe(true);
+    }
+    for (const unhealthy of [
       "gemini-4-hydrogen-sonar",
       "gemini-4-hydrogen-sonar-high",
     ]) {
@@ -436,9 +444,9 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
 
     const effortMap = resolveAgyGatewayEffortMap(provider, undefined, {});
     expect(effortMap).toBeDefined();
-    // claude-opus-4-6 与 deepseek 都被 isAgySupportedModelId 过滤（Claude 全系上游 400），
-    // 不进 effort map、不进模型列表、不进 picker。
-    expect(effortMap?.has("claude-opus-4-6")).toBe(false);
+    // deepseek 被 isAgySupportedModelId 过滤，不进 effort map、不进模型列表、
+    // 不进 picker；claude-opus-4-6 自 2026-12-03 恢复放行（根因已消除，实机验通）。
+    expect(effortMap?.has("claude-opus-4-6")).toBe(true);
     expect(effortMap?.get("gemini-4-hydrogen")).toEqual(["low", "medium", "high", "xhigh"]);
     expect(effortMap?.get("gemini-3.9-flash")).toEqual(["minimal", "low", "medium", "high"]);
     expect(effortMap?.has("gemini-3.5-flash-lite")).toBe(false);
@@ -446,11 +454,13 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
 
     // Launcher picker & resolveAgyGatewayModels remain bare single-row IDs
     expect(resolveAgyGatewayModels(provider, undefined, {})).toEqual([
+      "claude-opus-4-6",
       "gemini-4-hydrogen",
       "gemini-3.9-flash",
       "gemini-3.5-flash-lite",
     ]);
     expect(buildAgyModelOptions(provider).map((o) => o.id)).toEqual([
+      "model-claude-opus-4-6",
       "model-gemini-4-hydrogen",
       "model-gemini-3.9-flash",
       "model-gemini-3.5-flash-lite",
@@ -459,6 +469,9 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
     // Gateway env expands only canonical agy variants (xhigh/high/medium/low);
     // max/minimal are never emitted because agy would render them as raw labels.
     const expectedModelsCsv = [
+      "claude-opus-4-6-high",
+      "claude-opus-4-6-medium",
+      "claude-opus-4-6-low",
       "gemini-4-hydrogen-xhigh",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-medium",

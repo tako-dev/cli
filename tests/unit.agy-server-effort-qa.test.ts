@@ -760,11 +760,11 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
     expect(isAgySupportedModelId("gemini-3.1-pro-high")).toBe(true);
     expect(isAgySupportedModelId("gemini-3.1-pro-low")).toBe(true);
 
-    // Claude family & hydrogen-sonar are broadcast by the server catalog but
-    // proven unusable in agy end-to-end (2026-12-02): filtered everywhere.
-    expect(isAgySupportedModelId("claude-opus-5-5")).toBe(false);
-    expect(isAgySupportedModelId("claude-opus-5-5-max")).toBe(false);
-    expect(isAgySupportedModelId("claude-sonnet-5-5")).toBe(false);
+    // Claude family restored 2026-12-03 (input_schema 400 根因已消除，反重力请求
+    // 优先命中 agy 自研反代渠道，实机对话与工具调用全通); hydrogen-sonar remains filtered.
+    expect(isAgySupportedModelId("claude-opus-5-5")).toBe(true);
+    expect(isAgySupportedModelId("claude-opus-5-5-max")).toBe(true);
+    expect(isAgySupportedModelId("claude-sonnet-5-5")).toBe(true);
     expect(isAgySupportedModelId("gemini-4-hydrogen-sonar")).toBe(false);
 
     expect(isAgySupportedModelId("gemini-3.9-flash-image")).toBe(false);
@@ -823,11 +823,13 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
     const providerCtx = makeProviderContext();
 
     // 1. resolveAgyGatewayModels returns ONLY bare IDs (no effort suffix clutter);
-    // image models AND claude family (unusable in agy end-to-end) are filtered out
+    // image models are filtered out (claude family restored 2026-12-03)
     const bareModels = resolveAgyGatewayModels(providerCtx);
     expect(bareModels).toEqual([
       "gemini-4-hydrogen",
       "gemini-3.9-flash",
+      "claude-opus-5-5",
+      "claude-opus-4-6",
       "gemini-3.5-flash-lite",
     ]);
     for (const modelId of bareModels) {
@@ -839,11 +841,15 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
     expect(pickerOptions.map((o) => o.id)).toEqual([
       "model-gemini-4-hydrogen",
       "model-gemini-3.9-flash",
+      "model-claude-opus-5-5",
+      "model-claude-opus-4-6",
       "model-gemini-3.5-flash-lite",
     ]);
     expect(pickerOptions.map((o) => o.args)).toEqual([
       ["--model", "gemini-4-hydrogen"],
       ["--model", "gemini-3.9-flash"],
+      ["--model", "claude-opus-5-5"],
+      ["--model", "claude-opus-4-6"],
       ["--model", "gemini-3.5-flash-lite"],
     ]);
 
@@ -857,6 +863,10 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
       "gemini-3.9-flash-high",
       "gemini-3.9-flash-medium",
       "gemini-3.9-flash-low",
+      "claude-opus-5-5-high",
+      "claude-opus-5-5-medium",
+      "claude-opus-5-5-low",
+      "claude-opus-4-6",
       "gemini-3.5-flash-lite",
     ];
 
@@ -909,13 +919,14 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
     );
 
     const v1Prepared = prepareAgyEnv({}, makeProviderContext());
-    // claude-opus-4-6 is filtered (unusable in agy end-to-end); hydrogen's
+    // claude-opus-4-6 declares no effort levels -> stays bare; hydrogen's
     // declared low/high/xhigh merge with built-in high/medium/low
     expect(v1Prepared.AGY_LLM_GATEWAY_MODELS.split(",")).toEqual([
       "gemini-4-hydrogen-xhigh",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-medium",
       "gemini-4-hydrogen-low",
+      "claude-opus-4-6",
     ]);
 
     // 2. Dedicated agyApiKey resolves its own #agy-v2# bucket (isolated from main apiKey)
@@ -931,12 +942,14 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
     );
 
     const agyKeyCtx = makeProviderContext({ agyApiKey: AGY_ONLY_KEY });
-    // Dirty-cache cleanup: claude is filtered; the server-returned explicit
-    // suffixed sibling gemini-4-neon-xhigh normalizes to its base and dedupes,
-    // so stale effort IDs from old caches never leak into /model again.
-    expect(resolveAgyGatewayModels(agyKeyCtx)).toEqual(["gemini-4-neon"]);
+    // Dirty-cache cleanup: the server-returned explicit suffixed sibling
+    // gemini-4-neon-xhigh normalizes to its base and dedupes, so stale effort
+    // IDs from old caches never leak into /model again. claude-opus-5-5 (restored
+    // 2026-12-03) declares low/max; only canonical low is emitted.
+    expect(resolveAgyGatewayModels(agyKeyCtx)).toEqual(["claude-opus-5-5", "gemini-4-neon"]);
     const agyKeyPrepared = prepareAgyEnv({}, agyKeyCtx);
     expect(agyKeyPrepared.AGY_LLM_GATEWAY_MODELS.split(",")).toEqual([
+      "claude-opus-5-5-low",
       "gemini-4-neon-xhigh",
       "gemini-4-neon-high",
       "gemini-4-neon-medium",
@@ -959,6 +972,7 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
     ]);
 
     expect(resolveAgyGatewayModels(providerCtx)).toEqual([
+      "claude-opus-4-6",
       "gemini-3.8-flash",
       "gemini-4-hydrogen",
       "gemini-3.5-flash-lite",
@@ -968,6 +982,7 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
     const legacyEnvVars = agyClient.getEnvVars(providerCtx);
     for (const env of [legacyPrepared, legacyEnvVars]) {
       expect(env.AGY_LLM_GATEWAY_MODELS.split(",")).toEqual([
+        "claude-opus-4-6",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -987,6 +1002,8 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
     expect(resolveAgyGatewayModels(providerCtx)).toEqual([...DEFAULT_AGY_GATEWAY_MODELS]);
     const offlinePrepared = prepareAgyEnv({}, providerCtx);
     expect(offlinePrepared.AGY_LLM_GATEWAY_MODELS.split(",")).toEqual([
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-medium",
       "gemini-4-hydrogen-low",

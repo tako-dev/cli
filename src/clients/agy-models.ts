@@ -53,10 +53,11 @@ export function resolveAgyApiKey(
 }
 
 // 冷缓存兜底清单：线上 /v1beta/models?client=agy 实际下发、且经 agy CLI
-// 端到端冒烟确认可路由的模型（2026-12-01 核验）。`claude-*` 系列裸 ID 在网关
-// 层可路由，但 agy CLI 生成的 genai 请求体被上游通道以 REQUEST_BODY_INVALID
-// 拒绝（服务端路由问题），因此不进兜底，避免冷缓存下选中必挂的模型。
+// 端到端冒烟确认可路由的模型（2026-12-03 核验：claude-opus/sonnet-5-5 经
+// 反重力自研反代渠道实机对话与工具调用全通，详见 AGY_UNHEALTHY_MODEL_RE 注释）。
 export const DEFAULT_AGY_GATEWAY_MODELS = [
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
   "gemini-4-hydrogen",
   "gemini-3.1-pro-preview",
   "gemini-3.8-flash",
@@ -165,13 +166,17 @@ export function expandAgyGatewayModelsWithEffort(
 const AGY_NON_CHAT_MODEL_RE = /(?:^|-)(?:image|video|audio|tts|asr|embedding|veo|lyria|aqa)(?:$|-)/i;
 const AGY_GEMMA_MODEL_RE = /^gemma-/i;
 /**
- * 服务端 /v1beta/models 目录仍会广播这些 ID，但 2026-12-02 经 agy CLI
- * 端到端实测不可作为反重力聊天模型使用：Claude 系列（裸名与全部 effort 变体）
- * 都被上游 Kiro/Claude 通道以 `custom.input_schema` 400 拒绝；
- * `gemini-4-hydrogen-sonar` 实际返回的是规则/安全 JSON，而不是聊天响应。
+ * 服务端 /v1beta/models 目录仍会广播这些 ID，但端到端实测不可作为反重力聊天
+ * 模型使用：`gemini-4-hydrogen-sonar` 实际返回的是规则/安全 JSON，而不是聊天响应。
  * CLI 必须在注入 AGY_LLM_GATEWAY_MODELS 前过滤，否则用户会在 `/model` 里点到必挂项。
+ *
+ * 注意：claude-opus/sonnet/haiku 家族曾在此名单内——当时 agy CLI 的 genai 请求
+ * 回落到普通 Kiro/Claude 渠道后被 `custom.input_schema` 400 拒绝。2026-12-03 实测
+ * 根因已消除（回落路径 schema 大小写修复 + 反重力请求优先命中 agy 自研反代渠道
+ * ch1000110），裸名与 low/medium/high 变体的对话与工具调用均实机验证通过，
+ * 家族恢复放行；若未来再出现 400，应先核实服务端路由而非加回过滤。
  */
-const AGY_UNHEALTHY_MODEL_RE = /^(?:claude-(?:opus|sonnet|haiku)-\d|gemini-4-hydrogen-sonar$|gemini-4-hydrogen-sonar-(?:low|medium|high|xhigh|max|minimal)$)/i;
+const AGY_UNHEALTHY_MODEL_RE = /^gemini-4-hydrogen-sonar(?:-(?:low|medium|high|xhigh|max|minimal))?$/i;
 const AGY_SUPPORTED_MODEL_PATTERNS = [
   /^claude-(?:opus|sonnet|haiku)-\d+(?:-\d+)*(?:-(?:thinking|low|medium|high|minimal|xhigh|max))?$/,
   /^gemini-3\.1-pro(?:-preview)?(?:-(?:low|medium|high|minimal|xhigh|max))?$/,
