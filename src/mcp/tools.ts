@@ -2,6 +2,7 @@ import {
   TAKO_DEFAULT_AUDIO_MODEL,
   TAKO_DEFAULT_CONSULT_MODEL,
   TAKO_DEFAULT_IMAGE_MODEL,
+  TAKO_DEFAULT_MUSIC_MODEL,
   TAKO_DEFAULT_VIDEO_MODEL,
   TAKO_IMAGE_ASPECT_RATIOS,
   TAKO_MCP_INITIALIZE_INSTRUCTIONS,
@@ -21,17 +22,20 @@ import {
   executeTakoGenerateAudio,
   executeTakoGenerateVideo,
 } from "./media-tools";
+import { executeTakoGenerateMusic } from "./music-tool";
 
 export {
   TAKO_DEFAULT_AUDIO_MODEL,
   TAKO_DEFAULT_CONSULT_MODEL,
   TAKO_DEFAULT_IMAGE_MODEL,
+  TAKO_DEFAULT_MUSIC_MODEL,
   TAKO_DEFAULT_VIDEO_MODEL,
   TAKO_IMAGE_ASPECT_RATIOS,
   TAKO_MCP_INITIALIZE_INSTRUCTIONS,
   TAKO_MCP_TOOLS,
   executeTakoGenerateAudio,
   executeTakoGenerateImage,
+  executeTakoGenerateMusic,
   executeTakoGenerateVideo,
   normalizeTakoMcpBaseUrl,
   resolveTakoMcpCredentials,

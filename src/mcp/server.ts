@@ -5,6 +5,7 @@ import {
   executeTakoConsult,
   executeTakoGenerateAudio,
   executeTakoGenerateImage,
+  executeTakoGenerateMusic,
   executeTakoGenerateVideo,
   executeTakoWebSearch,
   type McpToolDeps,
@@ -149,6 +150,8 @@ export async function handleMcpRequest(
           return { jsonrpc: "2.0", id, result: await executeTakoGenerateVideo(toolArgs, deps) };
         case "tako_generate_audio":
           return { jsonrpc: "2.0", id, result: await executeTakoGenerateAudio(toolArgs, deps) };
+        case "tako_generate_music":
+          return { jsonrpc: "2.0", id, result: await executeTakoGenerateMusic(toolArgs, deps) };
         case "tako_web_search":
           return { jsonrpc: "2.0", id, result: await executeTakoWebSearch(toolArgs, deps) };
         case "tako_consult":

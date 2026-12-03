@@ -2,7 +2,10 @@ import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import {
   TAKO_DEFAULT_IMAGE_MODEL,
+  TAKO_FLOW_IMAGE_ASPECT_RATIOS,
   TAKO_IMAGE_ASPECT_RATIOS,
+  TAKO_IMAGE_THINKING_LEVELS,
+  TAKO_IMAGE_UPSCALES,
   type McpToolDeps,
   type McpToolResult,
 } from "./schemas";
@@ -21,6 +24,14 @@ import {
 } from "./shared";
 
 const VALID_ASPECT_RATIO_SET = new Set<string>(TAKO_IMAGE_ASPECT_RATIOS);
+const VALID_FLOW_ASPECT_RATIO_SET = new Set<string>(TAKO_FLOW_IMAGE_ASPECT_RATIOS);
+const VALID_UPSCALE_SET = new Set<string>(TAKO_IMAGE_UPSCALES);
+const VALID_THINKING_SET = new Set<string>(TAKO_IMAGE_THINKING_LEVELS);
+
+function isFlowImageModel(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  return lower === "nano-banana-2.1" || lower.startsWith("nano-banana");
+}
 
 type ImageRequestMode = "gemini-native" | "json-generation" | "multipart-edit" | "json-edits";
 
@@ -97,6 +108,10 @@ function collectReferenceImages(args: Record<string, unknown>, deps?: McpToolDep
 function imageRequestMode(model: string, refCount: number): { mode?: ImageRequestMode; error?: string } {
   const lower = model.trim().toLowerCase();
   if (lower.startsWith("gemini-")) return { mode: "gemini-native" };
+  if (isFlowImageModel(lower)) {
+    if (refCount > 5) return { error: "Google Flow nano-banana-2.1 supports at most 5 reference images." };
+    return { mode: refCount === 0 ? "json-generation" : "json-edits" };
+  }
   if (refCount === 0) return { mode: "json-generation" };
   if (lower.startsWith("grok-")) {
     if (refCount > 3) return { error: "Grok image editing supports at most 3 reference images." };
@@ -130,7 +145,28 @@ export async function executeTakoGenerateImage(
     }
     aspectRatio = args.aspect_ratio.trim();
   }
+  const flowModel = isFlowImageModel(model);
+  if (flowModel && aspectRatio && !VALID_FLOW_ASPECT_RATIO_SET.has(aspectRatio)) {
+    return errorResult(`Invalid aspect_ratio "${aspectRatio}" for ${model}. Supported values: ${TAKO_FLOW_IMAGE_ASPECT_RATIOS.join(", ")}.`);
+  }
   const sizeArg = typeof args?.size === "string" && args.size.trim() ? args.size.trim() : undefined;
+
+  let upscale: string | undefined;
+  if (args?.upscale !== undefined && args.upscale !== null && args.upscale !== "") {
+    const val = typeof args.upscale === "string" ? args.upscale.trim().toLowerCase() : "";
+    if (!VALID_UPSCALE_SET.has(val)) {
+      return errorResult(`Invalid upscale "${String(args.upscale)}". Supported values: ${TAKO_IMAGE_UPSCALES.join(", ")}.`);
+    }
+    upscale = val;
+  }
+  let thinking: string | undefined;
+  if (args?.thinking !== undefined && args.thinking !== null && args.thinking !== "") {
+    const val = typeof args.thinking === "string" ? args.thinking.trim().toLowerCase() : "";
+    if (!VALID_THINKING_SET.has(val)) {
+      return errorResult(`Invalid thinking "${String(args.thinking)}". Supported values: ${TAKO_IMAGE_THINKING_LEVELS.join(", ")}.`);
+    }
+    thinking = val;
+  }
 
   const refCollected = collectReferenceImages(args, deps);
   if (refCollected.error) return errorResult(refCollected.error);
@@ -245,8 +281,15 @@ export async function executeTakoGenerateImage(
     };
   }
 
-  // OpenAI / Grok / WAN via /v1/images/generations or /v1/images/edits
-  const resolvedSize = sizeForOpenAiImage(sizeArg, aspectRatio);
+  // OpenAI / Grok / WAN / Google Flow via /v1/images/generations or /v1/images/edits
+  const resolvedSize = flowModel
+    ? (sizeArg && sizeArg !== "auto" && !aspectRatio ? sizeArg : undefined)
+    : sizeForOpenAiImage(sizeArg, aspectRatio);
+  const flowExtra: Record<string, unknown> = {
+    ...(flowModel && aspectRatio ? { aspect_ratio: aspectRatio } : {}),
+    ...(upscale ? { upscale } : {}),
+    ...(thinking ? { thinking } : {}),
+  };
   let res: Response;
   try {
     if (mode === "multipart-edit") {
@@ -258,6 +301,8 @@ export async function executeTakoGenerateImage(
       form.append("n", "1");
       form.append("response_format", "b64_json");
       if (resolvedSize) form.append("size", resolvedSize);
+      if (upscale) form.append("upscale", upscale);
+      if (thinking) form.append("thinking", thinking);
       form.append("image", new Blob([new Uint8Array(ref.bytes)], { type: ref.mimeType }), basename(refPath) || "input.png");
 
       res = await fetchApiNoRedirect(fetchFn, `${creds.baseUrl}/v1/images/edits`, {
@@ -281,6 +326,7 @@ export async function executeTakoGenerateImage(
           response_format: "b64_json",
           images,
           ...(resolvedSize ? { size: resolvedSize } : {}),
+          ...flowExtra,
         }),
       });
     } else {
@@ -293,6 +339,7 @@ export async function executeTakoGenerateImage(
           n: 1,
           response_format: "b64_json",
           ...(resolvedSize ? { size: resolvedSize } : {}),
+          ...flowExtra,
         }),
       });
     }
