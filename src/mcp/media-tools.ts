@@ -1,7 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { readImageRef } from "./image-tool";
+import { executeTakoGenerateMusic } from "./music-tool";
 import {
   TAKO_DEFAULT_AUDIO_MODEL,
+  TAKO_DEFAULT_MUSIC_MODEL,
   TAKO_DEFAULT_VIDEO_MODEL,
   type McpToolDeps,
   type McpToolResult,
@@ -21,13 +23,28 @@ import {
 } from "./shared";
 
 const MAX_VOICE_SAMPLE_BYTES = 10 * 1024 * 1024;
+const FLOW_VIDEO_MODEL = "omni-1.2-flash";
+const FLOW_VIDEO_RESOLUTIONS = new Set(["360p", "720p", "1080p", "4k"]);
+const GROK_VIDEO_RESOLUTIONS = new Set(["480p", "720p", "1080p"]);
+const FLOW_VIDEO_ASPECTS = new Set(["16:9", "9:16"]);
 
 function normalizeVideoModel(raw: unknown): { model?: string; error?: string } {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
-  if (!trimmed || trimmed.toLowerCase() === "grok-imagine-video-1.5" || trimmed.toLowerCase() === "grok-imagine-video") {
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "grok-imagine-video-1.5" || lower === "grok-imagine-video") {
     return { model: TAKO_DEFAULT_VIDEO_MODEL };
   }
-  return { error: `Unsupported video model "${trimmed}"; only ${TAKO_DEFAULT_VIDEO_MODEL} is supported.` };
+  if (lower === FLOW_VIDEO_MODEL) {
+    return { model: FLOW_VIDEO_MODEL };
+  }
+  return {
+    error: `Unsupported video model "${trimmed}"; supported models: ${TAKO_DEFAULT_VIDEO_MODEL}, ${FLOW_VIDEO_MODEL}.`,
+  };
+}
+
+async function resolveVideoImageValue(raw: string, deps?: McpToolDeps): Promise<string> {
+  if (/^(?:https?:\/\/|data:)/i.test(raw)) return raw;
+  return (await readImageRef(resolveUserPath(raw, deps))).dataUri;
 }
 
 function extractVideoTaskId(body: Record<string, unknown>): string | null {
@@ -99,35 +116,93 @@ export async function executeTakoGenerateVideo(
   if (!creds.apiKey) return errorResult("Tako API key is not configured.");
   if (!creds.baseUrl) return errorResult("Tako base URL is not configured.");
 
+  const isFlowVideo = model === FLOW_VIDEO_MODEL;
   const fetchFn = deps?.fetch ?? globalThis.fetch;
   const pollIntervalMs = deps?.pollIntervalMs ?? 3000;
+  const defaultWaitSecs = isFlowVideo ? 180 : 120;
   const waitSecs = typeof args?.wait_timeout_secs === "number" && Number.isFinite(args.wait_timeout_secs)
-    ? Math.max(5, Math.min(300, Math.floor(args.wait_timeout_secs)))
-    : 120;
+    ? Math.max(5, Math.min(600, Math.floor(args.wait_timeout_secs)))
+    : defaultWaitSecs;
 
   let taskId = typeof args?.resume_task_id === "string" ? args.resume_task_id.trim() : "";
   if (!taskId) {
     const prompt = typeof args?.prompt === "string" ? args.prompt.trim() : "";
-    if (!prompt) return errorResult("'prompt' or 'resume_task_id' is required.");
 
-    const duration = typeof args?.duration === "number" && Number.isFinite(args.duration)
-      ? Math.max(1, Math.min(15, Math.floor(args.duration)))
-      : 5;
-    const resolution = typeof args?.resolution === "string" && args.resolution.trim() ? args.resolution.trim() : "480p";
+    const rawDuration = args?.duration;
+    let duration: number;
+    if (rawDuration === undefined || rawDuration === null) {
+      duration = isFlowVideo ? 8 : 5;
+    } else if (typeof rawDuration === "number" && Number.isFinite(rawDuration)) {
+      const parsedDuration = Math.floor(rawDuration);
+      if (isFlowVideo) {
+        if (parsedDuration < 3 || parsedDuration > 15) {
+          return errorResult(`duration must be an integer between 3 and 15 seconds for ${FLOW_VIDEO_MODEL}.`);
+        }
+        duration = parsedDuration;
+      } else {
+        duration = Math.max(1, Math.min(15, parsedDuration));
+      }
+    } else {
+      return errorResult("'duration' must be an integer.");
+    }
+
+    const rawResolution = typeof args?.resolution === "string" ? args.resolution.trim().toLowerCase() : "";
+    const resolution = rawResolution || (isFlowVideo ? "720p" : "480p");
+    if (isFlowVideo && !FLOW_VIDEO_RESOLUTIONS.has(resolution)) {
+      return errorResult(`Unsupported resolution "${resolution}" for ${FLOW_VIDEO_MODEL}. Supported: 360p, 720p, 1080p, 4k.`);
+    }
+    if (!isFlowVideo && !GROK_VIDEO_RESOLUTIONS.has(resolution)) {
+      return errorResult(`Unsupported resolution "${resolution}" for ${TAKO_DEFAULT_VIDEO_MODEL}. Supported: 480p, 720p, 1080p.`);
+    }
+
     const aspectRatio = typeof args?.aspect_ratio === "string" && args.aspect_ratio.trim() ? args.aspect_ratio.trim() : undefined;
+    if (isFlowVideo && aspectRatio && !FLOW_VIDEO_ASPECTS.has(aspectRatio)) {
+      return errorResult(`Unsupported aspect_ratio "${aspectRatio}" for ${FLOW_VIDEO_MODEL}. Supported: 16:9, 9:16.`);
+    }
 
     let imageRef: string | undefined;
     const rawRef = typeof args?.input_reference_path === "string" ? args.input_reference_path.trim() : "";
     if (rawRef) {
-      if (/^(?:https?:\/\/|data:)/i.test(rawRef)) {
-        imageRef = rawRef;
-      } else {
+      try {
+        imageRef = await resolveVideoImageValue(rawRef, deps);
+      } catch (err) {
+        return errorResult(`Failed to read input_reference_path: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    let lastFrameRef: string | undefined;
+    const rawLastFrame = typeof args?.last_frame_path === "string" ? args.last_frame_path.trim() : "";
+    if (rawLastFrame) {
+      if (isFlowVideo && !imageRef) {
+        return errorResult(`${FLOW_VIDEO_MODEL} requires input_reference_path when last_frame_path is provided.`);
+      }
+      try {
+        lastFrameRef = await resolveVideoImageValue(rawLastFrame, deps);
+      } catch (err) {
+        return errorResult(`Failed to read last_frame_path: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const refImages: string[] = [];
+    if (args?.reference_image_paths !== undefined && args.reference_image_paths !== null) {
+      if (!Array.isArray(args.reference_image_paths)) {
+        return errorResult("'reference_image_paths' must be an array of paths, URLs, or data URIs.");
+      }
+      for (const item of args.reference_image_paths) {
+        if (typeof item !== "string" || !item.trim()) continue;
         try {
-          imageRef = (await readImageRef(resolveUserPath(rawRef, deps))).dataUri;
+          refImages.push(await resolveVideoImageValue(item.trim(), deps));
         } catch (err) {
-          return errorResult(`Failed to read input_reference_path: ${err instanceof Error ? err.message : String(err)}`);
+          return errorResult(`Failed to read reference_image_paths entry "${item}": ${err instanceof Error ? err.message : String(err)}`);
         }
       }
+      if (isFlowVideo && refImages.length > 5) {
+        return errorResult(`${FLOW_VIDEO_MODEL} supports at most 5 reference_image_paths.`);
+      }
+    }
+
+    if (!prompt && !(imageRef && lastFrameRef)) {
+      return errorResult("'prompt' or 'resume_task_id' is required (prompt is optional only when both input_reference_path and last_frame_path are given).");
     }
 
     try {
@@ -136,11 +211,18 @@ export async function executeTakoGenerateVideo(
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${creds.apiKey}` },
         body: JSON.stringify({
           model,
-          prompt,
+          ...(prompt ? { prompt } : {}),
           duration,
           resolution,
           ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}),
           ...(imageRef ? { image: imageRef } : {}),
+          ...(lastFrameRef ? { last_frame: lastFrameRef } : {}),
+          ...(refImages.length > 0
+            ? {
+                reference_images: refImages.map((url) => ({ url })),
+                reference_image_urls: refImages,
+              }
+            : {}),
         }),
       });
       if (!submitRes.ok) {
@@ -260,6 +342,19 @@ export async function executeTakoGenerateAudio(
   deps?: McpToolDeps,
 ): Promise<McpToolResult> {
   const model = typeof args?.model === "string" && args.model.trim() ? args.model.trim() : TAKO_DEFAULT_AUDIO_MODEL;
+  if (model.toLowerCase() === TAKO_DEFAULT_MUSIC_MODEL) {
+    const delegatedArgs: Record<string, unknown> = { ...args, model: TAKO_DEFAULT_MUSIC_MODEL };
+    if (typeof delegatedArgs.prompt !== "string" && typeof args?.input === "string" && args.input.trim()) {
+      delegatedArgs.prompt = args.input.trim();
+    }
+    if (typeof delegatedArgs.format !== "string" && typeof args?.response_format === "string") {
+      const rf = args.response_format.trim().toLowerCase();
+      if (rf === "m4a" || rf === "wav" || rf === "both") {
+        delegatedArgs.format = rf;
+      }
+    }
+    return executeTakoGenerateMusic(delegatedArgs, deps);
+  }
   const rawFormat = typeof args?.response_format === "string" ? args.response_format.trim().toLowerCase() : "";
   const format = !rawFormat || rawFormat === "wave" ? "wav" : rawFormat === "mp3" ? "mp3" : rawFormat === "pcm" || rawFormat === "pcm16" ? "pcm" : "";
   if (!format) return errorResult(`Unsupported audio format "${rawFormat}". Supported: wav, mp3, pcm.`);

@@ -178,9 +178,10 @@ export function detectImageMimeType(filePath: string, bytes: Uint8Array): string
 export function detectAudioMimeType(filePath: string): string {
   const ext = extname(filePath).toLowerCase();
   if (ext === ".mp3") return "audio/mpeg";
-  if (ext === ".m4a") return "audio/mp4";
-  if (ext === ".ogg") return "audio/ogg";
+  if (ext === ".m4a" || ext === ".mp4") return "audio/mp4";
+  if (ext === ".ogg" || ext === ".opus") return "audio/ogg";
   if (ext === ".flac") return "audio/flac";
+  if (ext === ".aac") return "audio/aac";
   return "audio/wav";
 }
 

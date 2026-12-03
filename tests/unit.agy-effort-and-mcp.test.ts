@@ -32,6 +32,7 @@ import {
   executeTakoConsult,
   executeTakoGenerateAudio,
   executeTakoGenerateImage,
+  executeTakoGenerateMusic,
   executeTakoGenerateVideo,
   executeTakoWebSearch,
   getAgyMcpConfigPath,
@@ -502,6 +503,7 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
       "tako_generate_image",
       "tako_generate_video",
       "tako_generate_audio",
+      "tako_generate_music",
       "tako_web_search",
       "tako_consult",
       "tako_account_status",
@@ -516,13 +518,31 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
     expect(imgSchema.properties.aspect_ratio.enum).toEqual(["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"]);
     expect(imgSchema.properties.input_image_paths).toBeDefined();
     expect(imgSchema.properties.size).toBeDefined();
+    expect(imgSchema.properties.upscale.enum).toEqual(["1k", "2k", "4k"]);
+    expect(imgSchema.properties.thinking.enum).toEqual(["low", "medium", "high"]);
 
     const vidSchema = byName.get("tako_generate_video")!.inputSchema as {
       properties: Record<string, Record<string, unknown>>;
     };
+    expect(vidSchema.properties.model.enum).toContain("omni-1.2-flash");
+    expect(vidSchema.properties.resolution.enum).toEqual(["360p", "480p", "720p", "1080p", "4k"]);
+    expect(vidSchema.properties.last_frame_path).toBeDefined();
+    expect(vidSchema.properties.reference_image_paths).toBeDefined();
     expect(vidSchema.properties.duration.minimum).toBe(1);
     expect(vidSchema.properties.duration.maximum).toBe(15);
     expect(typeof vidSchema.properties.wait_timeout_secs.minimum).toBe("number");
+
+    const musicSchema = byName.get("tako_generate_music")!.inputSchema as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    expect(musicSchema.properties.mode.enum).toEqual(["generate", "cover", "extend", "replace", "split_stems"]);
+    expect(musicSchema.properties.format.enum).toEqual(["m4a", "wav", "both"]);
+    expect(musicSchema.properties.bpm.minimum).toBe(40);
+    expect(musicSchema.properties.bpm.maximum).toBe(240);
+    expect(musicSchema.properties.length.minimum).toBe(10);
+    expect(musicSchema.properties.length.maximum).toBe(300);
+    expect(musicSchema.properties.extend_seconds.minimum).toBe(5);
+    expect(musicSchema.properties.extend_seconds.maximum).toBe(180);
 
     const searchSchema = byName.get("tako_web_search")!.inputSchema as {
       required: string[];
@@ -908,6 +928,238 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
     }
   });
 
+  it("supports Google Flow nano-banana-2.1 image, omni-1.2-flash video, and lyria-3.5 music generation/editing", async () => {
+    const fakeMp4 = Buffer.concat([Buffer.from("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00"), Buffer.from("flowvideo")]);
+    const fakeM4a = Buffer.concat([Buffer.from("\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00"), Buffer.from("flowmusic")]);
+    const fakeWav = Buffer.concat([Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt "), Buffer.from("wavdata")]);
+    const fakeJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+
+    const seen: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
+    let musicSeq = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        let body: Record<string, unknown> | undefined;
+        if (req.method === "POST" && (req.headers.get("content-type") ?? "").includes("application/json")) {
+          body = (await req.json()) as Record<string, unknown>;
+        }
+        seen.push({ method: req.method, path: url.pathname, body });
+
+        if (req.method === "POST" && (url.pathname === "/v1/images/generations" || url.pathname === "/v1/images/edits")) {
+          return Response.json({ data: [{ b64_json: PNG_1X1_BASE64 }] });
+        }
+        if (req.method === "POST" && url.pathname === "/v1/videos/generations") {
+          return Response.json({ id: "flow_vid_1" });
+        }
+        if (req.method === "GET" && url.pathname === "/v1/videos/flow_vid_1") {
+          return Response.json({ status: "completed", progress: 100 });
+        }
+        if (req.method === "GET" && url.pathname === "/v1/videos/flow_vid_1/content") {
+          return new Response(fakeMp4, { headers: { "content-type": "video/mp4" } });
+        }
+        if (req.method === "POST" && url.pathname === "/v1/flow/music/generations") {
+          musicSeq++;
+          const id = body?.mode === "split_stems" ? "music_stems_1" : `music_${musicSeq}`;
+          return Response.json({ task_id: id, status: "queued" });
+        }
+        if (req.method === "GET" && url.pathname === "/v1/flow/tasks/music_stems_1") {
+          return Response.json({
+            task_id: "music_stems_1",
+            status: "completed",
+            mode: "split_stems",
+            source_clip_id: "clip_orig_1",
+            files: [
+              { index: 0, artifact_key: "audio", filename: "stem-vocals.m4a", mime_type: "audio/mp4", stem_type: "vocals" },
+              { index: 1, artifact_key: "audio_1", filename: "stem-drums.m4a", mime_type: "audio/mp4", stem_type: "drums" },
+            ],
+          });
+        }
+        if (req.method === "GET" && url.pathname.startsWith("/v1/flow/tasks/music_")) {
+          const tid = url.pathname.split("/").pop()!;
+          return Response.json({
+            task_id: tid,
+            status: "completed",
+            mode: tid === "music_2" ? "cover" : "generate",
+            clip_id: `clip_${tid}`,
+            title: "Neon Seoul",
+            duration_sec: 120,
+            lyrics: "[Verse]\nHello world",
+            files: [
+              { index: 0, artifact_key: "audio", filename: "song.m4a", mime_type: "audio/mp4" },
+              { index: 1, artifact_key: "audio_wav", filename: "song.wav", mime_type: "audio/wav" },
+              { index: 2, artifact_key: "cover", filename: "cover.jpg", mime_type: "image/jpeg" },
+            ],
+          });
+        }
+        if (req.method === "GET" && url.pathname.endsWith("/artifacts/audio/content")) {
+          return new Response(fakeM4a, { headers: { "content-type": "audio/mp4" } });
+        }
+        if (req.method === "GET" && url.pathname.endsWith("/artifacts/audio_1/content")) {
+          return new Response(fakeM4a, { headers: { "content-type": "audio/mp4" } });
+        }
+        if (req.method === "GET" && url.pathname.endsWith("/artifacts/audio_wav/content")) {
+          return new Response(fakeWav, { headers: { "content-type": "audio/wav" } });
+        }
+        if (req.method === "GET" && url.pathname.endsWith("/artifacts/cover/content")) {
+          return new Response(fakeJpg, { headers: { "content-type": "image/jpeg" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const env = { TAKO_MCP_BASE_URL: `http://127.0.0.1:${server.port}`, TAKO_MCP_API_KEY: "cr_flow_key" };
+      const outDir = join(tmp, "flow-tools");
+      mkdirSync(outDir, { recursive: true });
+
+      // 1. nano-banana-2.1 image generation + upscale/thinking/aspect_ratio + 5-ref limit
+      const imgRes = await executeTakoGenerateImage(
+        {
+          prompt: "cyberpunk skyline",
+          model: "nano-banana-2.1",
+          aspect_ratio: "16:9",
+          upscale: "4k",
+          thinking: "high",
+          output_path: "flow.png",
+        },
+        { env, cwd: outDir },
+      );
+      expect(imgRes.isError).toBeUndefined();
+      expect(seen[0]).toMatchObject({
+        path: "/v1/images/generations",
+        body: {
+          model: "nano-banana-2.1",
+          aspect_ratio: "16:9",
+          upscale: "4k",
+          thinking: "high",
+        },
+      });
+      expect(seen[0]?.body?.size).toBeUndefined();
+
+      const badAspect = await executeTakoGenerateImage(
+        { prompt: "bad aspect", model: "nano-banana-2.1", aspect_ratio: "3:2" },
+        { env, cwd: outDir },
+      );
+      expect(badAspect.isError).toBe(true);
+
+      const refPng = join(outDir, "ref.png");
+      writeFileSync(refPng, PNG_1X1_BYTES);
+      const tooManyFlowRefs = await executeTakoGenerateImage(
+        {
+          prompt: "6 refs",
+          model: "nano-banana-2.1",
+          input_image_paths: [refPng, join(outDir, "r2.png"), join(outDir, "r3.png"), join(outDir, "r4.png"), join(outDir, "r5.png"), join(outDir, "r6.png")],
+        },
+        { env, cwd: outDir },
+      );
+      expect(tooManyFlowRefs.isError).toBe(true);
+
+      // 2. omni-1.2-flash video generation (defaults 8s/720p, start+end frames without prompt)
+      const vidRes = await executeTakoGenerateVideo(
+        {
+          model: "omni-1.2-flash",
+          input_reference_path: refPng,
+          last_frame_path: refPng,
+          aspect_ratio: "16:9",
+          output_path: "omni.mp4",
+        },
+        { env, cwd: outDir, pollIntervalMs: 1 },
+      );
+      expect(vidRes.isError).toBeUndefined();
+      expect(readFileSync(join(outDir, "omni.mp4"))).toEqual(fakeMp4);
+      const vidReq = seen.find((r) => r.path === "/v1/videos/generations");
+      expect(vidReq?.body).toMatchObject({
+        model: "omni-1.2-flash",
+        duration: 8,
+        resolution: "720p",
+        aspect_ratio: "16:9",
+      });
+      expect(typeof vidReq?.body?.image).toBe("string");
+      expect(typeof vidReq?.body?.last_frame).toBe("string");
+
+      // omni-1.2-flash rejects duration < 3 or 480p
+      expect((await executeTakoGenerateVideo({ model: "omni-1.2-flash", prompt: "x", duration: 2 }, { env, cwd: outDir })).isError).toBe(true);
+      expect((await executeTakoGenerateVideo({ model: "omni-1.2-flash", prompt: "x", resolution: "480p" }, { env, cwd: outDir })).isError).toBe(true);
+
+      // 3. tako_generate_music generate (m4a + wav + cover)
+      const musicGen = await executeTakoGenerateMusic(
+        {
+          prompt: "K-pop dance anthem in Mandarin, 124 bpm",
+          title: "Neon Seoul",
+          bpm: 124,
+          format: "both",
+          output_path: "neon.m4a",
+        },
+        { env, cwd: outDir, pollIntervalMs: 1 },
+      );
+      expect(musicGen.isError).toBeUndefined();
+      const genSummary = JSON.parse((musicGen.content[0] as { text: string }).text) as Record<string, unknown>;
+      expect(genSummary.clip_id).toBe("clip_music_1");
+      expect(readFileSync(join(outDir, "neon.m4a"))).toEqual(fakeM4a);
+      expect(readFileSync(join(outDir, "neon.wav"))).toEqual(fakeWav);
+      expect(readFileSync(join(outDir, "neon-cover.jpg"))).toEqual(fakeJpg);
+
+      // 4. tako_generate_music cover with local reference audio
+      const refAudio = join(outDir, "demo.mp3");
+      writeFileSync(refAudio, Buffer.from("ID3fake-mp3-data"));
+      const musicCover = await executeTakoGenerateMusic(
+        {
+          mode: "cover",
+          prompt: "Acoustic ballad version",
+          reference_audio_path: refAudio,
+          strength: 0.7,
+          auto_remove_vocals: true,
+          output_path: "cover.m4a",
+        },
+        { env, cwd: outDir, pollIntervalMs: 1 },
+      );
+      expect(musicCover.isError).toBeUndefined();
+      const coverReq = seen.filter((r) => r.path === "/v1/flow/music/generations")[1]?.body;
+      expect(coverReq).toMatchObject({
+        model: "lyria-3.5",
+        mode: "cover",
+        strength: 0.7,
+        auto_remove_vocals: true,
+        reference_audio: { mime_type: "audio/mpeg" },
+      });
+
+      // 5. split_stems saves multiple stems into output_dir
+      const stemsDir = join(outDir, "stems");
+      const stemsRes = await executeTakoGenerateMusic(
+        {
+          mode: "split_stems",
+          source_clip_id: "clip_orig_1",
+          output_dir: stemsDir,
+        },
+        { env, cwd: outDir, pollIntervalMs: 1 },
+      );
+      expect(stemsRes.isError).toBeUndefined();
+      const stemsSummary = JSON.parse((stemsRes.content[0] as { text: string }).text) as {
+        saved_files: Array<{ stem_type?: string; saved_path: string }>;
+      };
+      expect(stemsSummary.saved_files.map((f) => f.stem_type)).toEqual(["vocals", "drums"]);
+      expect(existsSync(stemsSummary.saved_files[0]!.saved_path)).toBe(true);
+      expect(existsSync(stemsSummary.saved_files[1]!.saved_path)).toBe(true);
+
+      // 6. tako_generate_audio(model="lyria-3.5") delegates seamlessly to music tool
+      const delegated = await executeTakoGenerateAudio(
+        { model: "lyria-3.5", input: "Chill lofi study beat", instrumental: true, output_path: "delegated.m4a" },
+        { env, cwd: outDir, pollIntervalMs: 1 },
+      );
+      expect(delegated.isError).toBeUndefined();
+      expect(existsSync(join(outDir, "delegated.m4a"))).toBe(true);
+
+      // 7. replace without regions fails before network call
+      expect(
+        (await executeTakoGenerateMusic({ mode: "replace", source_clip_id: "clip_1" }, { env, cwd: outDir })).isError,
+      ).toBe(true);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   it("executes tako_web_search (clamping, formatting, empty results, errors) against a mock HTTP server", async () => {
     const requests: Array<{ path: string; auth: string | null; body: Record<string, unknown> }> = [];
     let mode: "ok" | "empty" | "http-401" | "bad-json" = "ok";
@@ -1128,6 +1380,7 @@ describe("Feature 2b: Tako MCP stdio JSON-RPC 2.0 server", () => {
       "tako_generate_image",
       "tako_generate_video",
       "tako_generate_audio",
+      "tako_generate_music",
       "tako_web_search",
       "tako_consult",
       "tako_account_status",
