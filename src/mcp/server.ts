@@ -8,8 +8,31 @@ import {
   executeTakoGenerateMusic,
   executeTakoGenerateVideo,
   executeTakoWebSearch,
+  resolveTakoMcpCredentials,
   type McpToolDeps,
+  type TakoMcpCredentials,
 } from "./tools";
+import {
+  type CloudMcpCatalog,
+  executeCloudMcpTool,
+  fetchCloudMcpCatalog,
+  isCloudBridgeDisabled,
+  stripToolMeta,
+} from "./bridge";
+
+const LOCAL_BUILTIN_TOOL_NAMES = new Set(TAKO_MCP_TOOLS.map((t) => t.name));
+
+async function tryResolveCloudCatalog(
+  deps?: McpServerDeps,
+  opts?: { timeoutMs?: number },
+): Promise<{ creds: TakoMcpCredentials; catalog: CloudMcpCatalog } | null> {
+  if (isCloudBridgeDisabled(deps)) return null;
+  const creds = await resolveTakoMcpCredentials({ env: deps?.env, takoHome: deps?.takoHome });
+  if (!creds.apiKey || !creds.baseUrl) return null;
+  const catalog = await fetchCloudMcpCatalog(creds, deps, opts);
+  if (!catalog) return null;
+  return { creds, catalog };
+}
 
 export const MCP_DEFAULT_PROTOCOL_VERSION = "2025-11-25" as const;
 
@@ -102,6 +125,8 @@ export async function handleMcpRequest(
         typeof params.protocolVersion === "string" && params.protocolVersion.trim()
           ? params.protocolVersion.trim()
           : MCP_DEFAULT_PROTOCOL_VERSION;
+      const cloud = await tryResolveCloudCatalog(deps, { timeoutMs: 1500 });
+      const instructions = cloud?.catalog.instructions?.trim() || TAKO_MCP_INITIALIZE_INSTRUCTIONS;
       return {
         jsonrpc: "2.0",
         id,
@@ -112,7 +137,7 @@ export async function handleMcpRequest(
             name: "tako",
             version: deps?.version ?? (process.env.VERSION || "dev"),
           },
-          instructions: TAKO_MCP_INITIALIZE_INSTRUCTIONS,
+          instructions,
         },
       };
     }
@@ -124,12 +149,14 @@ export async function handleMcpRequest(
         result: {},
       };
 
-    case "tools/list":
+    case "tools/list": {
+      const cloud = await tryResolveCloudCatalog(deps);
       return {
         jsonrpc: "2.0",
         id,
-        result: { tools: TAKO_MCP_TOOLS },
+        result: { tools: cloud ? stripToolMeta(cloud.catalog.tools) : TAKO_MCP_TOOLS },
       };
+    }
 
     case "tools/call": {
       const toolName = typeof params.name === "string" ? params.name.trim() : "";
@@ -142,6 +169,35 @@ export async function handleMcpRequest(
         return jsonRpcError(id, -32602, "Invalid params: arguments must be an object");
       }
       const toolArgs = normalized.args;
+
+      const cloud = await tryResolveCloudCatalog(deps);
+      if (cloud) {
+        const hasCloudTool = cloud.catalog.tools.some((t) => t.name === toolName);
+        if (hasCloudTool) {
+          const outcome = await executeCloudMcpTool(
+            toolName,
+            toolArgs,
+            cloud.catalog,
+            cloud.creds,
+            deps,
+          );
+          if (outcome.handled && outcome.result) {
+            return { jsonrpc: "2.0", id, result: outcome.result };
+          }
+          // Only fall through to local implementation if the gateway doesn't expose /v1/mcp
+          // (404 / 405 / 501 / non-JSON). Any RPC error or transport error returns above to
+          // guarantee zero duplicate paid submissions.
+        } else if (!LOCAL_BUILTIN_TOOL_NAMES.has(toolName)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: `Unknown tool: ${toolName}` }],
+            },
+          };
+        }
+      }
 
       switch (toolName) {
         case "tako_generate_image":

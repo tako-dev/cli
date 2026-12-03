@@ -126,6 +126,9 @@ function cleanChildEnv(overrides: Record<string, string | undefined>): Record<st
   for (const k of ISOLATED_ENV_KEYS) {
     delete env[k];
   }
+  // Legacy direct-endpoint QA cases assert exact local HTTP request counts;
+  // cloud bridge E2E is verified separately in unit.mcp-cloud-bridge.test.ts.
+  env.TAKO_MCP_CLOUD_BRIDGE = "0";
   for (const [k, v] of Object.entries(overrides)) {
     if (v === undefined) delete env[k];
     else env[k] = v;
