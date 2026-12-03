@@ -90,13 +90,26 @@ function normalizeAgyModelBase(modelId: string): string {
   return stripped === "gemini-3.1-pro" ? "gemini-3.1-pro-preview" : stripped;
 }
 
+/**
+ * Claude 家族在 agy 1.5.x 里没有内置显示名表：`claude-*-(low|medium|high|…)`
+ * 变体在 `/model` 里只会裸显原始 ID（实测 agy 1.5.22），而 Gemini 变体会折叠成
+ * `Gemini X.Y (High)` 这类干净条目。因此 Claude 一律不展开 effort 变体，
+ * 只输出裸 base ID——零重复且工具调用端到端可用；effort 由 agy 的 `--effort`
+ * 会话级开关承载。Gemini 家族维持变体展开（折叠显示名表覆盖它们）。
+ */
+function isClaudeFamilyBase(base: string): boolean {
+  return /^claude-(?:opus|sonnet|haiku)-\d/.test(base);
+}
+
 function defaultAgyEffortLevels(base: string): readonly string[] {
+  if (isClaudeFamilyBase(base)) return [];
   if (/^gemini-3\.\d+-flash(?:-lite)?$/.test(base) && base !== "gemini-3.5-flash-lite") return GEMINI_FLASH_EFFORTS;
   if (/^gemini-4-[a-z0-9-]+$/.test(base)) return GEMINI_4_BASE_EFFORTS;
   return [];
 }
 
 function resolveAgyEffortLevels(base: string, effortByModel?: ReadonlyMap<string, readonly string[]>): readonly string[] {
+  if (isClaudeFamilyBase(base)) return [];
   const fallback = defaultAgyEffortLevels(base);
   const configured = effortByModel?.get(base);
   const declared = configured?.filter((level): level is string => typeof level === "string").map((level) => level.trim().toLowerCase()) ?? [];
@@ -295,7 +308,10 @@ export function computeAgyGatewayEnvVars(
   const envVars: Record<string, string> = {};
   if (gatewayUrl) envVars.AGY_LLM_GATEWAY_URL = gatewayUrl;
   envVars.AGY_LLM_GATEWAY_API_KEY = gatewayKey;
-  envVars.AGY_LLM_GATEWAY_WIRE_PROTOCOL = baseEnv.AGY_LLM_GATEWAY_WIRE_PROTOCOL?.trim() || "genai";
+  // 默认 openai：2026-12-03 真机实测 agy 1.5.22 + genai 协议时，claude-* 请求
+  // 的工具 schema 被上游 Kiro 渠道以 custom.input_schema 400 拒绝（裸 ID 与 effort
+  // 变体同挂）；openai 协议下 claude/gemini 家族的对话与工具调用全链路均通。
+  envVars.AGY_LLM_GATEWAY_WIRE_PROTOCOL = baseEnv.AGY_LLM_GATEWAY_WIRE_PROTOCOL?.trim() || "openai";
   envVars.AGY_CLI_DISABLE_AUTO_UPDATE = baseEnv.AGY_CLI_DISABLE_AUTO_UPDATE?.trim() || "1";
   envVars.AGY_LLM_GATEWAY_MODELS = baseEnv.AGY_LLM_GATEWAY_MODELS?.trim() || gatewayModels.join(",");
   envVars.AGY_LLM_GATEWAY_TIER_PRO = baseEnv.AGY_LLM_GATEWAY_TIER_PRO?.trim() || tiers.pro;

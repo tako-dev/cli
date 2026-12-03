@@ -544,17 +544,14 @@ describe("SRV-EFFORT-03: expandAgyGatewayModelsWithEffort (1-arg legacy & 2-arg 
       "gemini-4-hydrogen-low",
     ]);
 
-    // claude-opus-5-5: max is not a canonical agy suffix -> dropped; high -> medium -> low
+    // claude-opus-5-5: Claude family never expands — agy has no display table for
+    // claude effort variants, so they would render as bare duplicate rows in /model.
     expect(
       expandModels(
         ["claude-opus-5-5"],
         new Map([["claude-opus-5-5", ["low", "medium", "high", "max"]]]),
       ),
-    ).toEqual([
-      "claude-opus-5-5-high",
-      "claude-opus-5-5-medium",
-      "claude-opus-5-5-low",
-    ]);
+    ).toEqual(["claude-opus-5-5"]);
 
     // Arbitrary future model gemini-4-krypton: declared low/high merge with the
     // gemini-4 family's built-in high/medium/low fallback
@@ -586,11 +583,8 @@ describe("SRV-EFFORT-03: expandAgyGatewayModelsWithEffort (1-arg legacy & 2-arg 
       ["gemini-4-hydrogen", Object.freeze(["low", "medium", "high", "xhigh"])],
     ]);
 
-    // Duplicate / unsorted levels in map -> canonical only: medium, low (max dropped)
-    expect(expandModels(["claude-opus-5-5"], effortMap)).toEqual([
-      "claude-opus-5-5-medium",
-      "claude-opus-5-5-low",
-    ]);
+    // Claude family is never expanded regardless of declared levels
+    expect(expandModels(["claude-opus-5-5"], effortMap)).toEqual(["claude-opus-5-5"]);
 
     // Mixed list with duplicates & blanks preserves first-seen in-place ordering
     const mixedInput = Object.freeze([
@@ -604,8 +598,7 @@ describe("SRV-EFFORT-03: expandAgyGatewayModelsWithEffort (1-arg legacy & 2-arg 
     ]);
 
     expect(expandModels(mixedInput, effortMap)).toEqual([
-      "claude-opus-5-5-medium",
-      "claude-opus-5-5-low",
+      "claude-opus-5-5",
       "claude-opus-4-6",
       "gemini-4-hydrogen-xhigh",
       "gemini-4-hydrogen-high",
@@ -863,9 +856,7 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
       "gemini-3.9-flash-high",
       "gemini-3.9-flash-medium",
       "gemini-3.9-flash-low",
-      "claude-opus-5-5-high",
-      "claude-opus-5-5-medium",
-      "claude-opus-5-5-low",
+      "claude-opus-5-5",
       "claude-opus-4-6",
       "gemini-3.5-flash-lite",
     ];
@@ -944,12 +935,13 @@ describe("SRV-EFFORT-04: End-to-end prepareAgyEnv, Launcher model list separatio
     const agyKeyCtx = makeProviderContext({ agyApiKey: AGY_ONLY_KEY });
     // Dirty-cache cleanup: the server-returned explicit suffixed sibling
     // gemini-4-neon-xhigh normalizes to its base and dedupes, so stale effort
-    // IDs from old caches never leak into /model again. claude-opus-5-5 (restored
-    // 2026-12-03) declares low/max; only canonical low is emitted.
+    // IDs from old caches never leak into /model again. claude-opus-5-5 never
+    // expands — agy has no display table for claude effort variants, so they
+    // would render as bare duplicate rows in /model.
     expect(resolveAgyGatewayModels(agyKeyCtx)).toEqual(["claude-opus-5-5", "gemini-4-neon"]);
     const agyKeyPrepared = prepareAgyEnv({}, agyKeyCtx);
     expect(agyKeyPrepared.AGY_LLM_GATEWAY_MODELS.split(",")).toEqual([
-      "claude-opus-5-5-low",
+      "claude-opus-5-5",
       "gemini-4-neon-xhigh",
       "gemini-4-neon-high",
       "gemini-4-neon-medium",

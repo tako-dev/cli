@@ -309,10 +309,7 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
         effortMap,
       ),
     ).toEqual([
-      "claude-opus-4-6-xhigh",
-      "claude-opus-4-6-high",
-      "claude-opus-4-6-medium",
-      "claude-opus-4-6-low",
+      "claude-opus-4-6",
       "gemini-3.9-flash-high",
       "gemini-3.9-flash-medium",
       "gemini-3.9-flash-low",
@@ -332,8 +329,7 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
         ]),
       ),
     ).toEqual([
-      "claude-opus-4-6-high",
-      "claude-opus-4-6-low",
+      "claude-opus-4-6",
       "gemini-3.9-flash",
       "gemini-3.9-flash-low",
     ]);
@@ -364,7 +360,7 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
         new Map([["claude-opus-4-6", ["low", "max"]]]),
       ),
     ).toEqual([
-      "claude-opus-4-6-low",
+      "claude-opus-4-6",
       "gemini-3.8-flash-high",
       "gemini-3.8-flash-medium",
       "gemini-3.8-flash-low",
@@ -469,10 +465,10 @@ describe("Feature 1b: Server-driven supportedEffortLevels parsing & dynamic agy 
 
     // Gateway env expands only canonical agy variants (xhigh/high/medium/low);
     // max/minimal are never emitted because agy would render them as raw labels.
+    // Claude family never expands — agy has no display table for claude effort
+    // variants, so they would render as bare duplicate rows in /model.
     const expectedModelsCsv = [
-      "claude-opus-4-6-high",
-      "claude-opus-4-6-medium",
-      "claude-opus-4-6-low",
+      "claude-opus-4-6",
       "gemini-4-hydrogen-xhigh",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-medium",
