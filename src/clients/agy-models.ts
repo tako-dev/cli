@@ -268,21 +268,63 @@ export function resolveAgyGatewayEffortMap(
   return effortMap.size > 0 ? effortMap : undefined;
 }
 
+/** Flagship / main-chat models. Background tiers must not fall through to these. */
+function isExpensiveBackgroundModel(model: string): boolean {
+  const base = model.match(AGY_EFFORT_SUFFIX_RE)?.[1] ?? model;
+  return /^(?:claude-(?:opus|sonnet)-|gemini-4-|gemini-3\.1-pro)/.test(base);
+}
+
+/**
+ * Background tiers (title generation, context compression) must not land on
+ * Claude Opus/Sonnet or a Gemini flagship. `allowFlashLite` keeps the flash
+ * tier from collapsing onto the even-cheaper lite bucket when a real flash
+ * model exists later in the list.
+ */
+function selectCheapAgyBase(
+  candidates: readonly string[],
+  options: { allowFlashLite: boolean },
+): string | undefined {
+  return candidates.find((model) => {
+    if (isExpensiveBackgroundModel(model)) return false;
+    if (!options.allowFlashLite && /flash-lite/.test(model)) return false;
+    return true;
+  });
+}
+
 export function resolveAgyTierModels(
   models: readonly string[],
   effortByModel?: ReadonlyMap<string, readonly string[]>,
 ): { pro: string; flash: string; flashLite: string } {
-  const list = models.length > 0 ? models : DEFAULT_AGY_GATEWAY_MODELS;
+  const list = models.length > 0 ? [...models] : [...DEFAULT_AGY_GATEWAY_MODELS];
   // pro 档优先选有 xhigh 变体的旗舰（gemini-4/claude-opus 家族里能力上限最高的），
   // 没有 xhigh 旗舰才退到列表里第一个 pro 形态模型；gemini-3.1-pro 仅作最后兜底。
+  // 连这些都没有时，也不要落到列表第一个（常常是 claude-opus-* / claude-sonnet-*）。
   const flagshipBases = list.filter((m) => /^claude-opus-|^gemini-4-/.test(m));
   const xhighFlagship = flagshipBases.find((m) =>
     canonicalAgyEffortVariants(m, resolveAgyEffortLevels(m, effortByModel)).some((id) => id.endsWith("-xhigh")),
   );
   const proBase =
-    xhighFlagship ?? flagshipBases[0] ?? list.find((m) => /^gemini-3\.1-pro/.test(m)) ?? list[0];
-  const flashBase = list.find((m) => /^claude-sonnet-|^gemini-3\.\d+-flash(?!-lite)/.test(m)) ?? list[0];
-  const flashLiteBase = list.find((m) => /flash-lite|^gpt-oss-/.test(m)) ?? flashBase;
+    xhighFlagship ??
+    flagshipBases[0] ??
+    list.find((m) => /^gemini-3\.1-pro/.test(m)) ??
+    selectCheapAgyBase(list, { allowFlashLite: true }) ??
+    list[0];
+  // FLASH 是 agy 后台轻量任务（会话标题、上下文压缩）的默认模型。
+  // 优先低价 Gemini Flash（含显式 medium 变体），没有再降到 flash-lite / gpt-oss。
+  // 绝不把 claude-sonnet-* / claude-opus-* 当作该档的优先或兜底项：
+  // 旧正则把 sonnet 写在 gemini flash 前面，列表顺序一变就会误扣贵价模型。
+  const geminiFlash = list.filter((m) => /^gemini-\d+(?:\.\d+)?-flash(?!-lite)/.test(m));
+  const preferredGeminiFlash =
+    geminiFlash.find((m) => /-medium$/.test(m)) ??
+    geminiFlash.find((m) => !AGY_EFFORT_SUFFIX_RE.test(m)) ??
+    geminiFlash[0];
+  const flashBase =
+    preferredGeminiFlash ??
+    selectCheapAgyBase(list, { allowFlashLite: true }) ??
+    list.find((m) => !isExpensiveBackgroundModel(m)) ??
+    list[0];
+  const flashLiteBase =
+    list.find((m) => /flash-lite|^gpt-oss-/.test(m) && !isExpensiveBackgroundModel(m)) ?? flashBase;
   // TIER_* 不能写裸 base：agy 会把裸 base 当作额外模型插进 `/model`，
   // 与 AGY_LLM_GATEWAY_MODELS 里的 effort 变体形成重复行。统一选列表中已有的
   // 最高档官方变体；没有变体的模型才保留裸 ID。

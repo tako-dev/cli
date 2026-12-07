@@ -548,10 +548,10 @@ describe("AGY-CACHE-04 (AC-4): AGY_LLM_GATEWAY_MODELS & AGY_LLM_GATEWAY_TIER_* e
         "claude-opus-4-6,claude-sonnet-4-6,gemini-3.5-flash-lite,gemini-3.8-flash-high,gemini-3.8-flash-medium,gemini-3.8-flash-low",
       );
       expectValidTierEnvVars(env);
-      // claude-opus flagship wins the pro tier; all tier values are always IDs
-      // that exist in the expanded model list (no duplicate /model rows).
+      // claude-opus flagship wins the pro tier. FLASH stays on the cheap
+      // Gemini flash variant already in the expanded list, never sonnet.
       expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-4-6");
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("claude-sonnet-4-6");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
       expect(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
     }
 
@@ -583,7 +583,10 @@ describe("AGY-CACHE-04 (AC-4): AGY_LLM_GATEWAY_MODELS & AGY_LLM_GATEWAY_TIER_* e
       );
       expectValidTierEnvVars(env);
       expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("gemini-4-carbon-high");
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("claude-sonnet-4-6");
+      // No Gemini Flash in this catalog: background tier falls to flash-lite,
+      // not the gemini-4 flagship and not claude-sonnet-4-6.
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.5-flash-lite");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).not.toMatch(/^claude-/);
       expect(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
     }
   });
@@ -598,7 +601,8 @@ describe("AGY-CACHE-04 (AC-4): AGY_LLM_GATEWAY_MODELS & AGY_LLM_GATEWAY_TIER_* e
       expect(env.AGY_LLM_GATEWAY_MODELS).toBe(DEFAULT_FALLBACK_CSV);
       expectValidTierEnvVars(env);
       expect(env.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-5-5");
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("claude-sonnet-5-5");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).not.toMatch(/^claude-/);
       expect(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
     }
 

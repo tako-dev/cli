@@ -213,7 +213,7 @@ describe("Antigravity environment & gateway URL preparation", () => {
       expandAgyGatewayModelsWithEffort(DEFAULT_AGY_GATEWAY_MODELS).join(","),
     );
     expect(childEnv.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-5-5");
-    expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH).toBe("claude-sonnet-5-5");
+    expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
     expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
   });
 
@@ -235,8 +235,16 @@ describe("Antigravity environment & gateway URL preparation", () => {
 
     expect(childEnv.AGY_LLM_GATEWAY_MODELS).toBe("claude-opus-5-5,gemini-3.8-flash");
     expect(childEnv.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-5-5");
-    expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH).toBe("claude-sonnet-5-5");
+    expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
     expect(childEnv.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gpt-oss-120b");
+
+    const explicitFlash = prepareAgyEnv(
+      { AGY_LLM_GATEWAY_TIER_FLASH: "claude-sonnet-5-5" },
+      { baseUrl: "https://tako.shiroha.tech/v1", apiKey: "cr_main" },
+    );
+    expect(explicitFlash.AGY_LLM_GATEWAY_TIER_FLASH).toBe("claude-sonnet-5-5");
+    expect(explicitFlash.AGY_LLM_GATEWAY_TIER_PRO).toBe("claude-opus-5-5");
+    expect(explicitFlash.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe("gemini-3.5-flash-lite");
     expect(childEnv.AGY_LLM_GATEWAY_WIRE_PROTOCOL).toBe("openai");
     expect(childEnv.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("0");
 
@@ -270,7 +278,7 @@ describe("Antigravity environment & gateway URL preparation", () => {
         AGY_CLI_DISABLE_AUTO_UPDATE: "1",
         AGY_LLM_GATEWAY_MODELS: "claude-sonnet-5-5,gemini-3.5-flash-lite",
         AGY_LLM_GATEWAY_TIER_PRO: "gemini-4-pro",
-        AGY_LLM_GATEWAY_TIER_FLASH: "claude-sonnet-5-5",
+        AGY_LLM_GATEWAY_TIER_FLASH: "gemini-3.8-flash-high",
         AGY_LLM_GATEWAY_TIER_FLASH_LITE: "gemini-3.5-flash-lite",
       });
     } finally {
@@ -463,14 +471,45 @@ describe("Antigravity models, filtering, tier resolution & quick-launch args", (
     // list — never bare base IDs, which agy would insert as duplicate /model rows.
     expect(resolveAgyTierModels(DEFAULT_AGY_GATEWAY_MODELS)).toEqual({
       pro: "claude-opus-5-5",
-      flash: "claude-sonnet-5-5",
+      flash: "gemini-3.8-flash-high",
       flashLite: "gemini-3.5-flash-lite",
     });
 
     expect(resolveAgyTierModels([])).toEqual({
       pro: "claude-opus-5-5",
-      flash: "claude-sonnet-5-5",
+      flash: "gemini-3.8-flash-high",
       flashLite: "gemini-3.5-flash-lite",
+    });
+
+    // User-reported billing incident: sonnet listed before gemini flash must
+    // not become the background FLASH tier, and the fallback must not be opus.
+    expect(
+      resolveAgyTierModels([
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gemini-3.1-pro-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash-high",
+        "gemini-3.8-flash-medium",
+      ]),
+    ).toEqual({
+      pro: "claude-opus-5-5",
+      flash: "gemini-3.8-flash-medium",
+      flashLite: "gemini-3.5-flash-lite",
+    });
+    expect(
+      resolveAgyTierModels([
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gemini-3.5-flash-lite",
+      ]).flash,
+    ).toBe("gemini-3.5-flash-lite");
+    expect(
+      resolveAgyTierModels(["claude-opus-5-5", "claude-haiku-4-5", "gpt-oss-120b"]),
+    ).toEqual({
+      pro: "claude-opus-5-5",
+      flash: "claude-haiku-4-5",
+      flashLite: "gpt-oss-120b",
     });
 
     expect(resolveAgyTierModels(["gemini-4-pro", "gemini-3.8-flash", "gpt-oss-120b"])).toEqual({
@@ -479,11 +518,12 @@ describe("Antigravity models, filtering, tier resolution & quick-launch args", (
       flashLite: "gpt-oss-120b",
     });
 
-    // Models outside every fallback effort family keep their bare IDs as tiers
+    // Models outside every fallback effort family keep their bare IDs as tiers.
+    // Sonnet is never the automatic flash tier, even when it is the only other model.
     expect(resolveAgyTierModels(["claude-haiku-4-5", "claude-sonnet-4-6"])).toEqual({
       pro: "claude-haiku-4-5",
-      flash: "claude-sonnet-4-6",
-      flashLite: "claude-sonnet-4-6",
+      flash: "claude-haiku-4-5",
+      flashLite: "claude-haiku-4-5",
     });
   });
 
