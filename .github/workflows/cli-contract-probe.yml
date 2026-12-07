@@ -1,0 +1,60 @@
+name: CLI Upstream Contract Probe
+
+# 每日零 Token 成本黑盒契约探针：安装最新上游 CLI（Claude Code / Codex / Pi）+ AGY 分档校验，
+# 通过内置本地 Mock Tako Gateway 实测请求协议、鉴权头、模型钉死与 config.toml 兼容性。
+on:
+  workflow_dispatch:
+    inputs:
+      clients:
+        description: "Comma-separated clients to probe (claude-code,codex,pi,agy)"
+        required: false
+        default: "claude-code,codex,pi,agy"
+  schedule:
+    - cron: "37 1 * * *"
+
+concurrency:
+  group: cli-contract-probe-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  contract-probe:
+    name: Upstream CLI Contract Probe (${{ inputs.clients || 'claude-code,codex,pi,agy' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-cli
+
+      - name: Run headless Mock Tako Gateway contract probe
+        env:
+          LAB_OUT: ${{ runner.temp }}/cli-contract-out
+          CLIENTS: ${{ inputs.clients || 'claude-code,codex,pi,agy' }}
+        run: |
+          bun scripts/testbench-cli-contract.ts --clients "$CLIENTS"
+
+      - name: Publish Step Summary & Upload Report
+        if: always()
+        env:
+          LAB_OUT: ${{ runner.temp }}/cli-contract-out
+        run: |
+          if [ -f "$LAB_OUT/summary.json" ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          checks = json.load(open(os.path.join(os.environ["LAB_OUT"], "summary.json"), encoding="utf-8"))
+          print("### Upstream CLI <-> Tako Gateway Contract Probe")
+          print("")
+          print("| Check | Status | Detail |")
+          print("|---|---|---|")
+          for c in checks:
+              st = "PASS" if c.get("ok") else "FAIL"
+              print(f"| {c.get('name')} | {st} | {str(c.get('detail','')).replace('|','/')} |")
+          PY
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cli-contract-report
+          path: ${{ runner.temp }}/cli-contract-out/
+          retention-days: 14
