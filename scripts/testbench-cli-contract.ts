@@ -12,7 +12,7 @@
  *   bun scripts/testbench-cli-contract.ts [--clients claude-code,codex,pi,agy] [--skip-install]
  */
 
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { startMockTakoGateway, type CapturedGatewayRequest } from "./lib/mock-tako-gateway";
@@ -290,9 +290,10 @@ async function runIsolatedChild(): Promise<void> {
     const bunPath = await getBunPath();
     const resolveCmd = async (client: any, extraArgs: string[]): Promise<string[]> => {
       const binPath = (await getClientEntryPath(client)) ?? getClientBinPath(client);
+      const rawNode = client.runtime === "node" ? await getNodePath() : undefined;
       const nodePath =
         client.runtime === "node"
-          ? (await getNodePath()) ?? Bun.which("node") ?? "node"
+          ? (rawNode && existsSync(rawNode) ? rawNode : Bun.which("node") ?? "node")
           : undefined;
       return buildClientLaunchCommand(client, binPath, bunPath, extraArgs, process.platform, nodePath);
     };
