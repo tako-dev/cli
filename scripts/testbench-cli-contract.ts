@@ -278,16 +278,24 @@ async function runIsolatedChild(): Promise<void> {
   };
 
   try {
-    const { installClient, getInstalledClientVersion } = await import("../src/installer");
-    const { getClient, buildClientLaunchCommand } = await import("../src/clients/base");
+    const { installClient, getInstalledClientVersion, ensureBunInstalled, ensureNodeInstalled, getBunPath, getNodePath } = await import("../src/installer");
+    const { getClient, getClientEntryPath, getClientBinPath, buildClientLaunchCommand } = await import("../src/clients/base");
     const { claudeCodeClient } = await import("../src/clients/claude-code");
     const { codexClient } = await import("../src/clients/codex");
     const { piClient } = await import("../src/clients/pi");
-    const {
-      AGY_CONFLICTING_ENV_KEYS,
-      computeAgyGatewayEnvVars,
-      resolveAgyTierModels,
-    } = await import("../src/clients/agy");
+    const { AGY_CONFLICTING_ENV_KEYS } = await import("../src/clients/agy");
+    const { computeAgyGatewayEnvVars, resolveAgyTierModels } = await import("../src/clients/agy-models");
+
+    await ensureBunInstalled();
+    const bunPath = await getBunPath();
+    const resolveCmd = async (client: any, extraArgs: string[]): Promise<string[]> => {
+      const binPath = (await getClientEntryPath(client)) ?? getClientBinPath(client);
+      const nodePath =
+        client.runtime === "node"
+          ? (await getNodePath()) ?? Bun.which("node") ?? "node"
+          : undefined;
+      return buildClientLaunchCommand(client, binPath, bunPath, extraArgs, process.platform, nodePath);
+    };
 
     // 1. Claude Code upstream contract probe
     if (requested.includes("claude-code")) {
@@ -311,7 +319,7 @@ async function runIsolatedChild(): Promise<void> {
           launchEnvVars: baseEnv,
           workingDir: sandboxWork,
         });
-        const launch = await buildClientLaunchCommand(claudeCodeClient, [
+        const launchCmd = await resolveCmd(claudeCodeClient, [
           ...(setupRes?.args ?? []),
           "--print",
           "--output-format",
@@ -330,7 +338,7 @@ async function runIsolatedChild(): Promise<void> {
           NO_PROXY: "127.0.0.1,localhost",
           no_proxy: "127.0.0.1,localhost",
         };
-        const res = await runProcessWithTimeout([launch.cmd, ...launch.args], {
+        const res = await runProcessWithTimeout(launchCmd, {
           env: runEnv,
           cwd: sandboxWork,
           timeoutMs: 45_000,
@@ -388,7 +396,7 @@ async function runIsolatedChild(): Promise<void> {
         });
         const codexCfgPath = join(sandboxHome, ".codex", "config.toml");
         const configToml = readFileSync(codexCfgPath, "utf-8");
-        const launch = await buildClientLaunchCommand(codexClient, [
+        const launchCmd = await resolveCmd(codexClient, [
           "exec",
           "--skip-git-repo-check",
           "--dangerously-bypass-approvals-and-sandbox",
@@ -402,7 +410,7 @@ async function runIsolatedChild(): Promise<void> {
           NO_PROXY: "127.0.0.1,localhost",
           no_proxy: "127.0.0.1,localhost",
         };
-        const res = await runProcessWithTimeout([launch.cmd, ...launch.args], {
+        const res = await runProcessWithTimeout(launchCmd, {
           env: runEnv,
           cwd: sandboxWork,
           timeoutMs: 45_000,
@@ -445,6 +453,9 @@ async function runIsolatedChild(): Promise<void> {
       try {
         if (!skipInstall) {
           console.log("[contract:pi] installing latest @mariozechner/pi-coding-agent ...");
+          if (!Bun.which("node")) {
+            await ensureNodeInstalled();
+          }
           await installClient(piClient);
         }
         const version = (await getInstalledClientVersion(piClient)) ?? "unknown";
@@ -458,8 +469,8 @@ async function runIsolatedChild(): Promise<void> {
           forLaunch: false,
         });
         const envVars = piClient.getEnvVars(provider);
-        const launch = await buildClientLaunchCommand(piClient, ["--version"]);
-        const verRes = await runProcessWithTimeout([launch.cmd, ...launch.args], {
+        const launchCmd = await resolveCmd(piClient, ["--version"]);
+        const verRes = await runProcessWithTimeout(launchCmd, {
           env: { ...process.env, ...envVars },
           cwd: sandboxWork,
           timeoutMs: 20_000,
@@ -508,13 +519,14 @@ async function runIsolatedChild(): Promise<void> {
           model: "gemini-4-pro",
         });
         const conflictCheck = AGY_CONFLICTING_ENV_KEYS.every((k) => !envVars[k]);
-        const ok = tierEv.ok && conflictCheck;
+        const wireOk = envVars.AGY_LLM_GATEWAY_WIRE_PROTOCOL === "openai";
+        const ok = tierEv.ok && conflictCheck && wireOk;
         checks.push({
           name: "agy · 网关分档防误选贵模型与环境变量隔离契约",
           ok,
           detail: ok
-            ? `${tierEv.detail}；冲突 env 键 ${AGY_CONFLICTING_ENV_KEYS.length} 项干净`
-            : `${tierEv.detail}；conflictCheck=${conflictCheck}`,
+            ? `${tierEv.detail}；wire=${envVars.AGY_LLM_GATEWAY_WIRE_PROTOCOL}；冲突 env 键 ${AGY_CONFLICTING_ENV_KEYS.length} 项干净`
+            : `${tierEv.detail}；wire=${envVars.AGY_LLM_GATEWAY_WIRE_PROTOCOL}；conflictCheck=${conflictCheck}`,
         });
         details.clients.agy = { ok, tiers, durationMs: Date.now() - t0 };
       } catch (err: any) {
