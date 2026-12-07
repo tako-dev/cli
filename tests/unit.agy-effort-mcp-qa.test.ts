@@ -803,10 +803,11 @@ describe("EFFORT-01: gemini-3.8-flash effort slider expansion (src/clients/agy.t
         "gemini-3.8-flash-low",
         "gemini-3.5-flash-lite",
       ]);
-      // TIER_FLASH must be an ID already present in the list — claude-sonnet-5-5
-      // is the first flash-tier model in the default list and stays bare because
-      // claude bases have no auto-generated canonical variants.
-      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("claude-sonnet-5-5");
+      // TIER_FLASH is the cheap background tier (title / compaction). It must
+      // be a Gemini Flash variant already present in the list, never Claude,
+      // even though claude-sonnet-5-5 appears earlier in the default catalog.
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).toBe("gemini-3.8-flash-high");
+      expect(env.AGY_LLM_GATEWAY_TIER_FLASH).not.toMatch(/^claude-/);
       expect(list).toContain(env.AGY_LLM_GATEWAY_TIER_FLASH);
       expect(list).toContain(env.AGY_LLM_GATEWAY_TIER_PRO);
       expect(list).toContain(env.AGY_LLM_GATEWAY_TIER_FLASH_LITE);
