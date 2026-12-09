@@ -12,6 +12,7 @@ export {
 export type { TakoModelEntry, TakoApiType } from "./tako";
 export {
   getTakoModels,
+  getTakoModelsAgeMs,
   filterChatModels,
   refreshTakoModels,
   refreshAllTakoCatalogs,

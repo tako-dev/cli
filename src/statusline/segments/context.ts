@@ -7,6 +7,7 @@ const OUTPUT_RESERVE_CAP = 20000;
 const MIN_COMPACT_BUFFER = 13000;
 export const TAKO_CONTEXT_WINDOW_ENV_KEY = "TAKO_MODEL_CONTEXT_WINDOW";
 export const CLAUDE_AUTO_COMPACT_WINDOW_ENV_KEY = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+export const AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 
 export function resolveContextLimit(modelId: string, envValue = process.env[TAKO_CONTEXT_WINDOW_ENV_KEY]): number {
   if (envValue) {
@@ -115,10 +116,38 @@ export function resolveAutoCompactThreshold(
 }
 
 /**
+ * 解析 agy CLI 1.5.15+ 的 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（支持整数、`K`/`M` 简写、百分比），
+ * 并按模型当前上下文上限钳制；该值在 agy 中就是精确的自动压缩触发点。
+ */
+export function parseAgyAutoCompactOverride(
+  rawValue: string | undefined,
+  contextLimit: number,
+): number | null {
+  const raw = rawValue?.trim();
+  if (!raw || !Number.isFinite(contextLimit) || contextLimit <= 0) return null;
+  let parsed: number;
+  if (raw.endsWith("%")) {
+    const pct = Number(raw.slice(0, -1).trim());
+    if (!Number.isFinite(pct) || pct <= 0 || pct > 100) return null;
+    parsed = Math.floor((pct / 100) * contextLimit);
+  } else {
+    const match = raw.match(/^(\d+(?:\.\d+)?)\s*([kKmM])?$/);
+    if (!match) return null;
+    const num = Number(match[1]);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    const unit = match[2]?.toLowerCase();
+    const mult = unit === "m" ? 1_000_000 : unit === "k" ? 1_000 : 1;
+    parsed = Math.floor(num * mult);
+  }
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.min(contextLimit, parsed);
+}
+
+/**
  * Context Segment：行内显示自动压缩前的剩余百分比
  * 格式：⚡73%
  *
- * 0% 对齐 Claude Code 的自动压缩触发点，而不是模型的物理上下文上限。
+ * 0% 对齐客户端的自动压缩触发点，而不是模型的物理上下文上限。
  * 窗口优先用 statusline input 的 context_window_size；老版本没有时才回落到
  * tako 启动环境传入的实例值，再查 models 模块，最后回落到 200K。
  */
@@ -132,8 +161,11 @@ export class ContextSegment implements Segment {
     const statusLineTokens = statusLineUsageTokens(input);
     const tokens = statusLineTokens ?? await this.getTokensWithCache(input.transcript_path);
     const limit = resolveStatusLineContextLimit(input);
+    const agyOverride = !process.env[CLAUDE_AUTO_COMPACT_WINDOW_ENV_KEY]?.trim()
+      ? parseAgyAutoCompactOverride(process.env[AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY], limit)
+      : null;
     const compactWindow = resolveAutoCompactWindow(limit);
-    const threshold = resolveAutoCompactThreshold(compactWindow);
+    const threshold = agyOverride ?? resolveAutoCompactThreshold(compactWindow);
     if (threshold <= 0) return null;
     const remainingPercent = Math.min(100, Math.max(
       0,

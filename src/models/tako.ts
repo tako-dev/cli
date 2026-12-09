@@ -232,10 +232,14 @@ export function parseGeminiModels(json: unknown): TakoModelEntry[] {
 }
 
 /** Read every page from the same Gemini endpoint without persisting keys in URLs. */
-async function fetchGeminiModels(baseUrl: string, apiKey: string): Promise<TakoModelEntry[] | null> {
+async function fetchGeminiModels(
+  baseUrl: string,
+  apiKey: string,
+  timeoutMs = FETCH_TIMEOUT_MS,
+): Promise<TakoModelEntry[] | null> {
   const base = new URL(baseUrl);
   base.pathname = `${base.pathname.replace(/\/+$/, "")}/v1beta/models`;
-  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const signal = AbortSignal.timeout(timeoutMs);
   const entries = new Map<string, TakoModelEntry>();
   const seen = new Set<string>();
   let token: string | undefined;
@@ -290,6 +294,16 @@ export function getFreshTakoModels(baseUrl: string, apiType: TakoApiType, apiKey
   return age >= 0 && age < REFRESH_TTL_MS ? bucket.entries : null;
 }
 
+/** Return the age (ms) of the cached catalog bucket, or null when missing / clock-skewed into the future. */
+export function getTakoModelsAgeMs(baseUrl: string, apiType: TakoApiType, apiKey?: string): number | null {
+  if (!apiKey) return null;
+  loadDiskOnce();
+  const bucket = memory.get(bucketKey(baseUrl, apiType, apiKey));
+  if (!bucket) return null;
+  const age = Date.now() - bucket.fetchedAt;
+  return age >= 0 ? age : null;
+}
+
 /**
  * 异步刷新一个桶。同地址、协议和凭据的请求合并，不同凭据独立刷新。
  * 失败静默（保留旧数据）。
@@ -298,6 +312,7 @@ export async function refreshTakoModels(
   baseUrl: string,
   apiKey: string,
   apiType: TakoApiType,
+  opts?: { timeoutMs?: number },
 ): Promise<void> {
   if (!apiKey) return;
   loadDiskOnce();
@@ -306,16 +321,17 @@ export async function refreshTakoModels(
   const existing = inflight.get(key);
   if (existing) return existing;
 
+  const timeoutMs = opts?.timeoutMs ?? FETCH_TIMEOUT_MS;
   const job = (async () => {
     try {
       let entries: TakoModelEntry[] | null;
       if (apiType === "gemini") {
-        entries = await fetchGeminiModels(baseUrl, apiKey);
+        entries = await fetchGeminiModels(baseUrl, apiKey, timeoutMs);
       } else {
         const url = baseUrl.replace(/\/+$/, "") + `/v1/models?client_version=tako-cli&api_type=${apiType}`;
         const res = await fetch(url, {
           headers: { Authorization: `Bearer ${apiKey}` },
-          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          signal: AbortSignal.timeout(timeoutMs),
           redirect: "error",
         });
         if (!res.ok) return;
