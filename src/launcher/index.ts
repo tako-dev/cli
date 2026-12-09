@@ -15,6 +15,7 @@ import { track, hashProjectPath } from "../analytics";
 import { launchClient as legacyLaunchClient } from "../launcher-legacy";
 import { recordModelPicks } from "../model-usage";
 import { withInheritedDangerousFlag } from "../clients/dangerous-flags";
+import { refreshAgyCatalogForLaunch } from "../clients/agy-models";
 
 export interface LaunchOptions {
   projectPath?: string;
@@ -190,6 +191,12 @@ export async function launchClientUnified(
     const providerContext = await resolveProvider(installClient, options);
     if (!providerContext) {
       return { success: false, error: t("launcher.apiKeyNotConfigured") };
+    }
+
+    // agy 启动前短超时同步一次服务端 `/v1beta/models?client=agy`（超过 5 分钟才拉），
+    // 确保 ModelContextWindows 与模型列表及时跟上服务端调整。
+    if (installClient.id === "agy") {
+      await refreshAgyCatalogForLaunch(providerContext);
     }
 
     // 恢复路径没有面板的 selectedOptionIds：在这里补危险跳过 flag。

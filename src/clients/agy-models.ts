@@ -1,7 +1,7 @@
 import type { LaunchOption } from "./base";
 import type { Provider } from "../providers/types";
 import { PROXY_BASE_URL } from "../config";
-import { filterChatModels, getTakoModels } from "../models/tako";
+import { filterChatModels, getTakoModels, getTakoModelsAgeMs, refreshTakoModels } from "../models/tako";
 
 export type AgyProviderLike = {
   type?: string;
@@ -335,6 +335,151 @@ export function resolveAgyTierModels(
   };
 }
 
+export const AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY = "AGY_CLI_AUTO_COMPACT_OVERRIDE" as const;
+/** agy CLI 1.5.x 内置旗舰 model_profiles 检查点阈值（未受服务端窗口钳制时的默认压缩线）。 */
+export const AGY_BUILTIN_AUTO_COMPACT_THRESHOLD = 512_000;
+/** 对齐 agy 内部 GetDefaultCheckpointConfigForModel 的 40K 输出/安全缓冲预留。 */
+export const AGY_AUTO_COMPACT_RESERVE_TOKENS = 40_000;
+/** agy 启动前刷新服务端 `/v1beta/models` 缓存的最大陈旧时长（5 分钟）。 */
+export const AGY_LAUNCH_CATALOG_TTL_MS = 5 * 60 * 1000;
+const AGY_LAUNCH_REFRESH_TIMEOUT_MS = 1_200;
+const AGY_LIGHTWEIGHT_MODEL_RE = /^(?:claude-haiku-|gpt-oss-)|flash-lite/i;
+const RFC2606_NON_ROUTABLE_HOST_RE = /(?:^|\.)(?:invalid|test|example)$/i;
+
+/**
+ * 将服务端下发的模型上下文窗口（`/v1beta/models` 的 `inputTokenLimit`，源自 Tako `ModelContextWindows`）
+ * 换算为 `agy` 的自动压缩触发阈值。
+ *
+ * - 留出 `min(40K, 20%)` 安全缓冲，避免单次大工具输出在触发压缩前冲破上游硬顶（如 450K）。
+ * - 仅当换算结果低于 `agy` 内置默认压缩线（512K）时才返回覆盖值；若服务端放开到 1M 等大窗口，
+ *   返回 null，自动恢复 `agy` 原生默认行为，无需再发客户端版本。
+ */
+export function computeAgyAutoCompactTokens(contextWindow: number): number | null {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0) return null;
+  const windowTokens = Math.floor(contextWindow);
+  const reserve = Math.min(AGY_AUTO_COMPACT_RESERVE_TOKENS, Math.floor(windowTokens * 0.2));
+  const target = windowTokens - reserve;
+  if (target <= 0 || target >= AGY_BUILTIN_AUTO_COMPACT_THRESHOLD) return null;
+  return target;
+}
+
+/**
+ * 读取服务端 `/v1beta/models?client=agy` 缓存里指定模型的上下文窗口（inputTokenLimit）。
+ * 自动剥离 `models/` 前缀与 effort 后缀（如 `gemini-4-neon-xhigh` -> `gemini-4-neon`）。
+ */
+export function resolveAgyServerContextWindow(
+  providerOrConfig?: AgyProviderLike,
+  modelId?: string,
+  fallbackApiKey?: string,
+  baseEnv: Record<string, string | undefined> = process.env,
+): number | undefined {
+  const entries = getCachedAgyChatEntries(providerOrConfig, fallbackApiKey, baseEnv);
+  if (!entries?.length || !modelId?.trim()) return undefined;
+  const targetBase = normalizeAgyModelBase(modelId);
+  let matched: number | undefined;
+  for (const entry of entries) {
+    if (!Number.isFinite(entry.contextWindow) || entry.contextWindow <= 0) continue;
+    if (normalizeAgyModelBase(entry.id) === targetBase) {
+      matched = matched === undefined ? entry.contextWindow : Math.min(matched, entry.contextWindow);
+    }
+  }
+  return matched;
+}
+
+/**
+ * 根据 Tako 服务端下发的 `inputTokenLimit` 动态计算 `AGY_CLI_AUTO_COMPACT_OVERRIDE`。
+ *
+ * 规则：
+ * 1. 用户显式设置了 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 时始终尊重用户值。
+ * 2. `AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai` 时，`agy` 会直接读取 `/v1beta/models` 的
+ *    `inputTokenLimit` 按模型各自钳制，不需要 CLI 侧注入全局覆盖。
+ * 3. 默认 `openai` 协议下，`agy` 解析 `/v1/models` 会丢弃窗口字段；此时由 Tako CLI
+ *    将服务端同步来的 `inputTokenLimit` 自动桥接为 `AGY_CLI_AUTO_COMPACT_OVERRIDE`：
+ *    - 若指定了 `modelId`（如 `--model` / 面板选模 / 恢复会话），精确跟随该模型的服务端窗口；
+ *    - 若未指定模型，取主力聊天模型（排除 haiku / flash-lite / gpt-oss 等小窗口轻量模型）中
+ *      受服务端限制的最小压缩线，确保会话中切换到受限模型也不会先撞网关硬顶。
+ */
+export function resolveAgyAutoCompactOverride(
+  providerOrConfig?: AgyProviderLike,
+  fallbackApiKey?: string,
+  baseEnv: Record<string, string | undefined> = process.env,
+  opts?: { modelId?: string; wireProtocol?: string },
+): string | undefined {
+  const userOverride = baseEnv[AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY]?.trim();
+  if (userOverride) return userOverride;
+
+  const wireProtocol = (opts?.wireProtocol ?? baseEnv.AGY_LLM_GATEWAY_WIRE_PROTOCOL)?.trim().toLowerCase() || "openai";
+  if (wireProtocol === "genai") return undefined;
+
+  const entries = getCachedAgyChatEntries(providerOrConfig, fallbackApiKey, baseEnv);
+  if (!entries?.length) return undefined;
+
+  if (opts?.modelId?.trim()) {
+    const serverCtx = resolveAgyServerContextWindow(providerOrConfig, opts.modelId, fallbackApiKey, baseEnv);
+    if (serverCtx === undefined) return undefined;
+    const tokens = computeAgyAutoCompactTokens(serverCtx);
+    return tokens ? String(tokens) : undefined;
+  }
+
+  let minCompactTokens: number | null = null;
+  for (const entry of entries) {
+    if (!Number.isFinite(entry.contextWindow) || entry.contextWindow <= 0) continue;
+    const base = normalizeAgyModelBase(entry.id);
+    if (!base || AGY_LIGHTWEIGHT_MODEL_RE.test(base)) continue;
+    const tokens = computeAgyAutoCompactTokens(entry.contextWindow);
+    if (tokens !== null && (minCompactTokens === null || tokens < minCompactTokens)) {
+      minCompactTokens = tokens;
+    }
+  }
+  return minCompactTokens !== null ? String(minCompactTokens) : undefined;
+}
+
+/**
+ * 启动 `agy` 前按需短超时刷新 Tako `/v1beta/models?client=agy` 缓存（默认 5 分钟 TTL，最长等 1.5s），
+ * 让服务端 `ModelContextWindows` 调整能快速生效且绝不阻塞离线启动。
+ */
+export async function refreshAgyCatalogForLaunch(
+  providerOrConfig?: AgyProviderLike,
+  fallbackApiKey?: string,
+  baseEnv: Record<string, string | undefined> = process.env,
+  opts?: { maxAgeMs?: number; timeoutMs?: number },
+): Promise<void> {
+  if (baseEnv.TAKO_SKIP_AGY_CATALOG_REFRESH === "1") return;
+  if (!providerOrConfig || (providerOrConfig.type !== "tako" && providerOrConfig.type !== "custom")) {
+    return;
+  }
+  const gatewayUrl = resolveAgyGatewayUrl(providerOrConfig.baseUrl, baseEnv);
+  const apiKey = resolveAgyApiKey(providerOrConfig, fallbackApiKey, baseEnv);
+  if (!gatewayUrl || !apiKey) return;
+
+  try {
+    const hostname = new URL(gatewayUrl).hostname;
+    if (RFC2606_NON_ROUTABLE_HOST_RE.test(hostname)) return;
+  } catch {
+    return;
+  }
+
+  const maxAgeMs = opts?.maxAgeMs ?? AGY_LAUNCH_CATALOG_TTL_MS;
+  const age = getTakoModelsAgeMs(gatewayUrl, "gemini", apiKey);
+  if (age !== null && age < maxAgeMs) return;
+
+  const timeoutMs = opts?.timeoutMs ?? AGY_LAUNCH_REFRESH_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      refreshTakoModels(gatewayUrl, apiKey, "gemini", { timeoutMs }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        (timer as { unref?: () => void }).unref?.();
+      }),
+    ]);
+  } catch {
+    // 刷新失败静默降级到已有缓存，绝不阻断客户端启动。
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export function computeAgyGatewayEnvVars(
   providerOrConfig?: AgyProviderLike,
   fallbackApiKey?: string,
@@ -359,6 +504,12 @@ export function computeAgyGatewayEnvVars(
   envVars.AGY_LLM_GATEWAY_TIER_PRO = baseEnv.AGY_LLM_GATEWAY_TIER_PRO?.trim() || tiers.pro;
   envVars.AGY_LLM_GATEWAY_TIER_FLASH = baseEnv.AGY_LLM_GATEWAY_TIER_FLASH?.trim() || tiers.flash;
   envVars.AGY_LLM_GATEWAY_TIER_FLASH_LITE = baseEnv.AGY_LLM_GATEWAY_TIER_FLASH_LITE?.trim() || tiers.flashLite;
+  const autoCompact = resolveAgyAutoCompactOverride(providerOrConfig, fallbackApiKey, baseEnv, {
+    wireProtocol: envVars.AGY_LLM_GATEWAY_WIRE_PROTOCOL,
+  });
+  if (autoCompact) {
+    envVars[AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY] = autoCompact;
+  }
   return envVars;
 }
 

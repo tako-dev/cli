@@ -8,26 +8,37 @@ import { checkAgyManagedUpdate, installAgy } from "../installer";
 import { syncAgyFeedbackPreset } from "./agy-feedback-toggle";
 import { buildAgyStatusLineConfig, hasCustomNonTakoStatusLine } from "../statusline/inject";
 import {
+  AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY,
   type AgyProviderLike,
   buildAgyModelOptions,
+  computeAgyAutoCompactTokens,
   computeAgyGatewayEnvVars,
   normalizeAgyModelId,
   resolveAgyGatewayUrl,
+  resolveAgyServerContextWindow,
 } from "./agy-models";
 
 export {
+  AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY,
+  AGY_AUTO_COMPACT_RESERVE_TOKENS,
+  AGY_BUILTIN_AUTO_COMPACT_THRESHOLD,
   AGY_EFFORT_LEVEL_ORDER,
+  AGY_LAUNCH_CATALOG_TTL_MS,
   buildAgyModelOptions,
+  computeAgyAutoCompactTokens,
   DEFAULT_AGY_GATEWAY_MODELS,
   expandAgyGatewayModelsWithEffort,
   GEMINI_38_FLASH_EFFORT_VARIANTS,
   isAgySupportedModelId,
   normalizeAgyGatewayUrl,
   normalizeAgyModelId,
+  refreshAgyCatalogForLaunch,
   resolveAgyApiKey,
+  resolveAgyAutoCompactOverride,
   resolveAgyGatewayEffortMap,
   resolveAgyGatewayModels,
   resolveAgyGatewayUrl,
+  resolveAgyServerContextWindow,
   resolveAgyTierModels,
 } from "./agy-models";
 
@@ -371,6 +382,17 @@ export const agyClient: ClientConfig = {
       AGY_LLM_GATEWAY_URL: resolveAgyGatewayUrl(provider.baseUrl, process.env),
       ...computeAgyGatewayEnvVars(provider, undefined, process.env),
     };
+  },
+
+  getModelEnvVars(provider: ProviderContext, modelId?: string) {
+    if (!modelId?.trim()) return {};
+    if (process.env[AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY]?.trim()) return {};
+    const wireProtocol = process.env.AGY_LLM_GATEWAY_WIRE_PROTOCOL?.trim().toLowerCase() || "openai";
+    if (wireProtocol === "genai") return {};
+    const serverCtx = resolveAgyServerContextWindow(provider, modelId, undefined, process.env);
+    if (serverCtx === undefined) return {};
+    const tokens = computeAgyAutoCompactTokens(serverCtx);
+    return { [AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY]: tokens ? String(tokens) : "" };
   },
 
   async setupConfigFiles(
