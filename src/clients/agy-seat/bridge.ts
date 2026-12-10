@@ -27,6 +27,14 @@ export const BLOCKED_PRIVACY_HOSTS = new Set<string>([
   "agentregistry.googleapis.com",
 ]);
 
+export function isBlockedAutoUpdateHost(host: string): boolean {
+  const lower = host.trim().toLowerCase();
+  return (
+    lower === "antigravity-hub-auto-updater-974169037036.us-central1.run.app" ||
+    (lower.includes("auto-updater") && lower.endsWith(".run.app"))
+  );
+}
+
 const HOP_BY_HOP_HEADERS = new Set<string>([
   "connection",
   "keep-alive",
@@ -264,6 +272,15 @@ export async function startSeatLocalBridge(opts: {
             );
             return;
           }
+          if (isBlockedAutoUpdateHost(host)) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: { code: 403, message: "TAKO_SEAT_AUTO_UPDATE_DISABLED", status: "PERMISSION_DENIED" },
+              }),
+            );
+            return;
+          }
           forwardToGateway(host, req, res);
         },
       );
@@ -318,7 +335,8 @@ export async function startSeatLocalBridge(opts: {
           INTERCEPTED_GOOGLE_HOSTS.has(host) ||
           STUB_EMPTY_HOSTS.has(host) ||
           SWALLOW_TELEMETRY_HOSTS.has(host) ||
-          BLOCKED_PRIVACY_HOSTS.has(host)
+          BLOCKED_PRIVACY_HOSTS.has(host) ||
+          isBlockedAutoUpdateHost(host)
         ) {
           getMitmEndpoint(host)
             .then((ep) => {

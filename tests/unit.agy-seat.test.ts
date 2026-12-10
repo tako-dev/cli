@@ -229,6 +229,16 @@ describe("agy-seat Local CA + MITM Bridge", () => {
       });
       expect(r4.status).toBe(204);
       expect(seenPaths.some((p) => p.includes("lh3"))).toBe(false);
+
+      // 5. Antigravity auto-updater blocked locally with 403 (never hits Google)
+      const r5 = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
+        path: "/manifest/latest-mac.yml",
+        caPem: ca.certPem,
+      });
+      expect(r5.status).toBe(403);
+      expect(r5.body).toContain("TAKO_SEAT_AUTO_UPDATE_DISABLED");
     } finally {
       await bridge.close();
       await new Promise<void>((r) => mockGateway.close(() => r()));

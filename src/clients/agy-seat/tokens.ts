@@ -75,7 +75,81 @@ function tokenPaths(homeDir: string, stateDir: string) {
     backupCliPath: join(backupDir, "antigravity-oauth-token.bak"),
     backupHubPath: join(backupDir, "jetski-standalone-oauth-token.bak"),
     backupInstallIdPath: join(backupDir, "antigravity_installation_id.bak"),
+    backupLastLoginUserPath: join(backupDir, "last_login_username.bak"),
   };
+}
+
+export function resolveDesktopAppStoragePath(
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  if (platform === "darwin") {
+    return join(homeDir, "Library", "Application Support", "Antigravity", "app_storage.json");
+  }
+  if (platform === "win32") {
+    const appData = env.APPDATA?.trim() || join(homeDir, "AppData", "Roaming");
+    return join(appData, "Antigravity", "app_storage.json");
+  }
+  return join(homeDir, ".config", "Antigravity", "app_storage.json");
+}
+
+export function prepareDesktopAppStorage(
+  homeDir: string,
+  stateDir: string,
+  accountEmail: string,
+  disableAutoUpdate = true,
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env,
+): void {
+  const storagePath = resolveDesktopAppStoragePath(homeDir, platform, env);
+  const p = tokenPaths(homeDir, stateDir);
+  let root: Record<string, unknown> = {};
+  const existingRaw = readOptionalText(storagePath);
+  if (existingRaw) {
+    try {
+      const parsed = JSON.parse(existingRaw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        root = parsed as Record<string, unknown>;
+      }
+    } catch {
+      root = {};
+    }
+  }
+
+  const cleanEmail = accountEmail.trim();
+  if (cleanEmail && !existsSync(p.backupLastLoginUserPath)) {
+    const prev = typeof root["agy.onboarding.lastLoginUsername"] === "string"
+      ? root["agy.onboarding.lastLoginUsername"].trim()
+      : "";
+    if (prev && prev !== cleanEmail) {
+      atomicWriteFile(p.backupLastLoginUserPath, prev, 0o600);
+    }
+  }
+
+  const updates: Record<string, string> = {
+    "ide-install-wizard-shown": "true",
+    "agy.onboarding.lastLoginIsGcpTos": "false",
+    "agy.onboarding.welcomeModalSeen": "true",
+    "jetski.onboarding.cloudResourceDisclosureSeen": "true",
+    didAskForNotificationPermission: "true",
+  };
+  if (cleanEmail) {
+    updates["agy.onboarding.lastLoginUsername"] = cleanEmail;
+  }
+  if (disableAutoUpdate) {
+    updates.autoCheckForUpdates = "false";
+  }
+
+  let changed = false;
+  for (const [k, v] of Object.entries(updates)) {
+    if (root[k] !== v) {
+      root[k] = v;
+      changed = true;
+    }
+  }
+  if (!changed && existsSync(storagePath)) return;
+  atomicWriteFile(storagePath, JSON.stringify(root, null, 2) + "\n", 0o644);
 }
 
 function readOptionalText(path: string): string | null {
@@ -223,6 +297,28 @@ export function restorePersonalOrClearPlaceholder(homeDir: string, stateDir: str
     atomicWriteFile(p.hubInstallIdPath, raw, 0o600);
     unlinkSync(p.backupInstallIdPath);
     res.restoredInstallationId = true;
+  }
+
+  if (existsSync(p.backupLastLoginUserPath)) {
+    const prevUser = readFileSync(p.backupLastLoginUserPath, "utf8").trim();
+    if (prevUser) {
+      const storagePath = resolveDesktopAppStoragePath(homeDir);
+      let root: Record<string, unknown> = {};
+      const existingRaw = readOptionalText(storagePath);
+      if (existingRaw) {
+        try {
+          const parsed = JSON.parse(existingRaw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            root = parsed as Record<string, unknown>;
+          }
+        } catch {
+          root = {};
+        }
+      }
+      root["agy.onboarding.lastLoginUsername"] = prevUser;
+      atomicWriteFile(storagePath, JSON.stringify(root, null, 2) + "\n", 0o644);
+    }
+    unlinkSync(p.backupLastLoginUserPath);
   }
 
   return res;

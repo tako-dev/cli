@@ -16,6 +16,7 @@ import {
 import {
   applyCloudInstallationId,
   inspectPersonalGoogleAuth,
+  prepareDesktopAppStorage,
   restorePersonalOrClearPlaceholder,
   writePlaceholderTokens,
 } from "./tokens";
@@ -312,6 +313,9 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
       lease.account_email,
     );
     applyCloudInstallationId(creds.homeDir, creds.stateDir, lease.installation_id);
+    if (clientKind === "hub" || clientKind === "ide") {
+      prepareDesktopAppStorage(creds.homeDir, creds.stateDir, lease.account_email, true);
+    }
 
     const ca = SeatLocalCA.loadOrCreate(join(creds.stateDir, "ca"));
 
