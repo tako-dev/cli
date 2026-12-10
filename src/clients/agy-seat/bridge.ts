@@ -8,11 +8,24 @@ export const INTERCEPTED_GOOGLE_HOSTS = new Set<string>([
   "daily-cloudcode-pa.googleapis.com",
   "cloudcode-pa.googleapis.com",
   "aicode.googleapis.com",
+  "agentaicode.googleapis.com",
+  "businessaicode.googleapis.com",
   "www.googleapis.com",
   "oauth2.googleapis.com",
 ]);
 
 export const STUB_EMPTY_HOSTS = new Set<string>(["lh3.googleusercontent.com"]);
+
+export const SWALLOW_TELEMETRY_HOSTS = new Set<string>(["play.googleapis.com"]);
+
+export const BLOCKED_PRIVACY_HOSTS = new Set<string>([
+  "drive.googleapis.com",
+  "gmail.googleapis.com",
+  "calendar.googleapis.com",
+  "docs.googleapis.com",
+  "people.googleapis.com",
+  "agentregistry.googleapis.com",
+]);
 
 const HOP_BY_HOP_HEADERS = new Set<string>([
   "connection",
@@ -78,6 +91,7 @@ export function buildSeatChildEnv(
     REQUESTS_CA_BUNDLE: caBundlePath,
     CURL_CA_BUNDLE: caBundlePath,
     TAKO_SEAT_ACTIVE: "1",
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
   };
   Object.assign(env, setEnv);
   return { env, setEnv, unsetEnv: [...SEAT_UNSET_ENV_KEYS] };
@@ -236,6 +250,20 @@ export async function startSeatLocalBridge(opts: {
             res.end();
             return;
           }
+          if (SWALLOW_TELEMETRY_HOSTS.has(host)) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end("{}");
+            return;
+          }
+          if (BLOCKED_PRIVACY_HOSTS.has(host)) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: { code: 403, message: "TAKO_SEAT_CLOUD_ISOLATED", status: "PERMISSION_DENIED" },
+              }),
+            );
+            return;
+          }
           forwardToGateway(host, req, res);
         },
       );
@@ -286,7 +314,12 @@ export async function startSeatLocalBridge(opts: {
           return;
         }
 
-        if (INTERCEPTED_GOOGLE_HOSTS.has(host) || STUB_EMPTY_HOSTS.has(host)) {
+        if (
+          INTERCEPTED_GOOGLE_HOSTS.has(host) ||
+          STUB_EMPTY_HOSTS.has(host) ||
+          SWALLOW_TELEMETRY_HOSTS.has(host) ||
+          BLOCKED_PRIVACY_HOSTS.has(host)
+        ) {
           getMitmEndpoint(host)
             .then((ep) => {
               const inner = net.connect(ep.port, "127.0.0.1", () => {
