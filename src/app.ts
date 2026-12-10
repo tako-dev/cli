@@ -110,6 +110,7 @@ Commands:
   tako update                  Update Tako CLI to the latest version
   tako update agy [--check]    Independently check/update Antigravity (agy) via Tako managed channel
   tako agy feedback [on|off]   Toggle the Antigravity progress preset in ~/.gemini/GEMINI.md (persistent)
+  tako agy seat [cli|hub|ide]  Launch Antigravity via Tako Cloud Seat Mode (reuses ~/.tako/config.json)
   tako install <client>        Install AI coding tool
   tako quota                   Print Tako quota as JSON
   tako agent [--model X]       Start agent mode
@@ -299,6 +300,16 @@ export async function runCli(main: UiMain): Promise<void> {
   // 持久化用户开关，必须先于 `tako agy` 快捷启动拦截。
   if ((args[0] === "agy" || args[0] === "antigravity") && args[1] === "feedback") {
     const code = await runAgyFeedbackCommand(args.slice(2));
+    if (code !== 0) process.exit(code);
+    return;
+  }
+
+  // agy seat 命令：tako agy seat [start|bridge|status|release|inspect-personal|restore-personal]
+  // 以及快捷写法 `tako agy --seat [...]`（自动复用 ~/.tako/config.json 凭据）
+  if ((args[0] === "agy" || args[0] === "antigravity") && (args[1] === "seat" || args[1] === "--seat")) {
+    const { runAgySeatCommand } = await import("./clients/agy-seat");
+    const seatArgs = args[1] === "--seat" ? ["start", "cli", ...args.slice(2)] : args.slice(2);
+    const code = await runAgySeatCommand(seatArgs);
     if (code !== 0) process.exit(code);
     return;
   }
