@@ -1409,7 +1409,7 @@ describe("MCP-02: tako_generate_image tool execution (Mock HTTP E2E)", () => {
     expect(closed2.nonJsonLines).toEqual([]);
   });
 
-  it("TC-MCP02-05: defaults tako_generate_image to gpt-image-2 over POST /v1/images/generations with main Bearer apiKey", async () => {
+  it("TC-MCP02-05: defaults tako_generate_image to gpt-image-2.5-sunburst over POST /v1/images/generations with main Bearer apiKey", async () => {
     const dir = makeTempDir("tako-mcp-img-gpt2-");
     const mock = startMockTakoServer((req) => {
       if (req.method === "POST" && req.pathname === "/v1/images/generations") {
@@ -1454,7 +1454,7 @@ describe("MCP-02: tako_generate_image tool execution (Mock HTTP E2E)", () => {
     expect(httpReq.method).toBe("POST");
     expect(httpReq.pathname).toBe("/v1/images/generations");
     expect(httpReq.headers["authorization"]).toBe(`Bearer ${MAIN_API_KEY}`);
-    expect(httpReq.bodyJson?.model).toBe("gpt-image-2");
+    expect(httpReq.bodyJson?.model).toBe("gpt-image-2.5-sunburst");
     expect(httpReq.bodyJson?.size).toBe("1792x1024");
 
     expect(resp.error).toBeUndefined();

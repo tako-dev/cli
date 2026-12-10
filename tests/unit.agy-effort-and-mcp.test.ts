@@ -24,6 +24,7 @@ import {
 } from "../src/models/tako";
 import {
   MIN_MCP_VERSION,
+  TAKO_DEFAULT_IMAGE_MODEL,
   TAKO_MCP_INITIALIZE_INSTRUCTIONS,
   TAKO_MCP_SERVER_NAME,
   TAKO_MCP_TOOLS,
@@ -526,6 +527,7 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
     expect(imgSchema.required).toEqual(["prompt"]);
     expect(imgSchema.properties.aspect_ratio.enum).toEqual(["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"]);
     expect(imgSchema.properties.input_image_paths).toBeDefined();
+    expect(imgSchema.properties.models.maxItems).toBe(4);
     expect(imgSchema.properties.size).toBeDefined();
     expect(imgSchema.properties.upscale.enum).toEqual(["1k", "2k", "4k"]);
     expect(imgSchema.properties.thinking.enum).toEqual(["low", "medium", "high"]);
@@ -775,7 +777,7 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
     }
   });
 
-  it("executes default gpt-image-2 and multi-ref grok-imagine-image-quality against mock HTTP server", async () => {
+  it("executes default gpt-image-2.5-sunburst and multi-ref grok-imagine-image-quality against mock HTTP server", async () => {
     const requests: Array<{ path: string; auth: string | null; contentType: string; json?: Record<string, unknown> }> = [];
     const server = Bun.serve({
       port: 0,
@@ -815,7 +817,7 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
       expect(requests[0]).toMatchObject({
         path: "/v1/images/generations",
         auth: "Bearer cr_openai_key",
-        json: { model: "gpt-image-2", prompt: "red minimalist logo", size: "1792x1024", response_format: "b64_json" },
+        json: { model: "gpt-image-2.5-sunburst", prompt: "red minimalist logo", size: "1792x1024", response_format: "b64_json" },
       });
 
       const singleEditRes = await executeTakoGenerateImage(
@@ -846,6 +848,121 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
         { env, cwd: outDir },
       );
       expect(grokTooMany.isError).toBe(true);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  it("resolves image models: sunburst default, explicit passthrough, models[] dedupe and limits", async () => {
+    const { imageModelSlug, resolveImageModels } = await import("../src/mcp/image-tool");
+
+    expect(TAKO_DEFAULT_IMAGE_MODEL).toBe("gpt-image-2.5-sunburst");
+    expect(resolveImageModels({ prompt: "x" })).toEqual({ models: ["gpt-image-2.5-sunburst"] });
+    // An explicit user choice is never overridden by the new default.
+    expect(resolveImageModels({ model: "gpt-image-2" })).toEqual({ models: ["gpt-image-2"] });
+    expect(resolveImageModels({ model: "models/wan2.7-image-pro" })).toEqual({ models: ["wan2.7-image-pro"] });
+    // models[] takes precedence, keeps order and dedupes.
+    expect(
+      resolveImageModels({
+        model: "ignored",
+        models: ["gpt-image-2.5-sunburst", "nano-banana-2.1", "gpt-image-2.5-sunburst"],
+      }),
+    ).toEqual({ models: ["gpt-image-2.5-sunburst", "nano-banana-2.1"] });
+    // Empty / whitespace-only models[] falls back to model or the default.
+    expect(resolveImageModels({ models: [] })).toEqual({ models: ["gpt-image-2.5-sunburst"] });
+    expect(resolveImageModels({ models: ["  "], model: "gpt-image-2.5-flare" })).toEqual({
+      models: ["gpt-image-2.5-flare"],
+    });
+    // At most 4 models; non-string entries are rejected.
+    expect(resolveImageModels({ models: ["a", "b", "c", "d", "e"] }).error).toBeDefined();
+    expect(resolveImageModels({ models: ["a", "b", "c", "d"] }).models).toHaveLength(4);
+    expect(resolveImageModels({ models: [1] }).error).toBeDefined();
+
+    expect(imageModelSlug("gpt-image-2.5-sunburst")).toBe("gpt-image-2.5-sunburst");
+    expect(imageModelSlug("google/nano banana")).toBe("google-nano-banana");
+    expect(imageModelSlug("  ")).toBe("model");
+  });
+
+  it("runs models[] in parallel with model-suffixed files and keeps partial successes", async () => {
+    const pngAlt = Buffer.concat([PNG_1X1_BYTES, Buffer.from([1])]);
+    const requests: Array<{ path: string; json?: Record<string, unknown> }> = [];
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const contentType = req.headers.get("content-type") ?? "";
+        const json = contentType.includes("application/json")
+          ? ((await req.json()) as Record<string, unknown>)
+          : undefined;
+        requests.push({ path: url.pathname, json });
+
+        if (url.pathname.startsWith("/v1beta/models/gemini-3.1-flash-image:generateContent")) {
+          return Response.json({ error: { message: "upstream exploded" } }, { status: 500 });
+        }
+        if (url.pathname === "/v1/images/generations") {
+          if (json?.model === "nano-banana-2.1") {
+            return Response.json({ data: [{ b64_json: pngAlt.toString("base64") }] });
+          }
+          return Response.json({ data: [{ b64_json: PNG_1X1_BASE64 }] });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const env = { TAKO_MCP_BASE_URL: `http://127.0.0.1:${server.port}`, TAKO_MCP_API_KEY: "cr_parallel_key" };
+      const outDir = join(tmp, "parallel-img");
+      mkdirSync(outDir, { recursive: true });
+
+      const res = await executeTakoGenerateImage(
+        {
+          prompt: "compare prompt",
+          models: ["gpt-image-2.5-sunburst", "nano-banana-2.1", "gemini-3.1-flash-image"],
+          output_path: "compare.png",
+        },
+        { env, cwd: outDir },
+      );
+
+      expect(res.isError).toBeUndefined();
+      const summary = JSON.parse((res.content[0] as { text: string }).text);
+      expect(summary.succeeded).toBe(2);
+      expect(summary.failed).toBe(1);
+      expect(summary.results).toHaveLength(3);
+      const byModel = Object.fromEntries(
+        (summary.results as Array<Record<string, unknown>>).map((r) => [r.model, r]),
+      );
+      expect(byModel["gpt-image-2.5-sunburst"]).toMatchObject({
+        ok: true,
+        saved_path: join(outDir, "compare-gpt-image-2.5-sunburst.png"),
+      });
+      expect(byModel["nano-banana-2.1"]).toMatchObject({
+        ok: true,
+        saved_path: join(outDir, "compare-nano-banana-2.1.png"),
+      });
+      expect(byModel["gemini-3.1-flash-image"]).toMatchObject({ ok: false });
+      expect(String(byModel["gemini-3.1-flash-image"]!.error)).toContain("500");
+
+      // Both successful images survive, with distinct model-suffixed names.
+      expect(Buffer.compare(readFileSync(join(outDir, "compare-gpt-image-2.5-sunburst.png")), PNG_1X1_BYTES)).toBe(0);
+      expect(Buffer.compare(readFileSync(join(outDir, "compare-nano-banana-2.1.png")), pngAlt)).toBe(0);
+      expect(existsSync(join(outDir, "compare.png"))).toBe(false);
+      // Both successful images are attached for inline comparison.
+      expect(res.content.filter((item) => item.type === "image")).toHaveLength(2);
+      // Exactly one paid request per model — failures are never retried.
+      expect(requests).toHaveLength(3);
+
+      // Explicit single model keeps the legacy single-image shape and file path.
+      const single = await executeTakoGenerateImage(
+        { prompt: "explicit model", model: "gpt-image-2", output_path: "single.png" },
+        { env, cwd: outDir },
+      );
+      expect(single.isError).toBeUndefined();
+      expect(requests).toHaveLength(4);
+      expect(requests[3]?.json?.model).toBe("gpt-image-2");
+      expect(existsSync(join(outDir, "single.png"))).toBe(true);
+      const singleSummary = JSON.parse((single.content[0] as { text: string }).text);
+      expect(singleSummary.model).toBe("gpt-image-2");
+      expect(singleSummary.saved_path).toBe(join(outDir, "single.png"));
     } finally {
       server.stop(true);
     }

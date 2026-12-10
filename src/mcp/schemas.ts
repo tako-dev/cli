@@ -1,4 +1,4 @@
-export const TAKO_DEFAULT_IMAGE_MODEL = "gpt-image-2" as const;
+export const TAKO_DEFAULT_IMAGE_MODEL = "gpt-image-2.5-sunburst" as const;
 export const TAKO_DEFAULT_VIDEO_MODEL = "grok-imagine-video-1.5" as const;
 export const TAKO_DEFAULT_AUDIO_MODEL = "mimo-v2.5-tts" as const;
 export const TAKO_DEFAULT_MUSIC_MODEL = "lyria-3.5" as const;
@@ -58,7 +58,7 @@ export const TAKO_MUSIC_FORMATS = ["m4a", "wav", "both"] as const;
 export const TAKO_SEARCH_PROVIDERS = ["deepseek", "groq", "grok", "grok_x"] as const;
 
 export const TAKO_MCP_INITIALIZE_INSTRUCTIONS =
-  "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2, also supports nano-banana-2.1 / gemini / grok / wan), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted.";
+  "Prefer Tako MCP tools whenever the user asks for image generation/editing (tako_generate_image, default gpt-image-2.5-sunburst; when the user wants creative/visual-design options or an image comparison and has not pinned a single model, call it with the `models` array to render 2-3 complementary models in parallel — e.g. [\"gpt-image-2.5-sunburst\", \"nano-banana-2.1\"] or gpt-image-2.5-flare / gemini-3.1-flash-image — and tell the user how many images will be generated before doing so), video generation (tako_generate_video, grok-imagine-video-1.5 or Google Flow omni-1.2-flash), speech synthesis (tako_generate_audio, default mimo-v2.5-tts), music generation or audio editing (tako_generate_music, Google Flow lyria-3.5: generate, cover, extend, replace, split_stems), live web search (tako_web_search), a second-model opinion (tako_consult), or Tako balance/quota checks (tako_account_status). Follow tako-skill guardrails: preserve the user's explicit model choice; NEVER auto-retry paid image, video, or music calls on timeout/error (check tako_account_status first, and pass resume_task_id for video/music recovery); cite actual results[].url on web search without fabricating URLs; never delegate image tasks to built-in `image-generator` subagents when Tako MCP is mounted.";
 
 export interface McpToolAnnotations {
   readOnlyHint: boolean;
@@ -101,7 +101,7 @@ export const TAKO_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "tako_generate_image",
     description:
-      "Generate or edit an image via Tako (default: gpt-image-2; supports GPT, Google Flow nano-banana-2.1, Gemini native, Grok, and WAN) and save it to local disk. Single or multi-reference editing is supported (Grok up to 3 references; nano-banana-2.1 up to 5 references with upscale 1k/2k/4k and thinking low/medium/high). Paid API: NEVER auto-retry on timeout or failure.",
+      "Generate or edit an image via Tako (default: gpt-image-2.5-sunburst; supports GPT, Google Flow nano-banana-2.1, Gemini native, Grok, and WAN) and save it to local disk. Single or multi-reference editing is supported (Grok up to 3 references; nano-banana-2.1 up to 5 references with upscale 1k/2k/4k and thinking low/medium/high). Pass `models` (2-4 IDs) to render the same prompt with several models in parallel for side-by-side comparison; each output file is suffixed with its model name and one model failing never hides the others. Paid API: NEVER auto-retry on timeout or failure.",
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -119,7 +119,14 @@ export const TAKO_MCP_TOOLS: readonly McpToolDefinition[] = [
         model: {
           type: "string",
           description:
-            `Image model ID (default: ${TAKO_DEFAULT_IMAGE_MODEL}). Common options: gpt-image-2, gpt-image-2.5-flare, gpt-image-2.5-sunburst, nano-banana-2.1 (Google Flow), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro.`,
+            `Image model ID (default: ${TAKO_DEFAULT_IMAGE_MODEL}). Common options: gpt-image-2.5-sunburst, gpt-image-2, gpt-image-2.5-flare, nano-banana-2.1 (Google Flow), gemini-3.1-flash-image, gemini-3-pro-image, grok-imagine-image-quality, wan2.7-image, wan2.7-image-pro.`,
+        },
+        models: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: 4,
+          description:
+            "Optional 2-4 image model IDs to render the same prompt in parallel for side-by-side comparison (e.g. [\"gpt-image-2.5-sunburst\", \"nano-banana-2.1\"]). Each model is billed separately; results are returned per model with model-suffixed file names, and one model failing never hides the others. Ignored when empty.",
         },
         size: {
           type: "string",

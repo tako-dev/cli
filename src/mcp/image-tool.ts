@@ -6,6 +6,7 @@ import {
   TAKO_IMAGE_ASPECT_RATIOS,
   TAKO_IMAGE_THINKING_LEVELS,
   TAKO_IMAGE_UPSCALES,
+  type McpContentItem,
   type McpToolDeps,
   type McpToolResult,
 } from "./schemas";
@@ -27,6 +28,66 @@ const VALID_ASPECT_RATIO_SET = new Set<string>(TAKO_IMAGE_ASPECT_RATIOS);
 const VALID_FLOW_ASPECT_RATIO_SET = new Set<string>(TAKO_FLOW_IMAGE_ASPECT_RATIOS);
 const VALID_UPSCALE_SET = new Set<string>(TAKO_IMAGE_UPSCALES);
 const VALID_THINKING_SET = new Set<string>(TAKO_IMAGE_THINKING_LEVELS);
+
+/** Upper bound for `models[]` to avoid accidentally burning a lot of quota. */
+export const TAKO_MAX_PARALLEL_IMAGE_MODELS = 4;
+
+/** Filesystem-safe model identifier used to keep parallel outputs distinct. */
+export function imageModelSlug(model: string): string {
+  const slug = model
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9.]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || "model";
+}
+
+/**
+ * Resolve the models requested by the caller.
+ *
+ * - `models: ["a", "b"]` → parallel generation across each entry (deduped, max 4).
+ * - otherwise `model` (explicit user choice, never overridden) or the default.
+ */
+export function resolveImageModels(args: Record<string, unknown>): { models: string[]; error?: string } {
+  const models: string[] = [];
+  const seen = new Set<string>();
+  const rawModels = args?.models;
+  if (rawModels !== undefined && rawModels !== null) {
+    if (!Array.isArray(rawModels)) {
+      return { models: [], error: "'models' must be an array of model ID strings." };
+    }
+    for (const item of rawModels) {
+      if (typeof item !== "string") {
+        return { models: [], error: "'models' must be an array of model ID strings." };
+      }
+      // Whitespace-only entries are treated like an absent `model`.
+      const trimmed = item.trim().replace(/^models\//i, "");
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      models.push(trimmed);
+    }
+    if (models.length > TAKO_MAX_PARALLEL_IMAGE_MODELS) {
+      return {
+        models: [],
+        error: `'models' supports at most ${TAKO_MAX_PARALLEL_IMAGE_MODELS} models per call to avoid burning quota.`,
+      };
+    }
+  }
+  if (models.length === 0) {
+    const rawModel = typeof args?.model === "string" ? args.model.trim() : "";
+    models.push(rawModel ? rawModel.replace(/^models\//i, "") : TAKO_DEFAULT_IMAGE_MODEL);
+  }
+  return { models };
+}
+
+/** Structured metadata filled by a successful single-model generation. */
+interface ImageExecutionMeta {
+  savedPath?: string;
+  mimeType?: string;
+  bytes?: number;
+  referencesUsed?: number;
+  note?: string;
+}
 
 function isFlowImageModel(model: string): boolean {
   const lower = model.trim().toLowerCase();
@@ -127,16 +188,15 @@ export async function readImageRef(filePath: string): Promise<{ bytes: Buffer; m
   return { bytes, mimeType, dataUri: `data:${mimeType};base64,${bytes.toString("base64")}` };
 }
 
-export async function executeTakoGenerateImage(
+async function generateSingleImage(
   args: Record<string, unknown>,
-  deps?: McpToolDeps,
+  model: string,
+  deps: McpToolDeps | undefined,
+  meta: ImageExecutionMeta,
+  fileSuffix?: string,
 ): Promise<McpToolResult> {
   const prompt = typeof args?.prompt === "string" ? args.prompt.trim() : "";
   if (!prompt) return errorResult("'prompt' is required and must be a non-empty string.");
-
-  const rawModel = typeof args?.model === "string" ? args.model.trim() : "";
-  const model = (rawModel ? rawModel.replace(/^models\//i, "") : TAKO_DEFAULT_IMAGE_MODEL).trim();
-  if (!model || /[\\/]/.test(model)) return errorResult(`Invalid model ID "${rawModel}".`);
 
   let aspectRatio: string | undefined;
   if (args?.aspect_ratio !== undefined && args.aspect_ratio !== null && args.aspect_ratio !== "") {
@@ -258,13 +318,19 @@ export async function executeTakoGenerateImage(
     const detected = detectImageFormatFromBytes(imageBytes);
     const finalMime = hasExplicitMime ? mimeType : (detected?.mimeType ?? mimeType);
     const ext = hasExplicitMime ? extensionForMimeType(finalMime) : (detected?.ext ?? extensionForMimeType(finalMime));
-    const outputPath = resolveOutputFilePath(args?.output_path, "tako-image", ext, deps);
+    const outputPath = resolveOutputFilePath(args?.output_path, "tako-image", ext, deps, fileSuffix);
 
     try {
       await writeOutputFileAtomic(outputPath, imageBytes);
     } catch (err) {
       return errorResult(`Failed to write generated image to "${outputPath}": ${err instanceof Error ? err.message : String(err)}`);
     }
+
+    meta.savedPath = outputPath;
+    meta.mimeType = finalMime;
+    meta.bytes = imageBytes.length;
+    meta.referencesUsed = refCollected.paths.length;
+    if (captions.length > 0) meta.note = captions.join("\n");
 
     const summaryLines = [
       `Image saved to: ${outputPath}`,
@@ -378,12 +444,17 @@ export async function executeTakoGenerateImage(
     return errorResult("Downloaded image bytes failed PNG/JPEG/WebP header check; do NOT auto-retry.");
   }
 
-  const outputPath = resolveOutputFilePath(args?.output_path, "tako-image", detected.ext, deps);
+  const outputPath = resolveOutputFilePath(args?.output_path, "tako-image", detected.ext, deps, fileSuffix);
   try {
     await writeOutputFileAtomic(outputPath, imageBytes);
   } catch (err) {
     return errorResult(`Failed to write generated image to "${outputPath}": ${err instanceof Error ? err.message : String(err)}`);
   }
+
+  meta.savedPath = outputPath;
+  meta.mimeType = detected.mimeType;
+  meta.bytes = imageBytes.length;
+  meta.referencesUsed = refCollected.paths.length;
 
   const summary = JSON.stringify({
     saved_path: outputPath,
@@ -398,4 +469,74 @@ export async function executeTakoGenerateImage(
       { type: "image", data: imageBytes.toString("base64"), mimeType: detected.mimeType },
     ],
   };
+}
+
+export async function executeTakoGenerateImage(
+  args: Record<string, unknown>,
+  deps?: McpToolDeps,
+): Promise<McpToolResult> {
+  const resolved = resolveImageModels(args);
+  if (resolved.error) return errorResult(resolved.error);
+  const models = resolved.models;
+  for (const model of models) {
+    if (!model || /[\\/]/.test(model)) return errorResult(`Invalid model ID "${model}".`);
+  }
+
+  // Single model keeps the exact legacy behavior and output shape.
+  if (models.length === 1) {
+    return generateSingleImage(args, models[0]!, deps, {});
+  }
+
+  // Each model is an independent paid request. Per-model failures are collected and
+  // never retried, and never cancel or hide the other models' successful images.
+  const settled = await Promise.all(
+    models.map(async (model) => {
+      const meta: ImageExecutionMeta = {};
+      let result: McpToolResult;
+      try {
+        result = await generateSingleImage(args, model, deps, meta, imageModelSlug(model));
+      } catch (err) {
+        result = errorResult(`Image request failed (do NOT auto-retry): ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { model, result, meta };
+    }),
+  );
+
+  const results: Array<Record<string, unknown>> = [];
+  const images: McpContentItem[] = [];
+  let succeeded = 0;
+  for (const { model, result, meta } of settled) {
+    if (result.isError || !meta.savedPath) {
+      const errorText = result.content.find((item) => item.type === "text") as { text?: string } | undefined;
+      results.push({ model, ok: false, error: errorText?.text ?? "image generation failed" });
+      continue;
+    }
+    succeeded += 1;
+    results.push({
+      model,
+      ok: true,
+      saved_path: meta.savedPath,
+      mime_type: meta.mimeType,
+      bytes: meta.bytes,
+      references_used: meta.referencesUsed ?? 0,
+      ...(meta.note ? { note: meta.note } : {}),
+    });
+    const imageItem = result.content.find((item) => item.type === "image");
+    if (imageItem) images.push(imageItem);
+  }
+
+  const summary = JSON.stringify(
+    {
+      models,
+      succeeded,
+      failed: results.length - succeeded,
+      results,
+    },
+    null,
+    2,
+  );
+  if (succeeded === 0) {
+    return errorResult(`All image models failed (do NOT auto-retry): ${summary}`);
+  }
+  return { content: [{ type: "text", text: summary }, ...images] };
 }
