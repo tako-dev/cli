@@ -14,9 +14,17 @@ export const INTERCEPTED_GOOGLE_HOSTS = new Set<string>([
   "oauth2.googleapis.com",
 ]);
 
-export const STUB_EMPTY_HOSTS = new Set<string>(["lh3.googleusercontent.com"]);
+export const STUB_EMPTY_HOSTS = new Set<string>([
+  "lh3.googleusercontent.com",
+  "fonts.googleapis.com",
+  "fonts.gstatic.com",
+]);
 
-export const SWALLOW_TELEMETRY_HOSTS = new Set<string>(["play.googleapis.com"]);
+export const SWALLOW_TELEMETRY_HOSTS = new Set<string>([
+  "play.googleapis.com",
+  "feedback-pa.googleapis.com",
+  "safebrowsing.googleapis.com",
+]);
 
 export const BLOCKED_PRIVACY_HOSTS = new Set<string>([
   "drive.googleapis.com",
