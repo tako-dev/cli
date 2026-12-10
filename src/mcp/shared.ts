@@ -125,13 +125,26 @@ export function resolveOutputFilePath(
   prefix: string,
   extWithDot: string,
   deps?: McpToolDeps,
+  nameSuffix?: string,
 ): string {
   const trimmed = typeof rawOutputPath === "string" ? rawOutputPath.trim() : "";
-  if (trimmed) return resolveUserPath(trimmed, deps);
+  const suffix = nameSuffix?.trim();
+  if (trimmed) {
+    const resolved = resolveUserPath(trimmed, deps);
+    if (!suffix) return resolved;
+    // Insert the suffix before the final extension so parallel outputs never collide.
+    const dot = resolved.lastIndexOf(".");
+    const sep = Math.max(resolved.lastIndexOf("/"), resolved.lastIndexOf("\\"));
+    if (dot > sep) {
+      return `${resolved.slice(0, dot)}-${suffix}${resolved.slice(dot)}`;
+    }
+    return `${resolved}-${suffix}`;
+  }
   const cwd = deps?.cwd || process.cwd();
   const now = deps?.now ? deps.now() : new Date();
   const normalizedExt = extWithDot.startsWith(".") ? extWithDot : `.${extWithDot}`;
-  return join(cwd, `${prefix}-${formatTimestamp(now)}${normalizedExt}`);
+  const stem = suffix ? `${prefix}-${formatTimestamp(now)}-${suffix}` : `${prefix}-${formatTimestamp(now)}`;
+  return join(cwd, `${stem}${normalizedExt}`);
 }
 
 export function extensionForMimeType(mimeType: string): string {
