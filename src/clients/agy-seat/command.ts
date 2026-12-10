@@ -318,6 +318,7 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
     let lastAlertAt = 0;
     const bridge = await startSeatLocalBridge({
       gatewayUrl: creds.gatewayUrl,
+      leaseToken: lease.lease_token,
       ca,
       onStatus(ev) {
         const now = Date.now();
@@ -344,7 +345,12 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
       },
     });
 
-    const { env: childEnv, setEnv, unsetEnv } = buildSeatChildEnv(process.env, bridge.proxyUrl, ca.certPath);
+    const { env: childEnv, setEnv, unsetEnv } = buildSeatChildEnv(
+      process.env,
+      bridge.proxyUrl,
+      ca.certPath,
+      ca.bundlePath,
+    );
 
     const cleanup = async () => {
       await bridge.close().catch(() => {});
@@ -363,6 +369,7 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
         gateway_url: creds.gatewayUrl,
         proxy_url: bridge.proxyUrl,
         ca_cert_path: ca.certPath,
+        ca_bundle_path: ca.bundlePath,
         lease_id: lease.lease_id,
         account_code: lease.account_code,
         account_email: lease.account_email,

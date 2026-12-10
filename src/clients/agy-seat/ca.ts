@@ -1,6 +1,7 @@
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { rootCertificates } from "node:tls";
 
 // Minimal zero-dependency RFC 5280 ASN.1 DER encoder for ECDSA P-256 X.509v3 certificates.
 // Works identically across macOS, Windows, and Linux with zero external openssl dependency.
@@ -223,16 +224,52 @@ export interface LeafCert {
   keyPem: string;
 }
 
+function writeCaBundle(bundlePath: string, seatCaPem: string): void {
+  const parts: string[] = [];
+  if (Array.isArray(rootCertificates) && rootCertificates.length > 0) {
+    parts.push(...rootCertificates);
+  } else {
+    for (const sysPath of [
+      "/etc/ssl/cert.pem",
+      "/etc/ssl/certs/ca-certificates.crt",
+      "/etc/pki/tls/certs/ca-bundle.crt",
+    ]) {
+      if (existsSync(sysPath)) {
+        try {
+          const raw = readFileSync(sysPath, "utf8");
+          if (raw.includes("BEGIN CERTIFICATE")) {
+            parts.push(raw.trim());
+            break;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  parts.push(seatCaPem.trim());
+  writeFileSync(bundlePath, `${parts.join("\n")}\n`, { mode: 0o644 });
+}
+
 export class SeatLocalCA {
   readonly certPath: string;
+  readonly bundlePath: string;
   readonly keyPath: string;
   readonly certPem: string;
   private readonly keyPem: string;
   private readonly caKeyId: Buffer;
   private readonly leafCache = new Map<string, LeafCert>();
 
-  private constructor(certPath: string, keyPath: string, certPem: string, keyPem: string, caKeyId: Buffer) {
+  private constructor(
+    certPath: string,
+    bundlePath: string,
+    keyPath: string,
+    certPem: string,
+    keyPem: string,
+    caKeyId: Buffer,
+  ) {
     this.certPath = certPath;
+    this.bundlePath = bundlePath;
     this.keyPath = keyPath;
     this.certPem = certPem;
     this.keyPem = keyPem;
@@ -242,6 +279,7 @@ export class SeatLocalCA {
   static loadOrCreate(caDir: string): SeatLocalCA {
     mkdirSync(caDir, { recursive: true, mode: 0o700 });
     const certPath = join(caDir, "ca.crt");
+    const bundlePath = join(caDir, "ca-bundle.pem");
     const keyPath = join(caDir, "ca.key");
 
     if (existsSync(certPath) && existsSync(keyPath)) {
@@ -251,7 +289,8 @@ export class SeatLocalCA {
         if (certPem.includes("BEGIN CERTIFICATE") && keyPem.includes("BEGIN PRIVATE KEY")) {
           // Derive deterministic key id from cert DER (or re-sign smoothly)
           const caKeyId = createHash("sha1").update(pemToDer(certPem)).digest();
-          return new SeatLocalCA(certPath, keyPath, certPem, keyPem, caKeyId);
+          writeCaBundle(bundlePath, certPem);
+          return new SeatLocalCA(certPath, bundlePath, keyPath, certPem, keyPem, caKeyId);
         }
       } catch {
         // Fall through to fresh CA generation if corrupted
@@ -277,7 +316,8 @@ export class SeatLocalCA {
 
     writeFileSync(keyPath, keyPem, { mode: 0o600 });
     writeFileSync(certPath, certPem, { mode: 0o644 });
-    return new SeatLocalCA(certPath, keyPath, certPem, keyPem, caKeyId);
+    writeCaBundle(bundlePath, certPem);
+    return new SeatLocalCA(certPath, bundlePath, keyPath, certPem, keyPem, caKeyId);
   }
 
   issueLeaf(hostname: string): LeafCert {

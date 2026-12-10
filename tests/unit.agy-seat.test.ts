@@ -140,11 +140,23 @@ describe("agy-seat Local CA + MITM Bridge", () => {
     const ca = SeatLocalCA.loadOrCreate(join(dir, "ca"));
 
     const seenPaths: string[] = [];
+    const seenAuths: string[] = [];
     const mockGateway = http.createServer((req, res) => {
       seenPaths.push(req.url || "");
+      seenAuths.push(String(req.headers.authorization || ""));
       if ((req.url || "").includes("/oauth2/v3/tokeninfo")) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ email: "seat@example.com", expires_in: 3599 }));
+        return;
+      }
+      if ((req.url || "").includes("/proxy/oauth2.googleapis.com/token")) {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(Buffer.from(c)));
+        req.on("end", () => {
+          const body = Buffer.concat(chunks).toString("utf8");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ access_token: "ya29.tako-seat.active", seen_body: body }));
+        });
         return;
       }
       if ((req.url || "").includes("exhausted")) {
@@ -163,20 +175,26 @@ describe("agy-seat Local CA + MITM Bridge", () => {
     const statusEvents: Array<{ host: string; path: string; statusCode: number }> = [];
     const bridge = await startSeatLocalBridge({
       gatewayUrl: `http://127.0.0.1:${gwPort}`,
+      leaseToken: "ya29.tako-seat.active",
       ca,
       onStatus: (ev) => statusEvents.push(ev),
     });
 
     try {
-      // 1. Desktop Hub tokeninfo?access_token=...
+      // 1. Desktop Hub tokeninfo?access_token=<stale personal keychain token> must rewrite to active leaseToken!
       const r1 = await httpsViaConnectProxy({
         proxyPort: bridge.port,
         targetHost: "www.googleapis.com",
-        path: "/oauth2/v3/tokeninfo?access_token=ya29.tako-seat.demo",
+        path: "/oauth2/v3/tokeninfo?access_token=ya29.personal_from_keychain",
         caPem: ca.certPem,
+        headers: { Authorization: "Bearer ya29.personal_from_keychain" },
       });
       expect(r1.status).toBe(200);
       expect(JSON.parse(r1.body).email).toBe("seat@example.com");
+      expect(seenPaths[0]).toContain("access_token=ya29.tako-seat.active");
+      expect(seenPaths[0]).not.toContain("personal_from_keychain");
+      expect(seenAuths[0]).toBe("Bearer ya29.tako-seat.active");
+      expect(readFileSync(ca.bundlePath, "utf8").split("BEGIN CERTIFICATE").length - 1).toBeGreaterThanOrEqual(2);
 
       // 2. Cloud Code streaming endpoint
       const r2 = await httpsViaConnectProxy({

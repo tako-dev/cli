@@ -57,6 +57,7 @@ export function buildSeatChildEnv(
   baseEnv: Record<string, string | undefined>,
   proxyUrl: string,
   caCertPath: string,
+  caBundlePath: string = caCertPath,
 ): { env: Record<string, string>; setEnv: Record<string, string>; unsetEnv: string[] } {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(baseEnv)) {
@@ -73,9 +74,9 @@ export function buildSeatChildEnv(
     NO_PROXY: "localhost,127.0.0.1,::1",
     no_proxy: "localhost,127.0.0.1,::1",
     NODE_EXTRA_CA_CERTS: caCertPath,
-    SSL_CERT_FILE: caCertPath,
-    REQUESTS_CA_BUNDLE: caCertPath,
-    CURL_CA_BUNDLE: caCertPath,
+    SSL_CERT_FILE: caBundlePath,
+    REQUESTS_CA_BUNDLE: caBundlePath,
+    CURL_CA_BUNDLE: caBundlePath,
     TAKO_SEAT_ACTIVE: "1",
   };
   Object.assign(env, setEnv);
@@ -110,8 +111,30 @@ interface InternalTlsEndpoint {
   server: https.Server;
 }
 
+function rewriteAccessTokenQuery(pathAndQuery: string, leaseToken?: string): string {
+  if (!leaseToken) return pathAndQuery;
+  const qIdx = pathAndQuery.indexOf("?");
+  if (qIdx === -1) return pathAndQuery;
+  const pathPart = pathAndQuery.slice(0, qIdx);
+  const queryPart = pathAndQuery.slice(qIdx + 1);
+  let changed = false;
+  const rewritten = queryPart
+    .split("&")
+    .map((part) => {
+      const eq = part.indexOf("=");
+      if (eq > 0 && part.slice(0, eq) === "access_token") {
+        changed = true;
+        return `access_token=${leaseToken}`;
+      }
+      return part;
+    })
+    .join("&");
+  return changed ? `${pathPart}?${rewritten}` : pathAndQuery;
+}
+
 export async function startSeatLocalBridge(opts: {
   gatewayUrl: string;
+  leaseToken?: string;
   ca: SeatLocalCA;
   onStatus?: (ev: BridgeStatusEvent) => void;
 }): Promise<SeatLocalBridge> {
@@ -121,10 +144,31 @@ export async function startSeatLocalBridge(opts: {
 
   const forwardToGateway = (targetHost: string, req: http.IncomingMessage, res: http.ServerResponse) => {
     const rawPath = req.url || "/";
-    const normalizedPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+    const normalizedPath = rewriteAccessTokenQuery(rawPath.startsWith("/") ? rawPath : `/${rawPath}`, opts.leaseToken);
     const proxyPath = `${gatewayBasePath}/proxy/${targetHost}${normalizedPath}`;
     const headers = copyFilteredHeaders(req.headers);
+    const isOAuthRefresh = targetHost === "oauth2.googleapis.com";
     headers.host = gatewayBase.host;
+    if (opts.leaseToken) {
+      for (const key of Object.keys(headers)) {
+        const lower = key.toLowerCase();
+        if (lower === "authorization") {
+          delete headers[key];
+        } else if (isOAuthRefresh && (lower === "content-length" || lower === "content-type")) {
+          delete headers[key];
+        }
+      }
+      headers.authorization = `Bearer ${opts.leaseToken}`;
+    }
+
+    const oauthBody =
+      isOAuthRefresh && opts.leaseToken
+        ? Buffer.from(`grant_type=refresh_token&refresh_token=${opts.leaseToken}`, "utf8")
+        : null;
+    if (oauthBody) {
+      headers["content-type"] = "application/x-www-form-urlencoded";
+      headers["content-length"] = String(oauthBody.length);
+    }
 
     const reqFn = gatewayIsHttps ? https.request : http.request;
     const upReq = reqFn(
@@ -167,7 +211,12 @@ export async function startSeatLocalBridge(opts: {
       if (!res.writableEnded) upReq.destroy();
     });
 
-    req.pipe(upReq);
+    if (oauthBody) {
+      req.resume();
+      upReq.end(oauthBody);
+    } else {
+      req.pipe(upReq);
+    }
   };
 
   // Lazy per-host local HTTPS endpoints (max 6 hosts). Piping CONNECT sockets into real
