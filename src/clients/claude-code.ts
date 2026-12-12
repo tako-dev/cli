@@ -12,6 +12,12 @@ import { BUNDLED_ENTRIES } from "../models/bundled";
 import { TAKO_DIR } from "../config";
 import { clientVersionMeets, getInstalledClientVersion } from "../installer";
 import { getFreshTakoModels } from "../models/tako";
+import {
+  buildClaudeContextWindowEnv,
+  findServerCatalogEntry,
+  formatClaudeWireModelId,
+  resolveEffectiveCliModelSpec,
+} from "./runtime-config";
 
 const CLAUDE_SETTINGS_PATH = join(homedir(), ".claude", "settings.json");
 const TAKO_CLAUDE_SETTINGS_DIR = join(TAKO_DIR, "claude-code", "launch-settings");
@@ -144,19 +150,13 @@ const CLAUDE_OPTION_ENV_KEYS = [
 ] as const;
 
 export function claudeContextEnv(contextWindow?: number): Record<string, string> {
-  if (!contextWindow || contextWindow <= 0) return {};
-  const value = String(contextWindow);
-  return {
-    [CLAUDE_CONTEXT_WINDOW_ENV_KEY]: value,
-    [CLAUDE_MAX_CONTEXT_ENV_KEY]: value,
-    [TAKO_CONTEXT_WINDOW_ENV_KEY]: value,
-  };
+  return buildClaudeContextWindowEnv(contextWindow);
 }
 
 /**
- * 解析某个模型在 Claude Code 里应使用的上下文窗口。
+ * 解析某个模型在 Claude Code 里应使用的有效上下文窗口 W_eff。
  *
- * 优先用当前 Tako provider 的 /v1/models 目录（恢复会话时 modelId 来自
+ * 优先用当前 Tako provider 的服务端目录（恢复会话时 modelId 来自
  * transcript，可能和 provider.model 不同）；其次用 models.dev / bundled。
  * 用户为自定义模型录入的 modelContextWindow 只对 provider 自己的 model 生效。
  */
@@ -164,24 +164,8 @@ export function resolveClaudeContextWindow(
   provider: ProviderContext,
   modelId?: string,
 ): number | undefined {
-  const id = (modelId ?? provider.model)?.trim();
-  if (!id) return undefined;
-
-  if ((!modelId || modelId === provider.model) && provider.modelContextWindow && provider.modelContextWindow > 0) {
-    return provider.modelContextWindow;
-  }
-
-  if (provider.baseUrl) {
-    const entries = getTakoModels(provider.baseUrl, "claude", provider.apiKey);
-    if (entries) {
-      const baseId = id.replace(/\[1m\]$|:1m$/i, "");
-      const entry = entries.find((e) => e.id === baseId || e.id === id);
-      if (entry?.contextWindow && entry.contextWindow > 0) return entry.contextWindow;
-    }
-  }
-
-  const entry = getModelEntry(id);
-  return entry?.contextWindow && entry.contextWindow > 0 ? entry.contextWindow : undefined;
+  const spec = resolveEffectiveCliModelSpec(provider, "claude", modelId);
+  return spec && spec.effectiveContextWindow > 0 ? spec.effectiveContextWindow : undefined;
 }
 
 /** Claude Code 首个支持 `modelPicker` 的版本（官方 settings reference，2026-10-31 核实）。 */
@@ -225,7 +209,7 @@ export function buildClaudeModelPicker(
   if (chat.length === 0) return undefined;
   return {
     options: chat.map((entry) => ({
-      model: appendOneMTagIfNeeded(entry.id, entry.contextWindow),
+      model: appendOneMTagIfNeeded(entry.id, entry.contextWindow, entry.append1mTag),
       label: entry.displayName,
       ...(entry.description ? { description: entry.description } : {}),
       ...(!CLAUDE_FAMILY_MODEL_RE.test(entry.id) ? { behavesAs: CLAUDE_THIRD_PARTY_BEHAVES_AS } : {}),
@@ -404,14 +388,17 @@ export const claudeCodeClient: ClientConfig = {
       DISABLE_AUTOUPDATER: "1",
     };
 
-    // 1M 后缀：claude/deepseek/kimi 系列且 catalog >= 1M 的自动补 [1m]
-    const tagged = provider.model ? appendOneMTagIfNeeded(provider.model) : undefined;
-    // 上下文窗口 env 不能只在「面板选了模型选项」时注入；快捷启动 / 会话恢复
-    // 也要按 provider.model 带上，否则 Claude Code 对未知模型会按 200K 处理，
-    // statusline 也会回落到 models.dev。订阅模式交给 Claude Code 自己的元数据。
+    // 1M 后缀：优先尊重服务端 client_overrides.claude_code.append_1m_tag，其次按窗口与家族推导
+    const serverEntry = provider.model ? findServerCatalogEntry(provider, "claude", provider.model) : undefined;
+    const resolvedCtx = provider.type === "claude-subscription"
+      ? undefined
+      : resolveClaudeContextWindow(provider);
+    const tagged = provider.model
+      ? appendOneMTagIfNeeded(provider.model, serverEntry ? resolvedCtx : undefined, serverEntry?.append1mTag)
+      : undefined;
     const contextEnv = provider.type === "claude-subscription"
       ? {}
-      : claudeContextEnv(resolveClaudeContextWindow(provider));
+      : claudeContextEnv(resolvedCtx);
     // 注意：subagent/别名/utility 五条路径的钉不在此处下发——静态 getEnvVars
     // 无法支持启动选项的「CC 默认」撤钉（env 合并只增不删），钉收敛到
     // setupConfigFiles 合并后单点（resolveLaunchPinEnv）+ agent 会话的
@@ -473,18 +460,9 @@ export const claudeCodeClient: ClientConfig = {
   },
 
   getModelEnvVars(provider: ProviderContext, modelId?: string) {
-    // 恢复会话 / 快捷启动 --model / 面板模型选项：按实际模型重新解析窗口。
-    // 显式给了模型但目录里查不到时，用空值清掉 provider.model 的窗口 env，
-    // 避免把上一个模型的窗口套到未知模型上；Claude Code / statusline 会
-    // 各自回落到默认值。
     if (provider.type === "claude-subscription") return {};
     const contextWindow = resolveClaudeContextWindow(provider, modelId);
-    if (contextWindow) return claudeContextEnv(contextWindow);
-    return {
-      [CLAUDE_CONTEXT_WINDOW_ENV_KEY]: "",
-      [CLAUDE_MAX_CONTEXT_ENV_KEY]: "",
-      [TAKO_CONTEXT_WINDOW_ENV_KEY]: "",
-    };
+    return buildClaudeContextWindowEnv(contextWindow, { clearWhenUnknown: true });
   },
 
   async setupConfigFiles(provider: ProviderContext, selectedOptionIds?: string[], context?: ClientLaunchSetupContext) {
@@ -592,20 +570,12 @@ function prettifyModelId(id: string): string {
  * 规则：bundled catalog 标 `contextWindow >= 1_000_000` 的 claude-*、deepseek-*、
  * kimi-* 系列自动补 `[1m]`。
  */
-export function appendOneMTagIfNeeded(modelId: string, contextWindow?: number): string {
-  if (!modelId) return modelId;
-  if (modelId.endsWith("[1m]") || /:1m$/i.test(modelId)) return modelId;
-  // Claude Code must recognize a 1M tier before its auto-compact window can be
-  // raised above the normal ~200k ceiling. A server-advertised window above
-  // 200k therefore opts eligible Anthropic-compatible model families into that
-  // tier; CLAUDE_CODE_AUTO_COMPACT_WINDOW supplies the exact lower limit.
-  if (!/^(?:full-)?(claude|deepseek|kimi|mimo|grok)[-_]/i.test(modelId)) return modelId;
-  if (contextWindow !== undefined) {
-    return contextWindow > 200000 ? `${modelId}[1m]` : modelId;
-  }
-  const entry = BUNDLED_ENTRIES.find((e) => e.id === modelId);
-  if (!entry || entry.contextWindow < 1_000_000) return modelId;
-  return `${modelId}[1m]`;
+export function appendOneMTagIfNeeded(
+  modelId: string,
+  contextWindow?: number,
+  explicitAppend1mTag?: boolean,
+): string {
+  return formatClaudeWireModelId(modelId, contextWindow, explicitAppend1mTag);
 }
 
 function ctxStrOf(ctx: number): string {
@@ -624,7 +594,7 @@ function buildDynamicClaudeModels(provider: Provider): LaunchOption[] | null {
   if (raw === null) return null;
   const chat = filterChatModels(raw);
   return chat.map((e) => {
-    const modelArg = appendOneMTagIfNeeded(e.id, e.contextWindow);
+    const modelArg = appendOneMTagIfNeeded(e.id, e.contextWindow, e.append1mTag);
     return {
       id: `model-${e.id}`,
       label: { en: e.displayName, zh: e.displayName },

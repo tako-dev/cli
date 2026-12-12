@@ -5,6 +5,7 @@ import { ClientConfig, LaunchOption, parsePathLookup, pathLookupCommand, registe
 import type { Provider, ProviderContext } from "../providers/types";
 import { PROXY_BASE_URL, TOOLS_DIR } from "../config";
 import { loadCatalog, getTakoModels, filterChatModels, LOCAL_MODEL_OVERRIDES } from "../models";
+import { writeTextFileAtomic } from "../models/atomic-write";
 
 export const GROK_DEFAULT_MODEL = "grok-4.6";
 export const GROK_API_ENV_KEY = "TAKO_GROK_API_KEY";
@@ -69,8 +70,10 @@ export function buildGrokModelBlock(opts: {
   displayName?: string;
   baseUrl: string;
   contextWindow?: number;
+  supportedEffortLevels?: string[];
 }): Record<string, unknown> {
   const pretty = opts.displayName ?? opts.slug;
+  const hasServerEffort = Array.isArray(opts.supportedEffortLevels) && opts.supportedEffortLevels.length > 0;
   const block: Record<string, unknown> = {
     model: opts.slug,
     base_url: opts.baseUrl,
@@ -78,7 +81,7 @@ export function buildGrokModelBlock(opts: {
     description: `${pretty} through Tako`,
     env_key: GROK_API_ENV_KEY,
     api_backend: "responses",
-    supports_reasoning_effort: isGrokFamilyModel(opts.slug),
+    supports_reasoning_effort: hasServerEffort || isGrokFamilyModel(opts.slug),
   };
   if (opts.contextWindow && opts.contextWindow > 0) {
     block.context_window = opts.contextWindow;
@@ -114,6 +117,7 @@ export function collectGrokCatalogModels(provider?: Provider): Array<{
   id: string;
   displayName: string;
   contextWindow: number;
+  supportedEffortLevels?: string[];
 }> {
   loadCatalog();
   if (provider && (provider.type === "tako" || provider.type === "custom") && provider.baseUrl) {
@@ -126,6 +130,7 @@ export function collectGrokCatalogModels(provider?: Provider): Array<{
         contextWindow: entry.contextWindow > 0
           ? entry.contextWindow
           : (LOCAL_MODEL_OVERRIDES[entry.id]?.contextWindow ?? 0),
+        supportedEffortLevels: entry.supportedEffortLevels,
       }));
     }
   }
@@ -321,11 +326,12 @@ export async function writeGrokConfigFile(
       displayName: entry.displayName,
       baseUrl,
       contextWindow: entry.contextWindow,
+      supportedEffortLevels: entry.supportedEffortLevels,
     });
   }
 
   const next = applyTakoGrokModels(existing, blocks);
-  await fs.writeFile(configPath, `${stringify(next)}\n`, { encoding: "utf-8", mode: 0o600 });
+  await writeTextFileAtomic(configPath, `${stringify(next)}\n`);
 
   // 不在这里回传 -m/--model。picker / --grok 透传各会带一次；
   // setup 再带一次会触发 grok: argument cannot be used multiple times。

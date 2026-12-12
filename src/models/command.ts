@@ -9,7 +9,7 @@ import type { TakoConfig } from "../config";
 import { loadConfig } from "../config";
 import type { Provider } from "../providers/types";
 import type { TakoApiType, TakoModelEntry } from "./tako";
-import { getTakoModels, refreshTakoModels } from "./tako";
+import { filterChatModels, getTakoModels, refreshTakoModels } from "./tako";
 
 const API_TYPES: TakoApiType[] = ["openai", "claude"];
 
@@ -81,7 +81,7 @@ function collect(
       continue;
     }
     hasAnyCache = true;
-    buckets.push({ apiType, models: sortModels(raw) });
+    buckets.push({ apiType, models: sortModels(filterChatModels(raw)) });
   }
   return {
     id: provider.id,

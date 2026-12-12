@@ -7,6 +7,7 @@ import { parse, stringify } from "smol-toml";
 import { loadCatalog, getTakoModels, filterChatModels } from "../models";
 import { BUNDLED_ENTRIES } from "../models/bundled";
 import { clientVersionMeets, getInstalledClientVersion } from "../installer";
+import { resolveEffectiveCliModelSpec, resolveServerCliDefaultModel } from "./runtime-config";
 
 const CODEX_DIR = join(homedir(), ".codex");
 const CODEX_CONFIG_PATH = join(CODEX_DIR, "config.toml");
@@ -54,12 +55,13 @@ export function resolveCodexModel(
   existingModel: unknown,
   providerModel?: string,
   selectedOptionIds?: string[],
+  fallbackDefaultModel = "gpt-5.5",
 ): string {
   const optionModel = selectedOptionIds
     ?.find((id) => id.startsWith("model-"))
     ?.slice("model-".length);
   const configuredModel = typeof existingModel === "string" ? existingModel.trim() : "";
-  return optionModel || providerModel || configuredModel || "gpt-5.5";
+  return optionModel || providerModel || configuredModel || fallbackDefaultModel;
 }
 
 /** Conservative supported baseline, verified against rust-v0.162.1 config.schema.json. */
@@ -161,20 +163,25 @@ async function setupCodexConfigFiles(
 
     // 优先级：launcher 里勾的 model-* > provider.model > 现有 Codex 配置 > gpt-5.5 默认。
     // 现有值可能由 cc-switch 等外部工具写入，未显式选模型时不应覆盖它。
-    const model = resolveCodexModel(existing.model, provider.model, selectedOptionIds);
-    // GPT 系列走 Codex 内置元数据，不写 model_context_window（避免 par 数据错误带歪
-    // Codex，比如曾经把 gpt-5.4 误标 105M）。其它模型 Codex 不认识，需要显式注入。
-    // 优先级：bundled catalog → par 服务器返回的目录 → 用户在 provider 上录的 modelContextWindow
+    const serverDefault = resolveServerCliDefaultModel(
+      provider as Pick<Provider, "type" | "baseUrl" | "apiKey">,
+      "codex_cli",
+      "openai",
+      "gpt-5.5",
+    );
+    const model = resolveCodexModel(existing.model, provider.model, selectedOptionIds, serverDefault);
+    // 官方 GPT 系列走 Codex 内置元数据，不写 model_context_window（保护官方 GPT 行为）。
+    // 其它模型以 Tako 服务端统一目录的有效上下文窗口 W_eff 为最高权威真源，
+    // 离线无服务端目录时才回退到本地 bundled catalog / provider.modelContextWindow。
     const isGptModel = /^gpt[-.]/i.test(model);
     let ctxWindow: number | undefined;
     if (!isGptModel) {
-      const meta = BUNDLED_ENTRIES.find((e) => e.id === model);
-      ctxWindow = meta?.contextWindow;
-      if (!ctxWindow && (provider.type === "tako" || provider.type === "custom") && provider.baseUrl) {
-        const par = getTakoModels(provider.baseUrl, "openai", provider.apiKey)?.find((e) => e.id === model);
-        if (par && par.contextWindow > 0) ctxWindow = par.contextWindow;
+      const spec = resolveEffectiveCliModelSpec(provider, "openai", model);
+      if (spec && spec.effectiveContextWindow > 0) {
+        ctxWindow = spec.effectiveContextWindow;
+      } else {
+        delete existing.model_context_window;
       }
-      if (!ctxWindow) ctxWindow = provider.modelContextWindow;
     } else {
       // 切到 GPT 模型时清掉旧值，deepMerge 不会自动删 key
       delete existing.model_context_window;
