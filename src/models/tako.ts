@@ -67,6 +67,12 @@ export interface TakoModelEntry {
   codexEffectiveWindowPercent?: number;
 }
 
+export interface TakoModelLookupScope {
+  baseUrl: string;
+  apiType: TakoApiType;
+  apiKey: string;
+}
+
 interface CacheBucket {
   fetchedAt: number;
   entries: TakoModelEntry[];
@@ -126,7 +132,18 @@ function loadDiskOnce(): void {
     if (snap?.version !== 2 || typeof snap.buckets !== "object" || snap.buckets === null) return;
     for (const [k, v] of Object.entries(snap.buckets)) {
       if (typeof v?.fetchedAt === "number" && Array.isArray(v.entries)) {
-        memory.set(k, v);
+        const sanitizedPresets = sanitizeClientPresets(v.clientPresets);
+        const bucket: CacheBucket = {
+          fetchedAt: v.fetchedAt,
+          entries: v.entries,
+        };
+        if (typeof v.etag === "string" && v.etag.trim()) {
+          bucket.etag = v.etag.trim();
+        }
+        if (sanitizedPresets) {
+          bucket.clientPresets = sanitizedPresets;
+        }
+        memory.set(k, bucket);
       }
     }
   } catch {
@@ -193,6 +210,88 @@ function sanitizeStringArray(raw: unknown): string[] | undefined {
     out.push(trimmed);
   }
   return out.length > 0 ? out : undefined;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function sanitizeOptionalString(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function sanitizeStringRecord(raw: unknown): Record<string, string> | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    const key = k.trim();
+    const val = sanitizeOptionalString(v);
+    if (!key || !val) continue;
+    out[key] = val;
+    count++;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function sanitizeClientPresetEntry(raw: unknown): TakoClientPresetEntry | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const out: TakoClientPresetEntry = {};
+  let hasField = false;
+
+  const defaultModel = sanitizeOptionalString(raw.default_model);
+  if (defaultModel) { out.default_model = defaultModel; hasField = true; }
+
+  const defaultEffort = sanitizeOptionalString(raw.default_effort);
+  if (defaultEffort) { out.default_effort = defaultEffort; hasField = true; }
+
+  const simpleModels = sanitizeStringArray(raw.simple_models);
+  if (simpleModels) { out.simple_models = simpleModels; hasField = true; }
+
+  const featuredModels = sanitizeStringArray(raw.featured_models);
+  if (featuredModels) { out.featured_models = featuredModels; hasField = true; }
+
+  const recommendedModels = sanitizeStringArray(raw.recommended_models);
+  if (recommendedModels) { out.recommended_models = recommendedModels; hasField = true; }
+
+  const allowedCapabilities = sanitizeStringArray(raw.allowed_capabilities);
+  if (allowedCapabilities) { out.allowed_capabilities = allowedCapabilities; hasField = true; }
+
+  const extraAllowedModels = sanitizeStringArray(raw.extra_allowed_models);
+  if (extraAllowedModels) { out.extra_allowed_models = extraAllowedModels; hasField = true; }
+
+  const presets = sanitizeStringRecord(raw.presets);
+  if (presets) { out.presets = presets; hasField = true; }
+
+  return hasField ? out : undefined;
+}
+
+function sanitizeClientPresetGroup(raw: unknown): Record<string, TakoClientPresetEntry> | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const out: Record<string, TakoClientPresetEntry> = {};
+  let count = 0;
+  for (const [key, val] of Object.entries(raw)) {
+    if (!key.trim()) continue;
+    const entry = sanitizeClientPresetEntry(val);
+    if (!entry) continue;
+    out[key] = entry;
+    count++;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function sanitizeClientPresets(raw: unknown): TakoClientPresets | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const out: TakoClientPresets = {};
+  const desktop = sanitizeClientPresetGroup(raw.desktop);
+  if (desktop) out.desktop = desktop;
+  const cli = sanitizeClientPresetGroup(raw.cli);
+  if (cli) out.cli = cli;
+  const mcp = sanitizeClientPresetGroup(raw.mcp);
+  if (mcp) out.mcp = mcp;
+  return (desktop || cli || mcp) ? out : undefined;
 }
 
 interface CodexModelDTO {
@@ -335,18 +434,22 @@ export function parseUnifiedCatalogResponse(
     const capability = typeof raw.capability === "string" && raw.capability.trim()
       ? raw.capability.trim().toLowerCase()
       : "chat";
+    const isChatLike = capability === "chat" || capability === "router";
+    if (apiType === "gemini" && !isChatLike) {
+      continue;
+    }
     const endpoints = sanitizeStringArray(raw.endpoints)?.map((e) => e.toLowerCase());
     if (endpoints && endpoints.length > 0) {
       if (apiType === "openai") {
-        if (!endpoints.includes("openai") && !endpoints.includes("openai-response") && capability === "chat") {
+        if (!endpoints.includes("openai") && !endpoints.includes("openai-response") && isChatLike) {
           continue;
         }
       } else if (apiType === "claude") {
-        if (!endpoints.includes("anthropic") && capability === "chat") {
+        if (!endpoints.includes("anthropic") && isChatLike) {
           continue;
         }
       } else if (apiType === "gemini") {
-        if (!endpoints.includes("gemini") && capability !== "chat") {
+        if (!endpoints.includes("gemini")) {
           continue;
         }
       }
@@ -411,9 +514,7 @@ export function parseUnifiedCatalogResponse(
   }
 
   const etag = typeof root.etag === "string" && root.etag.trim() ? root.etag.trim() : undefined;
-  const clientPresets = (root.client_presets && typeof root.client_presets === "object" && !Array.isArray(root.client_presets))
-    ? (root.client_presets as TakoClientPresets)
-    : undefined;
+  const clientPresets = sanitizeClientPresets(root.client_presets);
   return { entries: out, etag, clientPresets };
 }
 
@@ -518,8 +619,12 @@ export async function refreshTakoUnifiedCatalog(
   const job = (async (): Promise<boolean> => {
     try {
       const apiTypes: TakoApiType[] = includeGemini ? ["openai", "claude", "gemini"] : ["openai", "claude"];
-      const cachedEtag = memory.get(bucketKey(normalizedBase, "openai", apiKey))?.etag
-        ?? memory.get(bucketKey(normalizedBase, "claude", apiKey))?.etag;
+      const existingBuckets = apiTypes.map((t) => memory.get(bucketKey(normalizedBase, t, apiKey)));
+      const firstEtag = existingBuckets[0]?.etag?.trim();
+      const canUseConditionalEtag =
+        Boolean(firstEtag) &&
+        existingBuckets.every((bucket) => bucket !== undefined && bucket.etag?.trim() === firstEtag);
+      const cachedEtag = canUseConditionalEtag ? firstEtag : undefined;
       const headers: Record<string, string> = {
         Authorization: `Bearer ${apiKey}`,
         Accept: "application/json",
@@ -528,28 +633,31 @@ export async function refreshTakoUnifiedCatalog(
 
       const res = await fetchWithHardTimeout(`${origin}/api/catalog/me`, { headers }, timeoutMs);
       const now = Date.now();
-      if (res.status === 304 && cachedEtag) {
-        let touched = false;
-        for (const t of apiTypes) {
+      if (res.status === 304) {
+        if (!cachedEtag) return false;
+        const currentBuckets = apiTypes.map((t) => {
           const bk = bucketKey(normalizedBase, t, apiKey);
-          const cur = memory.get(bk);
-          if (cur) {
-            memory.set(bk, { ...cur, fetchedAt: now });
-            touched = true;
-          }
+          return { bk, cur: memory.get(bk) };
+        });
+        if (!currentBuckets.every(({ cur }) => cur !== undefined && cur.etag?.trim() === cachedEtag)) {
+          return false;
         }
-        if (touched) {
-          await writeDisk();
-          return true;
+        for (const { bk, cur } of currentBuckets) {
+          memory.set(bk, { ...cur!, fetchedAt: now });
         }
-        return false;
+        await writeDisk();
+        return true;
       }
       if (!res.ok) return false;
       const json: unknown = await res.json();
       const responseEtag = res.headers.get("etag")?.trim() || undefined;
+      const parsedByType: Array<{ t: TakoApiType; parsed: NonNullable<ReturnType<typeof parseUnifiedCatalogResponse>> }> = [];
       for (const t of apiTypes) {
         const parsed = parseUnifiedCatalogResponse(json, t);
         if (!parsed) return false;
+        parsedByType.push({ t, parsed });
+      }
+      for (const { t, parsed } of parsedByType) {
         memory.set(bucketKey(normalizedBase, t, apiKey), {
           fetchedAt: now,
           entries: parsed.entries,
@@ -604,16 +712,22 @@ export function checkServerClientCompatibility(
   if (entry.category && entry.category !== "chat" && entry.category !== "router") {
     return false;
   }
+  if (typeof entry.id !== "string" || !entry.id.trim()) {
+    return false;
+  }
   const lowerId = entry.id.trim().toLowerCase().replace(/^models\//, "");
   if (extraAllowedIds?.has(lowerId)) {
     return true;
   }
   const aliases = CLI_CLIENT_ALIASES[client];
-  if (Array.isArray(entry.unsupportedClients) && entry.unsupportedClients.some((c) => aliases.includes(c.trim().toLowerCase()))) {
+  if (
+    Array.isArray(entry.unsupportedClients) &&
+    entry.unsupportedClients.some((c) => typeof c === "string" && aliases.includes(c.trim().toLowerCase()))
+  ) {
     return false;
   }
   if (Array.isArray(entry.supportedClients)) {
-    return entry.supportedClients.some((c) => aliases.includes(c.trim().toLowerCase()));
+    return entry.supportedClients.some((c) => typeof c === "string" && aliases.includes(c.trim().toLowerCase()));
   }
   return undefined;
 }
@@ -660,7 +774,9 @@ export function getTakoCliPreset(
   if (!baseUrl || !apiKey) return undefined;
   loadDiskOnce();
   for (const apiType of ["openai", "claude", "gemini"] as const) {
-    const preset = memory.get(bucketKey(baseUrl, apiType, apiKey))?.clientPresets?.cli?.[clientKey];
+    const cliPresets = memory.get(bucketKey(baseUrl, apiType, apiKey))?.clientPresets?.cli;
+    if (!cliPresets || !Object.hasOwn(cliPresets, clientKey)) continue;
+    const preset = sanitizeClientPresetEntry(cliPresets[clientKey]);
     if (preset) return preset;
   }
   return undefined;
@@ -668,23 +784,19 @@ export function getTakoCliPreset(
 
 /**
  * Pure synchronous disk/memory lookup for short-lived read-only commands (`tako statusline`).
- * Strictly 0 network calls (<2ms).
+ * Strictly 0 network calls (<2ms). Requires explicit account/gateway scope and TTL freshness
+ * so another account's or expired bucket can never leak into the current session.
  */
-export function lookupCachedTakoModelSync(modelId: string): TakoModelEntry | undefined {
-  if (!modelId?.trim()) return undefined;
-  loadDiskOnce();
-  const { lookupId } = normalizeModelId(modelId.trim());
-  let best: { fetchedAt: number; entry: TakoModelEntry } | undefined;
-  for (const bucket of memory.values()) {
-    for (const entry of bucket.entries) {
-      if (entry.id === lookupId || entry.id === modelId.trim()) {
-        if (!best || bucket.fetchedAt > best.fetchedAt) {
-          best = { fetchedAt: bucket.fetchedAt, entry };
-        }
-      }
-    }
-  }
-  return best?.entry;
+export function lookupCachedTakoModelSync(
+  modelId: string,
+  scope?: TakoModelLookupScope,
+): TakoModelEntry | undefined {
+  const trimmed = modelId?.trim();
+  if (!trimmed || !scope?.baseUrl?.trim() || !scope.apiKey) return undefined;
+  const entries = getFreshTakoModels(scope.baseUrl.trim(), scope.apiType, scope.apiKey);
+  if (!entries?.length) return undefined;
+  const { lookupId } = normalizeModelId(trimmed);
+  return entries.find((entry) => entry.id === lookupId || entry.id === trimmed);
 }
 
 export async function refreshTakoModels(

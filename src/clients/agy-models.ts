@@ -235,9 +235,12 @@ export function getCachedAgyChatEntries(
   const preset =
     (gatewayUrl ? getTakoCliPreset(gatewayUrl, key, "agy") : undefined) ??
     (providerOrConfig?.baseUrl ? getTakoCliPreset(providerOrConfig.baseUrl, key, "agy") : undefined);
-  const extraSet = preset?.extra_allowed_models?.length
-    ? new Set(preset.extra_allowed_models.map((id) => normalizeAgyModelId(id).toLowerCase()))
-    : undefined;
+  const extraIds = Array.isArray(preset?.extra_allowed_models)
+    ? preset.extra_allowed_models
+        .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        .map((id) => normalizeAgyModelId(id).toLowerCase())
+    : [];
+  const extraSet = extraIds.length > 0 ? new Set(extraIds) : undefined;
   return filterChatModels(raw).filter(
     (entry) => checkServerClientCompatibility(entry, "agy", extraSet) ?? isAgySupportedModelId(entry.id),
   );

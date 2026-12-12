@@ -15,6 +15,7 @@ export type {
   TakoCliClientKey,
   TakoClientPresetEntry,
   TakoClientPresets,
+  TakoModelLookupScope,
 } from "./tako";
 export {
   getTakoModels,

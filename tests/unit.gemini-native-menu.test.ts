@@ -51,6 +51,7 @@ describe("Gemini launch-only native menu", () => {
       expect(result.first.setup).toBe(true);
       expect(result.first.overlay.ui).toEqual({ theme: "existing" });
       expect(result.first.overlay.modelConfigs.modelDefinitions["model-a"].isVisible).toBe(true);
+      expect(result.first.overlay.modelConfigs.modelDefinitions["veo-video-fixture"]).toBeUndefined();
       expect(result.first.overlay.modelConfigs.customAliases["user-owned"]).toBeUndefined();
       expect(result.first.overlay.modelConfigs.modelDefinitions.existing).toEqual({ isVisible: false });
       expect(result.second.overlay.modelConfigs.modelDefinitions["model-b"].displayName).toBe("Model B");

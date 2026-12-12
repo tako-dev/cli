@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import {
   _resetTakoCatalog,
   _setCachePathForTest as _setBundledCachePathForTest,
   _setTakoCachePathForTest,
+  checkServerClientCompatibility,
   filterChatModels,
   getModelEntry,
   getTakoCliPreset,
@@ -15,6 +17,7 @@ import {
   lookupCachedTakoModelSync,
   parseUnifiedCatalogResponse,
   refreshAllTakoCatalogs,
+  refreshTakoModels,
   refreshTakoUnifiedCatalog,
 } from "../src/models";
 import {
@@ -30,8 +33,10 @@ import { codexClient } from "../src/clients/codex";
 import { buildPiModelOptions } from "../src/clients/pi";
 import { collectGrokCatalogModels } from "../src/clients/grok";
 import { resolveAgyGatewayModels } from "../src/clients/agy-models";
+import { buildGeminiModelOptions } from "../src/clients/gemini";
 import { resolveEffectiveCliModelSpec, resolveServerCliDefaultModel } from "../src/clients/runtime-config";
-import { resolveContextLimit } from "../src/statusline/segments/context";
+import { resolveContextLimit, resolveStatusLineContextLimit } from "../src/statusline/segments/context";
+import type { StatusLineInput } from "../src/statusline/types";
 import { PROXY_BASE_URL } from "../src/config";
 import type { Provider } from "../src/providers/types";
 
@@ -297,11 +302,14 @@ describe("Tako unified catalog (/api/catalog/me) + runtime-config SOT", () => {
     });
 
     // Statusline resolves custom Tako model window from disk cache with ZERO network calls
+    // when explicitly scoped to the active account/gateway, and refuses unscoped lookups.
     globalThis.fetch = mock(async () => {
       throw new Error("statusline MUST NOT perform network calls");
     }) as typeof fetch;
-    expect(lookupCachedTakoModelSync("deepseek-v4-flash")?.contextWindow).toBe(400_000);
-    expect(resolveContextLimit("deepseek-v4-flash", "")).toBe(400_000);
+    const clampScope = { baseUrl: PROXY_BASE_URL, apiType: "claude" as const, apiKey: "sk-clamp" };
+    expect(lookupCachedTakoModelSync("deepseek-v4-flash", clampScope)?.contextWindow).toBe(400_000);
+    expect(resolveContextLimit("deepseek-v4-flash", "", clampScope)).toBe(400_000);
+    expect(lookupCachedTakoModelSync("deepseek-v4-flash")).toBeUndefined();
   });
 
   it("enforces remote per-model supported_clients across CLI clients and unlocks Gemini everywhere", async () => {
@@ -415,5 +423,363 @@ describe("Tako unified catalog (/api/catalog/me) + runtime-config SOT", () => {
     expect(agyIdsDay2).toEqual(["gemini-4-hydrogen", "nextgen-alpha-1"]);
     expect(grokIdsDay2).toEqual(["nextgen-alpha-1"]);
     expect(resolveServerCliDefaultModel(provider, "codex_cli", "openai", "gpt-5.5")).toBe("nextgen-alpha-1");
+  });
+
+  it("isolates statusline cached model lookups by credential, gateway, and TTL freshness", async () => {
+    const otherGateway = "https://other-gateway.example.test";
+    const fp = (k: string) => createHash("sha256").update(k).digest("hex");
+    const now = Date.now();
+    writeFileSync(
+      takoCacheFile,
+      JSON.stringify({
+        version: 2,
+        buckets: {
+          [`${PROXY_BASE_URL}#claude#${fp("sk-account-a")}`]: {
+            fetchedAt: now,
+            entries: [{ id: "deepseek-v4-flash", displayName: "DeepSeek A", description: "", contextWindow: 400_000, sortOrder: 0, category: "chat" }],
+          },
+          [`${PROXY_BASE_URL}#claude#${fp("sk-account-b")}`]: {
+            fetchedAt: now - 5_000,
+            entries: [{ id: "deepseek-v4-flash", displayName: "DeepSeek B", description: "", contextWindow: 1_000_000, sortOrder: 0, category: "chat" }],
+          },
+          [`${otherGateway}#claude#${fp("sk-account-a")}`]: {
+            fetchedAt: now,
+            entries: [{ id: "deepseek-v4-flash", displayName: "DeepSeek Other", description: "", contextWindow: 300_000, sortOrder: 0, category: "chat" }],
+          },
+          [`${PROXY_BASE_URL}#agy-v2#${fp("sk-agy")}`]: {
+            fetchedAt: now,
+            entries: [{ id: "deepseek-v4-flash", displayName: "DeepSeek AGY", description: "", contextWindow: 512_000, sortOrder: 0, category: "chat" }],
+          },
+          [`${PROXY_BASE_URL}#claude#${fp("sk-expired")}`]: {
+            fetchedAt: now - 60 * 60 * 1000 - 1_000,
+            entries: [{ id: "deepseek-v4-flash", displayName: "Expired", description: "", contextWindow: 123_000, sortOrder: 0, category: "chat" }],
+          },
+          [`${PROXY_BASE_URL}#claude#${fp("sk-future")}`]: {
+            fetchedAt: now + 60_000,
+            entries: [{ id: "deepseek-v4-flash", displayName: "Future", description: "", contextWindow: 234_000, sortOrder: 0, category: "chat" }],
+          },
+        },
+      }),
+    );
+    _resetTakoCatalog();
+
+    // Scoped lookups hit only the matching credential + gateway + protocol bucket.
+    expect(lookupCachedTakoModelSync("deepseek-v4-flash", { baseUrl: PROXY_BASE_URL, apiType: "claude", apiKey: "sk-account-a" })?.contextWindow).toBe(400_000);
+    expect(lookupCachedTakoModelSync("deepseek-v4-flash", { baseUrl: PROXY_BASE_URL, apiType: "claude", apiKey: "sk-account-b" })?.contextWindow).toBe(1_000_000);
+    expect(lookupCachedTakoModelSync("deepseek-v4-flash", { baseUrl: otherGateway, apiType: "claude", apiKey: "sk-account-a" })?.contextWindow).toBe(300_000);
+    expect(lookupCachedTakoModelSync("deepseek-v4-flash", { baseUrl: PROXY_BASE_URL, apiType: "gemini", apiKey: "sk-agy" })?.contextWindow).toBe(512_000);
+
+    // Missing scope, unknown credential, expired bucket, and future-dated bucket must never hit.
+    expect(lookupCachedTakoModelSync("deepseek-v4-flash")).toBeUndefined();
+    expect(lookupCachedTakoModelSync("deepseek-v4-flash", { baseUrl: PROXY_BASE_URL, apiType: "claude", apiKey: "sk-unknown" })).toBeUndefined();
+    expect(lookupCachedTakoModelSync("deepseek-v4-flash", { baseUrl: PROXY_BASE_URL, apiType: "claude", apiKey: "sk-expired" })).toBeUndefined();
+    expect(lookupCachedTakoModelSync("deepseek-v4-flash", { baseUrl: PROXY_BASE_URL, apiType: "claude", apiKey: "sk-future" })).toBeUndefined();
+
+    // resolveStatusLineContextLimit derives scope from active env and never leaks Account A into Account B or unscoped sessions.
+    const envKeys = [
+      "TAKO_MODEL_CONTEXT_WINDOW",
+      "ANTHROPIC_BASE_URL",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_API_KEY",
+      "AGY_LLM_GATEWAY_URL",
+      "AGY_LLM_GATEWAY_API_KEY",
+      "TAKO_BASE_URL",
+      "TAKO_API_KEY",
+    ] as const;
+    const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+    const clearEnv = () => { for (const k of envKeys) delete process.env[k]; };
+    const baseInput: StatusLineInput = {
+      model: { id: "deepseek-v4-flash", display_name: "DeepSeek" },
+      workspace: { current_dir: "/tmp" },
+      transcript_path: "/tmp/t.jsonl",
+    };
+    try {
+      clearEnv();
+      // No scoped env -> falls back to local catalog (1_000_000), NOT Account A's 400_000.
+      expect(resolveStatusLineContextLimit(baseInput)).toBe(getModelEntry("deepseek-v4-flash")?.contextWindow ?? 200_000);
+
+      process.env.ANTHROPIC_BASE_URL = `${PROXY_BASE_URL}/api`;
+      process.env.ANTHROPIC_AUTH_TOKEN = "sk-account-a";
+      expect(resolveStatusLineContextLimit(baseInput)).toBe(400_000);
+
+      process.env.ANTHROPIC_AUTH_TOKEN = "sk-account-b";
+      expect(resolveStatusLineContextLimit(baseInput)).toBe(1_000_000);
+
+      // Conflicting credentials fail closed.
+      process.env.ANTHROPIC_AUTH_TOKEN = "sk-account-a";
+      process.env.ANTHROPIC_API_KEY = "sk-account-b";
+      expect(resolveStatusLineContextLimit(baseInput)).toBe(getModelEntry("deepseek-v4-flash")?.contextWindow ?? 200_000);
+
+      // Expired credential falls back to local catalog.
+      delete process.env.ANTHROPIC_API_KEY;
+      process.env.ANTHROPIC_AUTH_TOKEN = "sk-expired";
+      expect(resolveStatusLineContextLimit(baseInput)).toBe(getModelEntry("deepseek-v4-flash")?.contextWindow ?? 200_000);
+
+      // Antigravity product scopes strictly to AGY_LLM_GATEWAY_*.
+      process.env.ANTHROPIC_AUTH_TOKEN = "sk-account-a";
+      process.env.AGY_LLM_GATEWAY_URL = `${PROXY_BASE_URL}/v1beta`;
+      process.env.AGY_LLM_GATEWAY_API_KEY = "sk-agy";
+      expect(resolveStatusLineContextLimit({ ...baseInput, product: "antigravity" })).toBe(512_000);
+    } finally {
+      for (const k of envKeys) {
+        if (savedEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnv[k];
+      }
+    }
+  });
+
+  it("refuses ETag 304 renewal when any requested bucket is missing or carries a mismatched/legacy etag", async () => {
+    const etag = 'W/"etag-v1"';
+    const ifNoneMatchSeen: Array<string | null> = [];
+    globalThis.fetch = mock(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const inm = headers.get("If-None-Match");
+      ifNoneMatchSeen.push(inm);
+      if (inm === etag) {
+        return new Response(null, { status: 304, headers: { etag } });
+      }
+      return new Response(
+        JSON.stringify({
+          schema_version: 2,
+          catalog_version: "v1",
+          etag,
+          models: [
+            {
+              id: "unified-fresh-model",
+              capability: "chat",
+              endpoints: ["openai", "anthropic", "gemini"],
+              context_window: 256_000,
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json", etag } },
+      );
+    }) as typeof fetch;
+
+    // 1. Initial refresh without gemini populates openai + claude only.
+    expect(await refreshTakoUnifiedCatalog(PROXY_BASE_URL, "sk-etag-gap", { includeGemini: false })).toBe(true);
+    expect(ifNoneMatchSeen).toEqual([null]);
+    expect(getTakoModels(PROXY_BASE_URL, "gemini", "sk-etag-gap")).toBeNull();
+
+    // 2. Subsequent refresh WITH gemini MUST NOT send If-None-Match and MUST populate missing gemini bucket.
+    expect(await refreshTakoUnifiedCatalog(PROXY_BASE_URL, "sk-etag-gap", { includeGemini: true })).toBe(true);
+    expect(ifNoneMatchSeen).toEqual([null, null]);
+    expect(getTakoModels(PROXY_BASE_URL, "gemini", "sk-etag-gap")?.map((m) => m.id)).toEqual(["unified-fresh-model"]);
+
+    // 3. Now all three buckets share the exact same etag -> conditional 304 succeeds.
+    expect(await refreshTakoUnifiedCatalog(PROXY_BASE_URL, "sk-etag-gap", { includeGemini: true })).toBe(true);
+    expect(ifNoneMatchSeen).toEqual([null, null, etag]);
+
+    // 4. Legacy refresh overwrites openai bucket (stripping etag) with stale legacy model.
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = mock(async () =>
+      Response.json({ models: [{ slug: "stale-legacy-openai", context_window: 100_000 }] }),
+    ) as typeof fetch;
+    await refreshTakoModels(PROXY_BASE_URL, "sk-etag-gap", "openai");
+    expect(getTakoModels(PROXY_BASE_URL, "openai", "sk-etag-gap")?.map((m) => m.id)).toEqual(["stale-legacy-openai"]);
+
+    // Next unified refresh sees openai lacks matching etag -> MUST fetch unconditionally and overwrite legacy data.
+    globalThis.fetch = prevFetch;
+    expect(await refreshTakoUnifiedCatalog(PROXY_BASE_URL, "sk-etag-gap", { includeGemini: true })).toBe(true);
+    expect(ifNoneMatchSeen).toEqual([null, null, etag, null]);
+    expect(getTakoModels(PROXY_BASE_URL, "openai", "sk-etag-gap")?.map((m) => m.id)).toEqual(["unified-fresh-model"]);
+
+    // 5. Mismatched ETags across buckets on disk must also force an unconditional fetch.
+    const snap = JSON.parse(readFileSync(takoCacheFile, "utf-8"));
+    const fp = createHash("sha256").update("sk-etag-gap").digest("hex");
+    snap.buckets[`${PROXY_BASE_URL}#claude#${fp}`].etag = 'W/"etag-other"';
+    writeFileSync(takoCacheFile, JSON.stringify(snap));
+    _resetTakoCatalog();
+    expect(await refreshTakoUnifiedCatalog(PROXY_BASE_URL, "sk-etag-gap", { includeGemini: true })).toBe(true);
+    expect(ifNoneMatchSeen).toEqual([null, null, etag, null, null]);
+  });
+
+  it("filters gemini bucket strictly to gemini-endpoint chat/router models and protects Gemini CLI consumers", () => {
+    const payload = {
+      schema_version: 2,
+      catalog_version: "v-gemini-filter",
+      models: [
+        { id: "gemini-4-neon", capability: "chat", endpoints: ["gemini", "openai"] },
+        { id: "tako-auto", capability: "router", endpoints: ["openai", "anthropic", "gemini"] },
+        { id: "openai-only-chat", capability: "chat", endpoints: ["openai", "openai-response"] },
+        { id: "claude-only-chat", capability: "chat", endpoints: ["anthropic"] },
+        { id: "veo-video-gemini", capability: "video", endpoints: ["gemini"] },
+        { id: "imagen-gemini", capability: "image", endpoints: ["gemini"] },
+        { id: "openai-only-router", capability: "router", endpoints: ["openai"] },
+      ],
+    };
+    const parsedGemini = parseUnifiedCatalogResponse(payload, "gemini");
+    expect(parsedGemini?.entries.map((e) => e.id)).toEqual(["gemini-4-neon", "tako-auto"]);
+
+    const parsedOpenai = parseUnifiedCatalogResponse(payload, "openai");
+    expect(filterChatModels(parsedOpenai!.entries).map((e) => e.id)).toEqual([
+      "gemini-4-neon",
+      "tako-auto",
+      "openai-only-chat",
+      "openai-only-router",
+    ]);
+
+    // Even if a pre-existing disk cache holds non-chat entries in #agy-v2#, buildGeminiModelOptions filters them out.
+    const fp = createHash("sha256").update("sk-gem-cli").digest("hex");
+    writeFileSync(
+      takoCacheFile,
+      JSON.stringify({
+        version: 2,
+        buckets: {
+          [`${PROXY_BASE_URL}#agy-v2#${fp}`]: {
+            fetchedAt: Date.now(),
+            entries: [
+              { id: "gemini-4-neon", displayName: "Gemini 4 Neon", description: "", contextWindow: 1_000_000, sortOrder: 0, category: "chat" },
+              { id: "tako-auto", displayName: "Tako Auto", description: "", contextWindow: 272_000, sortOrder: 1, category: "router" },
+              { id: "veo-video-gemini", displayName: "Veo Video", description: "", contextWindow: 0, sortOrder: 2, category: "video" },
+              { id: "imagen-gemini", displayName: "Imagen", description: "", contextWindow: 0, sortOrder: 3, category: "image" },
+            ],
+          },
+        },
+      }),
+    );
+    _resetTakoCatalog();
+    const provider: Provider = {
+      id: "tako-gem",
+      name: "Tako",
+      type: "tako",
+      baseUrl: PROXY_BASE_URL,
+      apiKey: "sk-gem-cli",
+      createdAt: "2026-12-12T00:00:00Z",
+    };
+    expect(buildGeminiModelOptions(provider).map((o) => o.id)).toEqual([
+      "model-gemini-4-neon",
+      "model-tako-auto",
+    ]);
+  });
+
+  it("sanitizes malformed client_presets/client arrays and blocks incompatible default_model when zero compatible models exist", async () => {
+    const fp = createHash("sha256").update("sk-malformed").digest("hex");
+
+    // 1. Parse-time sanitization of malformed client_presets.
+    const parsed = parseUnifiedCatalogResponse(
+      {
+        schema_version: 2,
+        catalog_version: "v-dirty",
+        client_presets: {
+          cli: {
+            codex_cli: {
+              default_model: 12345,
+              recommended_models: [null, 42, "  valid-rec  ", ""],
+              extra_allowed_models: [null, {}, "  extra-model-1  ", 99],
+            },
+            broken_entry: "not-an-object",
+            array_entry: ["bad"],
+          },
+          desktop: "bad-group",
+        },
+        models: [
+          {
+            id: "valid-rec",
+            capability: "chat",
+            endpoints: ["openai"],
+            context_window: 200_000,
+          },
+        ],
+      },
+      "openai",
+    );
+    expect(parsed?.clientPresets?.cli?.codex_cli).toEqual({
+      recommended_models: ["valid-rec"],
+      extra_allowed_models: ["extra-model-1"],
+    });
+    expect(parsed?.clientPresets?.cli?.broken_entry).toBeUndefined();
+    expect(parsed?.clientPresets?.desktop).toBeUndefined();
+
+    // 2. Disk-loaded corrupted entries & presets must not throw TypeError during compatibility checks or client setup.
+    writeFileSync(
+      takoCacheFile,
+      JSON.stringify({
+        version: 2,
+        buckets: {
+          [`${PROXY_BASE_URL}#openai#${fp}`]: {
+            fetchedAt: Date.now(),
+            clientPresets: {
+              cli: {
+                codex_cli: {
+                  default_model: "agy-only-model",
+                  recommended_models: [null, "agy-only-model"],
+                  extra_allowed_models: [null, 123, { bad: true }],
+                },
+                grok_cli: {
+                  extra_allowed_models: [null, "  extra-grok-model  "],
+                },
+              },
+            },
+            entries: [
+              {
+                id: "agy-only-model",
+                displayName: "AGY Only",
+                description: "",
+                contextWindow: 500_000,
+                sortOrder: 0,
+                category: "chat",
+                supportedClients: [null, 123, "antigravity"],
+                unsupportedClients: [null, "codex_cli"],
+              },
+              {
+                id: "extra-grok-model",
+                displayName: "Extra Grok",
+                description: "",
+                contextWindow: 500_000,
+                sortOrder: 1,
+                category: "chat",
+                supportedClients: ["antigravity"],
+              },
+            ],
+          },
+          [`${PROXY_BASE_URL}#agy-v2#${fp}`]: {
+            fetchedAt: Date.now(),
+            clientPresets: {
+              cli: {
+                agy: {
+                  extra_allowed_models: [null, 99, "agy-only-model"],
+                },
+              },
+            },
+            entries: [
+              {
+                id: "agy-only-model",
+                displayName: "AGY Only",
+                description: "",
+                contextWindow: 500_000,
+                sortOrder: 0,
+                category: "chat",
+                supportedClients: [null, "antigravity"],
+              },
+            ],
+          },
+        },
+      }),
+    );
+    _resetTakoCatalog();
+
+    expect(
+      checkServerClientCompatibility(
+        { id: "agy-only-model", category: "chat", supportedClients: [null as unknown as string, "antigravity"], unsupportedClients: [123 as unknown as string] },
+        "codex",
+      ),
+    ).toBe(false);
+
+    const provider: Provider = {
+      id: "tako-malformed",
+      name: "Tako",
+      type: "tako",
+      baseUrl: PROXY_BASE_URL,
+      apiKey: "sk-malformed",
+      createdAt: "2026-12-12T00:00:00Z",
+    };
+
+    // 3. Cached catalog has ZERO codex-compatible models (chatIds.size === 0): MUST NOT bypass gate and return agy-only-model!
+    expect(resolveServerCliDefaultModel(provider, "codex_cli", "openai", "gpt-5.5")).toBe("gpt-5.5");
+
+    // 4. AGY and Grok collectors handle dirty extra_allowed_models/supportedClients without throwing.
+    expect(resolveAgyGatewayModels(provider)).toEqual(["agy-only-model"]);
+    expect(collectGrokCatalogModels(provider).map((m) => m.id)).toEqual(["extra-grok-model"]);
   });
 });

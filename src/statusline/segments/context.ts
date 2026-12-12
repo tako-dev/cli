@@ -1,6 +1,6 @@
 import type { Segment, StatusLineInput } from "../types";
 import { theme, style, getIcon, fg } from "../colors";
-import { getModelEntry, lookupCachedTakoModelSync } from "../../models";
+import { getModelEntry, lookupCachedTakoModelSync, type TakoModelLookupScope } from "../../models";
 
 const DEFAULT_CONTEXT_LIMIT = 200000;
 const OUTPUT_RESERVE_CAP = 20000;
@@ -9,14 +9,74 @@ export const TAKO_CONTEXT_WINDOW_ENV_KEY = "TAKO_MODEL_CONTEXT_WINDOW";
 export const CLAUDE_AUTO_COMPACT_WINDOW_ENV_KEY = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 export const AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 
-export function resolveContextLimit(modelId: string, envValue = process.env[TAKO_CONTEXT_WINDOW_ENV_KEY]): number {
+/**
+ * Derive the active account/gateway cache scope(s) from the statusline process environment.
+ * Fails closed (returns []) when credentials or gateway URL are missing or ambiguous so
+ * another account's cached catalog can never leak into this session.
+ */
+export function resolveStatusLineCatalogScopes(
+  env: Record<string, string | undefined> = process.env,
+  product?: string,
+): TakoModelLookupScope[] {
+  const resolveAgyScope = (): TakoModelLookupScope[] => {
+    const rawUrl = env.AGY_LLM_GATEWAY_URL?.trim();
+    const apiKey = env.AGY_LLM_GATEWAY_API_KEY?.trim();
+    if (!rawUrl || !apiKey) return [];
+    const normalized = rawUrl.replace(/\/+$/, "").replace(/\/v1(?:beta)?$/i, "").replace(/\/+$/, "");
+    if (!normalized) return [];
+    return [{ baseUrl: normalized, apiType: "gemini", apiKey }];
+  };
+
+  if (product === "antigravity") {
+    return resolveAgyScope();
+  }
+
+  const anthropicBase = env.ANTHROPIC_BASE_URL?.trim();
+  if (anthropicBase) {
+    const token = env.ANTHROPIC_AUTH_TOKEN?.trim();
+    const key = env.ANTHROPIC_API_KEY?.trim();
+    if (token && key && token !== key) return [];
+    const apiKey = token || key;
+    if (!apiKey) return [];
+    const trimmedBase = anthropicBase.replace(/\/+$/, "");
+    const scopes: TakoModelLookupScope[] = [{ baseUrl: trimmedBase, apiType: "claude", apiKey }];
+    if (/\/api$/i.test(trimmedBase)) {
+      const originBase = trimmedBase.replace(/\/api$/i, "");
+      if (originBase) scopes.push({ baseUrl: originBase, apiType: "claude", apiKey });
+    }
+    return scopes;
+  }
+
+  if (env.AGY_LLM_GATEWAY_URL || env.AGY_LLM_GATEWAY_API_KEY) {
+    return resolveAgyScope();
+  }
+
+  const takoBase = env.TAKO_BASE_URL?.trim();
+  const takoKey = env.TAKO_API_KEY?.trim();
+  if (takoBase && takoKey) {
+    return [{ baseUrl: takoBase.replace(/\/+$/, ""), apiType: "claude", apiKey: takoKey }];
+  }
+
+  return [];
+}
+
+export function resolveContextLimit(
+  modelId: string,
+  envValue = process.env[TAKO_CONTEXT_WINDOW_ENV_KEY],
+  scope?: TakoModelLookupScope | TakoModelLookupScope[],
+): number {
   if (envValue) {
     const instanceLimit = Number(envValue);
     if (Number.isSafeInteger(instanceLimit) && instanceLimit > 0) return instanceLimit;
   }
-  const serverCached = lookupCachedTakoModelSync(modelId);
-  if (serverCached && serverCached.contextWindow > 0) {
-    return serverCached.contextWindow;
+  const scopes = scope === undefined
+    ? resolveStatusLineCatalogScopes(process.env)
+    : (Array.isArray(scope) ? scope : [scope]);
+  for (const candidate of scopes) {
+    const serverCached = lookupCachedTakoModelSync(modelId, candidate);
+    if (serverCached && serverCached.contextWindow > 0) {
+      return serverCached.contextWindow;
+    }
   }
   return getModelEntry(modelId)?.contextWindow ?? DEFAULT_CONTEXT_LIMIT;
 }
@@ -83,7 +143,11 @@ export function resolveStatusLineContextLimit(input: StatusLineInput): number {
   if (typeof fromInput === "number" && Number.isSafeInteger(fromInput) && fromInput > 0) {
     return fromInput;
   }
-  return resolveContextLimit(input.model.id);
+  return resolveContextLimit(
+    input.model.id,
+    process.env[TAKO_CONTEXT_WINDOW_ENV_KEY],
+    resolveStatusLineCatalogScopes(process.env, input.product),
+  );
 }
 
 /**

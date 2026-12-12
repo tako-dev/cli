@@ -33,6 +33,7 @@ async function seed(age = 0) {
   await writeFile(cache, JSON.stringify({ version: 2, buckets: {
     [`${provider.baseUrl}#agy-v2#${fingerprint("fixture-a")}`]: { fetchedAt: Date.now() - age, entries: [
       ...["model-a", "user-owned", "existing", "auto"].map(id => ({ id, displayName: id, category: "chat" })),
+      { id: "veo-video-fixture", displayName: "Veo Video", category: "video" },
     ] },
     [`${provider.baseUrl}#agy-v2#${fingerprint("fixture-b")}`]: { fetchedAt: Date.now(), entries: [
       { id: "model-b", displayName: "Model B", category: "chat" },
