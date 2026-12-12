@@ -1,40 +1,77 @@
 /**
- * Par 服务器模型目录：拉 `/v1/models` 拿到该 par 实例真实暴露的模型列表
- * （比客户端写死的 whitelist 更准确，且支持任意自定义 par 部署）。
- *
- * 结构：按 baseUrl + apiType + 鉴权指纹分桶，磁盘只保存指纹，1h TTL 后台刷新。
- *
- * 关键决策：用 `?client_version=tako-cli` 让 par 走 Codex 形态返回，
- * 这是唯一带 `context_window` 的形态——Codex 客户端的 model_context_window
- * 配置依赖它。再叠加 `?api_type=openai|claude` 过滤客户端能用的子集。
+ * Tako 服务器统一模型目录缓存：
+ * - 对 Tako 官方网关优先走 `GET /api/catalog/me`（单请求拿齐多协议可用模型、有效上下文窗口 W_eff、
+ *   输出上限、推理档位、多模态输入/输出、能力 Tag 与 `client_presets`，支持 ETag 304 零流量续期）；
+ * - 对旧版网关或自定义 OpenAI/Gemini 兼容网关无缝回退 `/v1/models?client_version=tako-cli` 与 `/v1beta/models?client=agy`；
+ * - 磁盘快照全程走 `writeTextFileAtomic` 原子落盘，按 `baseUrl + apiType + keySha256` 严格隔离凭据。
  */
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { TAKO_DIR } from "../config";
-import { getModelEntry, loadCatalog, LOCAL_MODEL_OVERRIDES } from "./catalog";
+import { PROXY_BASE_URL, TAKO_DIR } from "../config";
+import { writeTextFileAtomic } from "./atomic-write";
+import { getModelEntry, LOCAL_MODEL_OVERRIDES, normalizeModelId } from "./catalog";
 import type { Provider } from "../providers/types";
 
 export type TakoApiType = "openai" | "claude" | "gemini";
+
+export interface TakoClientPresetEntry {
+  default_model?: string;
+  default_effort?: string;
+  simple_models?: string[];
+  featured_models?: string[];
+  recommended_models?: string[];
+  allowed_capabilities?: string[];
+  extra_allowed_models?: string[];
+  presets?: Record<string, string>;
+}
+
+export interface TakoClientPresets {
+  desktop?: Record<string, TakoClientPresetEntry>;
+  cli?: Record<string, TakoClientPresetEntry>;
+  mcp?: Record<string, TakoClientPresetEntry>;
+}
 
 export interface TakoModelEntry {
   id: string;
   displayName: string;
   description: string;
+  /** Effective usable context window (W_eff when server declares a clamp, otherwise physical context_window). */
   contextWindow: number;
+  /** Physical context window when distinct from effectiveContextWindow. */
+  rawContextWindow?: number;
+  /** Explicit server-declared effective context window (W_eff). */
+  effectiveContextWindow?: number;
+  /** Optional server-declared max output tokens. */
+  maxOutputTokens?: number;
   sortOrder: number;
   /**
-   * 模型类别，来自 par 的 model_category 字段：'chat' | 'image' | 'video' | 'audio' | …
-   * 缺省（旧 par / 旧缓存）按 'chat' 处理。非 chat 的是纯生图/视频/音频模型，
-   * 不能在 Claude Code / Codex 里跑 chat，由 filterChatModels 在 UI 层过滤掉。
+   * 主能力分类（capability / model_category）：'chat' | 'router' | 'image' | 'video' | 'music' | 'tts' | 'asr' | ...
+   * 缺省（旧缓存）按 'chat' 处理。非对话能力（包括未来新增如 '3d' / 'avatar'）由 filterChatModels 自动隔离。
    */
   category: string;
-  /** Optional server-declared Antigravity effort tiers (e.g. ['low', 'medium', 'high']). */
+  /** Optional server-declared reasoning/effort tiers (e.g. ['low', 'medium', 'high', 'xhigh']). */
   supportedEffortLevels?: string[];
+  defaultReasoningLevel?: string;
+  /** Optional authoritative input/output modalities (e.g. ['text','image','audio','video','pdf']). */
+  inputModalities?: string[];
+  outputModalities?: string[];
+  /** Optional sub-capability tags (e.g. ['reasoning','code','video.first_last_frame']). */
+  capabilityTags?: string[];
+  /** Optional authoritative list of clients this model supports (e.g. ['claude','codex','antigravity','workbuddy','claude_code','codex_cli','pi','grok']). */
+  supportedClients?: string[];
+  /** Optional negative list from client_overrides.unsupported_clients when top-level supported_clients wasn't materialized. */
+  unsupportedClients?: string[];
+  /** Optional explicit Claude Code [1m] flag from client_overrides.claude_code.append_1m_tag. */
+  append1mTag?: boolean;
+  /** Optional Codex effective_context_window_percent override. */
+  codexEffectiveWindowPercent?: number;
 }
 
 interface CacheBucket {
   fetchedAt: number;
   entries: TakoModelEntry[];
+  etag?: string;
+  clientPresets?: TakoClientPresets;
 }
 
 interface DiskSnapshot {
@@ -56,11 +93,28 @@ export function _setCachePathForTest(p: string | null): void {
 const memory = new Map<string, CacheBucket>();
 let diskLoaded = false;
 const inflight = new Map<string, Promise<void>>();
+const unifiedInflight = new Map<string, Promise<boolean>>();
+
+function normalizeBaseOrigin(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, "").replace(/\/(?:api|v1|v1beta)$/i, "").replace(/\/+$/, "");
+}
 
 function bucketKey(baseUrl: string, apiType: TakoApiType, apiKey: string): string {
   const bucketType = apiType === "gemini" ? "agy-v2" : apiType;
   const fingerprint = createHash("sha256").update(apiKey).digest("hex");
   return `${baseUrl.replace(/\/+$/, "")}#${bucketType}#${fingerprint}`;
+}
+
+function unifiedOriginKey(baseUrl: string, apiKey: string): string {
+  const fingerprint = createHash("sha256").update(apiKey).digest("hex");
+  return `${normalizeBaseOrigin(baseUrl)}#unified#${fingerprint}`;
+}
+
+function isUnifiedCatalogProvider(provider: Pick<Provider, "type" | "baseUrl">): boolean {
+  if (process.env.TAKO_UNIFIED_CATALOG === "0") return false;
+  if (process.env.TAKO_UNIFIED_CATALOG === "1") return provider.type === "tako" || provider.type === "custom";
+  if (provider.type !== "tako" || !provider.baseUrl) return false;
+  return normalizeBaseOrigin(provider.baseUrl).toLowerCase() === normalizeBaseOrigin(PROXY_BASE_URL).toLowerCase();
 }
 
 function loadDiskOnce(): void {
@@ -69,8 +123,7 @@ function loadDiskOnce(): void {
   try {
     const fs = require("node:fs") as typeof import("node:fs");
     const snap = JSON.parse(fs.readFileSync(cachePath(), "utf-8")) as DiskSnapshot;
-    // 旧缓存没有账号归属，不能跨凭据复用。
-    if (snap?.version !== 2 || typeof snap.buckets !== "object") return;
+    if (snap?.version !== 2 || typeof snap.buckets !== "object" || snap.buckets === null) return;
     for (const [k, v] of Object.entries(snap.buckets)) {
       if (typeof v?.fetchedAt === "number" && Array.isArray(v.entries)) {
         memory.set(k, v);
@@ -81,17 +134,65 @@ function loadDiskOnce(): void {
   }
 }
 
-async function writeDisk(): Promise<void> {
+let writeDiskChain: Promise<void> = Promise.resolve();
+
+function writeDisk(): Promise<void> {
+  const target = cachePath();
+  const next = writeDiskChain.then(async () => {
+    try {
+      const snap: DiskSnapshot = { version: 2, buckets: Object.fromEntries(memory) };
+      await writeTextFileAtomic(target, JSON.stringify(snap));
+    } catch {
+      // 写不进就算了
+    }
+  });
+  writeDiskChain = next;
+  return next;
+}
+
+async function fetchWithHardTimeout(
+  url: string | URL,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  (timer as { unref?: () => void }).unref?.();
   try {
-    const fs = await import("node:fs/promises");
-    const path = cachePath();
-    const dir = path.slice(0, path.lastIndexOf("/"));
-    if (dir) await fs.mkdir(dir, { recursive: true }).catch(() => {});
-    const snap: DiskSnapshot = { version: 2, buckets: Object.fromEntries(memory) };
-    await fs.writeFile(path, JSON.stringify(snap), "utf-8");
-  } catch {
-    // 写不进就算了
+    return await fetch(url, { ...init, signal: controller.signal, redirect: "error" });
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+const VALID_AGY_EFFORT_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
+
+function sanitizeSupportedEffortLevels(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const levels: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const level = item.trim().toLowerCase();
+    if (!VALID_AGY_EFFORT_LEVELS.has(level) || seen.has(level)) continue;
+    seen.add(level);
+    levels.push(level);
+  }
+  return levels.length > 0 ? levels : undefined;
+}
+
+function sanitizeStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 interface CodexModelDTO {
@@ -99,8 +200,18 @@ interface CodexModelDTO {
   display_name?: string;
   description?: string;
   context_window?: number | null;
+  effective_context_window?: number | null;
+  max_output_tokens?: number | null;
   priority?: number;
   model_category?: string;
+  reasoning_levels?: unknown;
+  default_reasoning_level?: string;
+  input_modalities?: unknown;
+  output_modalities?: unknown;
+  capability_tags?: unknown;
+  supported_clients?: unknown;
+  append_1m_tag?: boolean;
+  codex_effective_window_percent?: number;
 }
 
 export function parseCodexResponse(json: unknown, apiType?: TakoApiType): TakoModelEntry[] {
@@ -110,18 +221,45 @@ export function parseCodexResponse(json: unknown, apiType?: TakoApiType): TakoMo
     for (const raw of arr as CodexModelDTO[]) {
       const id = raw?.slug;
       if (typeof id !== "string" || !id) continue;
-      out.push({
+      const rawCtx = typeof raw.context_window === "number" && raw.context_window > 0 ? raw.context_window : 0;
+      const effCtx = typeof raw.effective_context_window === "number" && raw.effective_context_window > 0
+        ? raw.effective_context_window
+        : rawCtx;
+      const resolvedCtx = effCtx > 0 ? effCtx : (LOCAL_MODEL_OVERRIDES[id]?.contextWindow ?? 0);
+      const entry: TakoModelEntry = {
         id,
         displayName: raw.display_name || id,
         description: raw.description || "",
-        contextWindow: typeof raw.context_window === "number" && raw.context_window > 0
-          ? raw.context_window
-          : (LOCAL_MODEL_OVERRIDES[id]?.contextWindow ?? 0),
+        contextWindow: resolvedCtx,
         sortOrder: typeof raw.priority === "number" ? raw.priority : 0,
         category: typeof raw.model_category === "string" && raw.model_category
           ? raw.model_category
           : "chat",
-      });
+      };
+      if (rawCtx > 0 && rawCtx !== resolvedCtx) entry.rawContextWindow = rawCtx;
+      if (effCtx > 0) entry.effectiveContextWindow = effCtx;
+      if (typeof raw.max_output_tokens === "number" && raw.max_output_tokens > 0) {
+        entry.maxOutputTokens = raw.max_output_tokens;
+      }
+      const efforts = sanitizeSupportedEffortLevels(raw.reasoning_levels);
+      if (efforts) entry.supportedEffortLevels = efforts;
+      if (typeof raw.default_reasoning_level === "string" && raw.default_reasoning_level.trim()) {
+        entry.defaultReasoningLevel = raw.default_reasoning_level.trim();
+      }
+      const inMods = sanitizeStringArray(raw.input_modalities);
+      if (inMods) entry.inputModalities = inMods;
+      const outMods = sanitizeStringArray(raw.output_modalities);
+      if (outMods) entry.outputModalities = outMods;
+      const capTags = sanitizeStringArray(raw.capability_tags);
+      if (capTags) entry.capabilityTags = capTags;
+      if (Array.isArray(raw.supported_clients)) {
+        entry.supportedClients = (sanitizeStringArray(raw.supported_clients) ?? []).map((c) => c.toLowerCase());
+      }
+      if (typeof raw.append_1m_tag === "boolean") entry.append1mTag = raw.append_1m_tag;
+      if (typeof raw.codex_effective_window_percent === "number" && raw.codex_effective_window_percent > 0) {
+        entry.codexEffectiveWindowPercent = raw.codex_effective_window_percent;
+      }
+      out.push(entry);
     }
     out.sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id));
     return out;
@@ -136,12 +274,6 @@ interface OpenAIModelDTO {
   supported_endpoint_types?: string[];
 }
 
-/**
- * new-api (Tako 后端) 标准 OpenAI 形态 /v1/models 响应。
- * 没有 context_window —— 从 bundled catalog 按 id 查补；
- * 没有 model_category —— 按模型名前缀推断生图/视频类模型；
- * supported_endpoint_types 用来过滤 apiType 客户端能用的子集。
- */
 function parseOpenAIResponse(json: unknown, apiType: TakoApiType): TakoModelEntry[] {
   const arr = (json as { data?: unknown })?.data;
   if (!Array.isArray(arr)) return [];
@@ -161,7 +293,7 @@ function parseOpenAIResponse(json: unknown, apiType: TakoApiType): TakoModelEntr
       description: "",
       contextWindow: meta?.contextWindow ?? 0,
       sortOrder: 0,
-      category: /^gpt-image|^grok-imagine|-image($|-)|-video($|-)|-tts($|-)|-audio($|-)/i.test(id)
+      category: /^gpt-image|^grok-imagine|-image($|-)|-video($|-)|-tts($|-)|-audio($|-)|^lyria-|^speech_|^wan\d|^happywan|seedance|seedream/i.test(id)
         ? "image"
         : "chat",
     });
@@ -170,12 +302,127 @@ function parseOpenAIResponse(json: unknown, apiType: TakoApiType): TakoModelEntr
   return out;
 }
 
+/** Parse GET /api/catalog/me (or /api/catalog) unified catalog payload into per-protocol buckets. */
+export function parseUnifiedCatalogResponse(
+  json: unknown,
+  apiType: TakoApiType,
+): { entries: TakoModelEntry[]; etag?: string; clientPresets?: TakoClientPresets } | null {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return null;
+  const envelope = json as Record<string, unknown>;
+  const root = (
+    envelope.data && typeof envelope.data === "object" && !Array.isArray(envelope.data) &&
+    Array.isArray((envelope.data as Record<string, unknown>).models)
+  )
+    ? (envelope.data as Record<string, unknown>)
+    : envelope;
+
+  if (!Array.isArray(root.models)) return null;
+  const isUnifiedShape =
+    typeof root.catalog_version === "string" ||
+    typeof root.schema_version === "number" ||
+    Array.isArray(root.capabilities) ||
+    root.models.some((m) => m && typeof m === "object" && typeof (m as Record<string, unknown>).capability === "string");
+  if (!isUnifiedShape) return null;
+
+  const out: TakoModelEntry[] = [];
+  for (let idx = 0; idx < root.models.length; idx++) {
+    const rawItem = root.models[idx];
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) return null;
+    const raw = rawItem as Record<string, unknown>;
+    const id = typeof raw.id === "string" ? raw.id.trim() : "";
+    if (!id) return null;
+
+    const capability = typeof raw.capability === "string" && raw.capability.trim()
+      ? raw.capability.trim().toLowerCase()
+      : "chat";
+    const endpoints = sanitizeStringArray(raw.endpoints)?.map((e) => e.toLowerCase());
+    if (endpoints && endpoints.length > 0) {
+      if (apiType === "openai") {
+        if (!endpoints.includes("openai") && !endpoints.includes("openai-response") && capability === "chat") {
+          continue;
+        }
+      } else if (apiType === "claude") {
+        if (!endpoints.includes("anthropic") && capability === "chat") {
+          continue;
+        }
+      } else if (apiType === "gemini") {
+        if (!endpoints.includes("gemini") && capability !== "chat") {
+          continue;
+        }
+      }
+    }
+
+    const rawCtx = typeof raw.context_window === "number" && raw.context_window > 0 ? raw.context_window : 0;
+    const effCtx = typeof raw.effective_context_window === "number" && raw.effective_context_window > 0
+      ? raw.effective_context_window
+      : rawCtx;
+    const resolvedCtx = effCtx > 0 ? effCtx : (LOCAL_MODEL_OVERRIDES[id]?.contextWindow ?? 0);
+
+    const clientOverrides = (raw.client_overrides && typeof raw.client_overrides === "object" && !Array.isArray(raw.client_overrides))
+      ? (raw.client_overrides as Record<string, any>)
+      : undefined;
+    const claudeOverride = clientOverrides?.claude_code ?? clientOverrides?.claude;
+    const codexOverride = clientOverrides?.codex_cli ?? clientOverrides?.codex;
+
+    const entry: TakoModelEntry = {
+      id,
+      displayName: typeof raw.display_name === "string" && raw.display_name.trim() ? raw.display_name.trim() : id,
+      description: typeof raw.description === "string" ? raw.description : "",
+      contextWindow: resolvedCtx,
+      sortOrder: typeof raw.sort_order === "number" ? raw.sort_order : idx,
+      category: capability,
+    };
+    if (rawCtx > 0 && rawCtx !== resolvedCtx) entry.rawContextWindow = rawCtx;
+    if (effCtx > 0) entry.effectiveContextWindow = effCtx;
+    if (typeof raw.max_output_tokens === "number" && raw.max_output_tokens > 0) {
+      entry.maxOutputTokens = raw.max_output_tokens;
+    }
+    const efforts = sanitizeSupportedEffortLevels(raw.reasoning_levels);
+    if (efforts) entry.supportedEffortLevels = efforts;
+    if (typeof raw.default_reasoning_level === "string" && raw.default_reasoning_level.trim()) {
+      entry.defaultReasoningLevel = raw.default_reasoning_level.trim();
+    }
+    const inMods = sanitizeStringArray(raw.input_modalities);
+    if (inMods) entry.inputModalities = inMods;
+    const outMods = sanitizeStringArray(raw.output_modalities);
+    if (outMods) entry.outputModalities = outMods;
+    const capTags = sanitizeStringArray(raw.capability_tags ?? raw.features);
+    if (capTags) entry.capabilityTags = capTags;
+    const rawUnsup = sanitizeStringArray(clientOverrides?.unsupported_clients)?.map((c) => c.toLowerCase());
+    if (rawUnsup && rawUnsup.length > 0) {
+      entry.unsupportedClients = rawUnsup;
+    }
+    const rawSup = Array.isArray(raw.supported_clients)
+      ? raw.supported_clients
+      : (Array.isArray(clientOverrides?.supported_clients) ? clientOverrides.supported_clients : undefined);
+    if (Array.isArray(rawSup)) {
+      const blocked = new Set(rawUnsup ?? []);
+      entry.supportedClients = (sanitizeStringArray(rawSup) ?? [])
+        .map((c) => c.toLowerCase())
+        .filter((c) => !blocked.has(c));
+    }
+    if (typeof claudeOverride?.append_1m_tag === "boolean") {
+      entry.append1mTag = claudeOverride.append_1m_tag;
+    }
+    if (typeof codexOverride?.effective_window_percent === "number" && codexOverride.effective_window_percent > 0) {
+      entry.codexEffectiveWindowPercent = codexOverride.effective_window_percent;
+    }
+    out.push(entry);
+  }
+
+  const etag = typeof root.etag === "string" && root.etag.trim() ? root.etag.trim() : undefined;
+  const clientPresets = (root.client_presets && typeof root.client_presets === "object" && !Array.isArray(root.client_presets))
+    ? (root.client_presets as TakoClientPresets)
+    : undefined;
+  return { entries: out, etag, clientPresets };
+}
+
 /** Only complete, explicitly shaped lists may replace an account's catalog (including with []). */
 function parseCompleteModelList(json: unknown, apiType: TakoApiType): TakoModelEntry[] | null {
   if (!json || typeof json !== "object" || Array.isArray(json)) return null;
+  const unified = parseUnifiedCatalogResponse(json, apiType);
+  if (unified) return unified.entries;
   const data = json as Record<string, unknown>;
-  // These gateway lists are unpaginated. Do not publish the first page of a
-  // different protocol that advertises more data, or guess its cursor semantics.
   if (data.has_more !== undefined && data.has_more !== false) return null;
   const codex = Array.isArray(data.models);
   const rows = codex ? data.models : data.data;
@@ -186,22 +433,6 @@ function parseCompleteModelList(json: unknown, apiType: TakoApiType): TakoModelE
     return typeof id !== "string" || !id.trim();
   })) return null;
   return parseCodexResponse(json, apiType);
-}
-
-const VALID_AGY_EFFORT_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
-
-function sanitizeSupportedEffortLevels(raw: unknown): string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const seen = new Set<string>();
-  const levels: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const level = item.trim().toLowerCase();
-    if (!VALID_AGY_EFFORT_LEVELS.has(level) || seen.has(level)) continue;
-    seen.add(level);
-    levels.push(level);
-  }
-  return levels.length > 0 ? levels : undefined;
 }
 
 /** Parse only Gemini-native models that advertise generateContent support. */
@@ -231,7 +462,6 @@ export function parseGeminiModels(json: unknown): TakoModelEntry[] {
   return out;
 }
 
-/** Read every page from the same Gemini endpoint without persisting keys in URLs. */
 async function fetchGeminiModels(
   baseUrl: string,
   apiKey: string,
@@ -239,7 +469,6 @@ async function fetchGeminiModels(
 ): Promise<TakoModelEntry[] | null> {
   const base = new URL(baseUrl);
   base.pathname = `${base.pathname.replace(/\/+$/, "")}/v1beta/models`;
-  const signal = AbortSignal.timeout(timeoutMs);
   const entries = new Map<string, TakoModelEntry>();
   const seen = new Set<string>();
   let token: string | undefined;
@@ -248,14 +477,13 @@ async function fetchGeminiModels(
     url.searchParams.set("client", "agy");
     url.searchParams.set("pageSize", "1000");
     if (token) url.searchParams.set("pageToken", token);
-    const response = await fetch(url, {
-      headers: { "x-goog-api-key": apiKey }, signal, redirect: "error",
-    });
+    const response = await fetchWithHardTimeout(url, {
+      headers: { "x-goog-api-key": apiKey },
+    }, timeoutMs);
     if (!response.ok) return null;
     const json: unknown = await response.json();
     if (!json || typeof json !== "object" || Array.isArray(json)) return null;
     const data = json as Record<string, unknown>;
-    // A schema-less response cannot revoke an existing catalog; require an explicit complete list.
     if (!Array.isArray(data.models)) return null;
     for (const entry of parseGeminiModels(json)) entries.set(entry.id, entry);
     if (data.nextPageToken === undefined || data.nextPageToken === "") return [...entries.values()];
@@ -267,24 +495,144 @@ async function fetchGeminiModels(
 }
 
 /**
- * 只保留 chat 模型，把纯生图/视频/音频模型（par model_category=image|video|audio|…）
- * 从 Claude Code / Codex 的模型下拉里剔除。category 缺省（旧 par/旧缓存）按 chat 放行。
+ * Refresh all protocol buckets for a Tako gateway via a single `GET /api/catalog/me` call
+ * (with `If-None-Match` ETag 304 support). Returns `true` when the gateway served a valid
+ * unified catalog (or 304 hit), or `false` when the caller should fall back to legacy endpoints.
  */
-export function filterChatModels(entries: TakoModelEntry[]): TakoModelEntry[] {
-  return entries.filter((e) => !e.category || e.category === "chat");
+export async function refreshTakoUnifiedCatalog(
+  baseUrl: string,
+  apiKey: string,
+  opts?: { timeoutMs?: number; includeGemini?: boolean },
+): Promise<boolean> {
+  if (!apiKey || !baseUrl) return false;
+  loadDiskOnce();
+  const uKey = unifiedOriginKey(baseUrl, apiKey);
+  const existing = unifiedInflight.get(uKey);
+  if (existing) return existing;
+
+  const timeoutMs = opts?.timeoutMs ?? FETCH_TIMEOUT_MS;
+  const includeGemini = opts?.includeGemini !== false;
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const origin = normalizeBaseOrigin(baseUrl);
+
+  const job = (async (): Promise<boolean> => {
+    try {
+      const apiTypes: TakoApiType[] = includeGemini ? ["openai", "claude", "gemini"] : ["openai", "claude"];
+      const cachedEtag = memory.get(bucketKey(normalizedBase, "openai", apiKey))?.etag
+        ?? memory.get(bucketKey(normalizedBase, "claude", apiKey))?.etag;
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json",
+      };
+      if (cachedEtag) headers["If-None-Match"] = cachedEtag;
+
+      const res = await fetchWithHardTimeout(`${origin}/api/catalog/me`, { headers }, timeoutMs);
+      const now = Date.now();
+      if (res.status === 304 && cachedEtag) {
+        let touched = false;
+        for (const t of apiTypes) {
+          const bk = bucketKey(normalizedBase, t, apiKey);
+          const cur = memory.get(bk);
+          if (cur) {
+            memory.set(bk, { ...cur, fetchedAt: now });
+            touched = true;
+          }
+        }
+        if (touched) {
+          await writeDisk();
+          return true;
+        }
+        return false;
+      }
+      if (!res.ok) return false;
+      const json: unknown = await res.json();
+      const responseEtag = res.headers.get("etag")?.trim() || undefined;
+      for (const t of apiTypes) {
+        const parsed = parseUnifiedCatalogResponse(json, t);
+        if (!parsed) return false;
+        memory.set(bucketKey(normalizedBase, t, apiKey), {
+          fetchedAt: now,
+          entries: parsed.entries,
+          etag: responseEtag ?? parsed.etag,
+          clientPresets: parsed.clientPresets,
+        });
+      }
+      await writeDisk();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      unifiedInflight.delete(uKey);
+    }
+  })();
+
+  unifiedInflight.set(uKey, job);
+  return job;
 }
 
 /**
- * 同步读取当前地址、协议和凭据对应的缓存。
- * 没有凭据或缓存返回 null —— 调用方走自己的 whitelist fallback。
+ * 只保留对话/路由模型（chat | router），把所有非对话能力（image / video / music / tts / asr / search /
+ * systemone 以及未来新增的 3d / avatar 等任何能力）从 Claude Code / Codex / Pi / Grok / AGY 对话选模里隔离。
  */
+export function filterChatModels(entries: TakoModelEntry[]): TakoModelEntry[] {
+  return entries.filter((e) => !e.category || e.category === "chat" || e.category === "router");
+}
+
+export type TakoCliClientKey = "claude-code" | "codex" | "agy" | "pi" | "grok";
+
+const CLI_CLIENT_ALIASES: Record<TakoCliClientKey, readonly string[]> = {
+  "claude-code": ["claude_code", "claude-code", "claude", "claude_cli", "claude-cli"],
+  codex: ["codex_cli", "codex-cli", "codex"],
+  agy: ["antigravity", "agy", "antigravity_cli", "antigravity-cli", "gemini_cli", "gemini-cli"],
+  pi: ["pi", "pi_cli", "pi-cli", "pi_web", "pi-web"],
+  grok: ["grok", "grok_cli", "grok-cli", "grok_build", "grok-build"],
+};
+
+/**
+ * Authoritatively checks whether a catalog entry supports the given CLI client.
+ * - When the remote server provides `supportedClients` (`supported_clients`), that list is strictly authoritative
+ *   (so models that only support one client do not leak into others, and newly unlocked models work everywhere
+ *   without updating CLI hardcoded patterns).
+ * - When talking to a legacy `/v1/models` or `/v1beta/models` gateway without `supported_clients`, returns `undefined`
+ *   for client-specific legacy fallbacks (`agy` / `grok`) or `true` for general chat clients.
+ */
+export function checkServerClientCompatibility(
+  entry: Pick<TakoModelEntry, "id" | "category" | "supportedClients" | "unsupportedClients">,
+  client: TakoCliClientKey,
+  extraAllowedIds?: ReadonlySet<string>,
+): boolean | undefined {
+  if (entry.category && entry.category !== "chat" && entry.category !== "router") {
+    return false;
+  }
+  const lowerId = entry.id.trim().toLowerCase().replace(/^models\//, "");
+  if (extraAllowedIds?.has(lowerId)) {
+    return true;
+  }
+  const aliases = CLI_CLIENT_ALIASES[client];
+  if (Array.isArray(entry.unsupportedClients) && entry.unsupportedClients.some((c) => aliases.includes(c.trim().toLowerCase()))) {
+    return false;
+  }
+  if (Array.isArray(entry.supportedClients)) {
+    return entry.supportedClients.some((c) => aliases.includes(c.trim().toLowerCase()));
+  }
+  return undefined;
+}
+
+export function filterClientCompatibleChatModels(
+  entries: TakoModelEntry[],
+  client: Exclude<TakoCliClientKey, "agy" | "grok">,
+): TakoModelEntry[] {
+  return filterChatModels(entries).filter(
+    (entry) => checkServerClientCompatibility(entry, client) !== false,
+  );
+}
+
 export function getTakoModels(baseUrl: string, apiType: TakoApiType, apiKey?: string): TakoModelEntry[] | null {
   if (!apiKey) return null;
   loadDiskOnce();
   return memory.get(bucketKey(baseUrl, apiType, apiKey))?.entries ?? null;
 }
 
-/** Only current, non-future catalog snapshots may populate launch-time native model definitions. */
 export function getFreshTakoModels(baseUrl: string, apiType: TakoApiType, apiKey?: string): TakoModelEntry[] | null {
   if (!apiKey) return null;
   loadDiskOnce();
@@ -294,7 +642,6 @@ export function getFreshTakoModels(baseUrl: string, apiType: TakoApiType, apiKey
   return age >= 0 && age < REFRESH_TTL_MS ? bucket.entries : null;
 }
 
-/** Return the age (ms) of the cached catalog bucket, or null when missing / clock-skewed into the future. */
 export function getTakoModelsAgeMs(baseUrl: string, apiType: TakoApiType, apiKey?: string): number | null {
   if (!apiKey) return null;
   loadDiskOnce();
@@ -304,10 +651,42 @@ export function getTakoModelsAgeMs(baseUrl: string, apiType: TakoApiType, apiKey
   return age >= 0 ? age : null;
 }
 
+/** Read cached server `client_presets.cli[clientKey]` without network calls. */
+export function getTakoCliPreset(
+  baseUrl: string | undefined,
+  apiKey: string | undefined,
+  clientKey: string,
+): TakoClientPresetEntry | undefined {
+  if (!baseUrl || !apiKey) return undefined;
+  loadDiskOnce();
+  for (const apiType of ["openai", "claude", "gemini"] as const) {
+    const preset = memory.get(bucketKey(baseUrl, apiType, apiKey))?.clientPresets?.cli?.[clientKey];
+    if (preset) return preset;
+  }
+  return undefined;
+}
+
 /**
- * 异步刷新一个桶。同地址、协议和凭据的请求合并，不同凭据独立刷新。
- * 失败静默（保留旧数据）。
+ * Pure synchronous disk/memory lookup for short-lived read-only commands (`tako statusline`).
+ * Strictly 0 network calls (<2ms).
  */
+export function lookupCachedTakoModelSync(modelId: string): TakoModelEntry | undefined {
+  if (!modelId?.trim()) return undefined;
+  loadDiskOnce();
+  const { lookupId } = normalizeModelId(modelId.trim());
+  let best: { fetchedAt: number; entry: TakoModelEntry } | undefined;
+  for (const bucket of memory.values()) {
+    for (const entry of bucket.entries) {
+      if (entry.id === lookupId || entry.id === modelId.trim()) {
+        if (!best || bucket.fetchedAt > best.fetchedAt) {
+          best = { fetchedAt: bucket.fetchedAt, entry };
+        }
+      }
+    }
+  }
+  return best?.entry;
+}
+
 export async function refreshTakoModels(
   baseUrl: string,
   apiKey: string,
@@ -329,11 +708,9 @@ export async function refreshTakoModels(
         entries = await fetchGeminiModels(baseUrl, apiKey, timeoutMs);
       } else {
         const url = baseUrl.replace(/\/+$/, "") + `/v1/models?client_version=tako-cli&api_type=${apiType}`;
-        const res = await fetch(url, {
+        const res = await fetchWithHardTimeout(url, {
           headers: { Authorization: `Bearer ${apiKey}` },
-          signal: AbortSignal.timeout(timeoutMs),
-          redirect: "error",
-        });
+        }, timeoutMs);
         if (!res.ok) return;
         entries = parseCompleteModelList(await res.json(), apiType);
       }
@@ -351,14 +728,6 @@ export async function refreshTakoModels(
   return job;
 }
 
-/**
- * 扫描 providers 里所有 tako/custom 项，按需刷新。
- * 仅对超过 TTL 的桶发请求；启动时调用一次即可。
- *
- * 返回的 Promise 只 await 冷桶（从未拉过的）——这样首次启动能保证 LauncherView
- * 渲染时能拿到 par 服务端真实模型；热桶（有数据只是 >1h 过期）继续后台刷新，
- * 不阻塞 UI（用户先看到旧数据，下次启动反映新数据）。
- */
 export function refreshAllTakoCatalogs(providers: Provider[]): Promise<void> {
   loadDiskOnce();
   const now = Date.now();
@@ -372,12 +741,38 @@ export function refreshAllTakoCatalogs(providers: Provider[]): Promise<void> {
       p.supportedClients.includes("gemini") ||
       p.supportedClients.includes("agy");
     if (supportsGeminiOrAgy) apiTypes.push("gemini");
-    for (const apiType of apiTypes) {
-      const bucket = memory.get(bucketKey(p.baseUrl, apiType, p.apiKey));
-      if (bucket && now >= bucket.fetchedAt && now - bucket.fetchedAt < REFRESH_TTL_MS) continue;
-      const job = refreshTakoModels(p.baseUrl, p.apiKey, apiType);
-      if (!bucket || now < bucket.fetchedAt) coldJobs.push(job);
+
+    const needsTypes = apiTypes.filter((apiType) => {
+      const bucket = memory.get(bucketKey(p.baseUrl!, apiType, p.apiKey!));
+      return !bucket || now < bucket.fetchedAt || now - bucket.fetchedAt >= REFRESH_TTL_MS;
+    });
+    const anyCold = apiTypes.some((apiType) => {
+      const bucket = memory.get(bucketKey(p.baseUrl!, apiType, p.apiKey!));
+      return !bucket || now < bucket.fetchedAt;
+    });
+
+    if (needsTypes.length > 0) {
+      if (isUnifiedCatalogProvider(p)) {
+        const baseUrl = p.baseUrl;
+        const apiKey = p.apiKey;
+        const unifiedJob = (async () => {
+          const ok = await refreshTakoUnifiedCatalog(baseUrl, apiKey, {
+            includeGemini: supportsGeminiOrAgy,
+          });
+          if (!ok) {
+            await Promise.all(needsTypes.map((t) => refreshTakoModels(baseUrl, apiKey, t)));
+          }
+        })();
+        if (anyCold) coldJobs.push(unifiedJob);
+      } else {
+        for (const apiType of needsTypes) {
+          const bucket = memory.get(bucketKey(p.baseUrl, apiType, p.apiKey));
+          const job = refreshTakoModels(p.baseUrl, p.apiKey, apiType);
+          if (!bucket || now < bucket.fetchedAt) coldJobs.push(job);
+        }
+      }
     }
+
     if (!p.supportedClients?.length || p.supportedClients.includes("agy")) {
       const agyUrl = (process.env.TAKO_AGY_GATEWAY_URL?.trim() || p.baseUrl)
         .replace(/\/+$/, "")
@@ -401,4 +796,5 @@ export function _resetTakoCatalog(): void {
   memory.clear();
   diskLoaded = false;
   inflight.clear();
+  unifiedInflight.clear();
 }

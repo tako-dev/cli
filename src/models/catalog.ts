@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import type { ModelEntry, CatalogSnapshot } from "./types";
 import { fetchModelsDev } from "./source";
 import { BUNDLED_ENTRIES, BUNDLED_AT } from "./bundled";
+import { writeTextFileAtomic } from "./atomic-write";
 
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -70,11 +71,7 @@ function readDiskCache(): CatalogSnapshot | null {
 
 async function writeDiskCache(snapshot: CatalogSnapshot): Promise<void> {
   try {
-    const fs = await import("node:fs/promises");
-    const path = cachePath();
-    const dir = path.slice(0, path.lastIndexOf("/"));
-    if (dir) await fs.mkdir(dir, { recursive: true }).catch(() => {});
-    await fs.writeFile(path, JSON.stringify(snapshot), "utf-8");
+    await writeTextFileAtomic(cachePath(), JSON.stringify(snapshot));
   } catch {
     // 写不进就算了
   }
@@ -133,14 +130,16 @@ export function normalizeModelId(modelId: string): { lookupId: string; is1m: boo
 /**
  * 同步查询单个模型。若内存为空自动 lazy-init。
  * 找不到返回 undefined。
- * `[1m]` 变体在命中后强制覆盖 contextWindow 为 1_000_000。
+ * 仅对默认 <=200K 的原生模型在 `[1m]` 变体下升级 contextWindow 为 1_000_000；
+ * 已声明 >200K 非 1M 窗口的模型（如 500K grok-4.6、950K claude-opus-4-8）保留真实窗口，
+ * 避免因 Claude Code 启动器追加 `[1m]` 而把受限窗口误膨胀成 1M。
  */
 export function getModelEntry(modelId: string): ModelEntry | undefined {
   if (!initialized) loadCatalog();
   const { lookupId, is1m } = normalizeModelId(modelId);
   const base = memory.get(lookupId);
   if (!base) return undefined;
-  if (is1m) return { ...base, contextWindow: 1_000_000 };
+  if (is1m && base.contextWindow <= 200_000) return { ...base, contextWindow: 1_000_000 };
   return base;
 }
 

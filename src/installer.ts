@@ -5,7 +5,7 @@ import { join, posix as posixPath, win32 as win32Path } from "path";
 import { log, createSpinner } from "./logger";
 import { confirmPrompt } from "./ui/shared/terminal";
 import { ClientConfig, getClient, getClientDir, type SystemClientUpdateStatus } from "./clients/base";
-import { loadConfig, updateConfig, TAKO_DIR, TAKO_BUN_DIR, TAKO_BUN_BIN, TAKO_BUN_CACHE_DIR, TAKO_NODE_BIN, TAKO_NODE_DIR, TAKO_NODE_VERSION } from "./config";
+import { loadConfig, updateConfig, PROXY_BASE_URL, TAKO_DIR, TAKO_BUN_DIR, TAKO_BUN_BIN, TAKO_BUN_CACHE_DIR, TAKO_NODE_BIN, TAKO_NODE_DIR, TAKO_NODE_VERSION } from "./config";
 import { getNpmRegistry, getBunInstallCommand, detectRegion, showRegionInfo, getBunMirrorDownloadUrl, MIRRORS } from "./region";
 import { track } from "./analytics";
 import { streamBunInstall, formatDownloadProgress } from "./bun-progress";
@@ -1476,6 +1476,9 @@ async function recordUpdateDismissed(clientId: string): Promise<void> {
 
 // ─── Antigravity CLI (agy) 跨平台一键安装与受控独立更新 ──────────
 
+export const AGY_REMOTE_SERVER_MANIFEST_BASE =
+  `${PROXY_BASE_URL.replace(/\/+$/, "")}/api/desktop/agy-cli/manifests`;
+
 export const AGY_DEFAULT_MANIFEST_BASE =
   "https://dl.lven.asia/tako-switch/agy-cli/manifests";
 
@@ -1669,10 +1672,12 @@ export function resolveAgyManifestUrls(opts?: {
     return urls;
   }
 
+  const remoteServer = `${AGY_REMOTE_SERVER_MANIFEST_BASE.replace(/\/+$/, "")}/${platformKey}.json`;
   const primary = `${AGY_DEFAULT_MANIFEST_BASE.replace(/\/+$/, "")}/${platformKey}.json`;
   const fallbackBase = explicitFallback || AGY_FALLBACK_MANIFEST_BASE.replace(/\/+$/, "");
   const fallback = `${fallbackBase}/${platformKey}.json`;
-  return fallback === primary ? [primary] : [primary, fallback];
+  const ordered = [remoteServer, primary, fallback];
+  return [...new Set(ordered)];
 }
 
 export function resolveAgyManifestUrl(opts?: {

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import "../src/clients";
 import {
+  AGY_REMOTE_SERVER_MANIFEST_BASE,
   AGY_DEFAULT_MANIFEST_BASE,
   AGY_FALLBACK_MANIFEST_BASE,
   checkAgyManagedUpdate,
@@ -66,6 +67,7 @@ describe("Antigravity (agy) managed CDN channel & independent updates", () => {
       env: {},
     });
     expect(urls).toEqual([
+      `${AGY_REMOTE_SERVER_MANIFEST_BASE}/darwin_arm64.json`,
       "https://dl.lven.asia/tako-switch/agy-cli/manifests/darwin_arm64.json",
       "https://raw.githubusercontent.com/tako-dev/tako-switch/main/manifest/agy-cli/manifests/darwin_arm64.json",
     ]);

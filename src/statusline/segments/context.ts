@@ -1,6 +1,6 @@
 import type { Segment, StatusLineInput } from "../types";
 import { theme, style, getIcon, fg } from "../colors";
-import { getModelEntry } from "../../models";
+import { getModelEntry, lookupCachedTakoModelSync } from "../../models";
 
 const DEFAULT_CONTEXT_LIMIT = 200000;
 const OUTPUT_RESERVE_CAP = 20000;
@@ -13,6 +13,10 @@ export function resolveContextLimit(modelId: string, envValue = process.env[TAKO
   if (envValue) {
     const instanceLimit = Number(envValue);
     if (Number.isSafeInteger(instanceLimit) && instanceLimit > 0) return instanceLimit;
+  }
+  const serverCached = lookupCachedTakoModelSync(modelId);
+  if (serverCached && serverCached.contextWindow > 0) {
+    return serverCached.contextWindow;
   }
   return getModelEntry(modelId)?.contextWindow ?? DEFAULT_CONTEXT_LIMIT;
 }

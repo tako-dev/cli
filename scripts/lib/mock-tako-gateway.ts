@@ -110,6 +110,95 @@ export function startMockTakoGateway(opts: MockTakoGatewayOptions): MockTakoGate
         return Response.json({ ok: true });
       }
 
+      if ((path === "/api/catalog" || path === "/api/catalog/me") && req.method === "GET") {
+        if (path === "/api/catalog/me" && !authMatched) {
+          record(401);
+          return Response.json(
+            { error: { type: "authentication_error", message: "invalid api key (mock gateway)" } },
+            { status: 401 },
+          );
+        }
+        const etag = 'W/"mock-catalog-v2"';
+        if (req.headers.get("if-none-match") === etag) {
+          record(304);
+          return new Response(null, { status: 304, headers: { etag } });
+        }
+        record(200);
+        return Response.json(
+          {
+            success: true,
+            schema_version: 2,
+            catalog_version: "mock-v2",
+            etag,
+            models: [
+              {
+                id: "claude-sonnet-4-6",
+                capability: "chat",
+                endpoints: ["anthropic", "openai", "gemini"],
+                context_window: 1000000,
+                effective_context_window: 1000000,
+                input_modalities: ["text", "image", "pdf"],
+                output_modalities: ["text"],
+              },
+              {
+                id: "claude-opus-4-6",
+                capability: "chat",
+                endpoints: ["anthropic", "openai", "gemini"],
+                context_window: 1000000,
+                effective_context_window: 950000,
+                input_modalities: ["text", "image", "pdf"],
+                output_modalities: ["text"],
+              },
+              {
+                id: "gpt-5.5",
+                capability: "chat",
+                endpoints: ["openai", "openai-response", "anthropic", "gemini"],
+                context_window: 272000,
+                effective_context_window: 272000,
+                reasoning_levels: ["low", "medium", "high"],
+                input_modalities: ["text", "image"],
+                output_modalities: ["text"],
+              },
+              {
+                id: "gemini-3.8-flash",
+                capability: "chat",
+                endpoints: ["gemini", "openai", "anthropic"],
+                context_window: 1048576,
+                effective_context_window: 1048576,
+                reasoning_levels: ["low", "medium", "high"],
+                input_modalities: ["text", "image", "audio", "video", "pdf"],
+                output_modalities: ["text"],
+              },
+              {
+                id: "gemini-4-pro",
+                capability: "chat",
+                endpoints: ["gemini", "openai", "anthropic"],
+                context_window: 1048576,
+                effective_context_window: 1048576,
+                reasoning_levels: ["low", "medium", "high", "xhigh"],
+                input_modalities: ["text", "image", "audio", "video", "pdf"],
+                output_modalities: ["text"],
+              },
+              {
+                id: "mimo-v2.6-pro",
+                capability: "chat",
+                endpoints: ["openai", "anthropic", "gemini"],
+                context_window: 1048576,
+                effective_context_window: 1048576,
+                input_modalities: ["text"],
+                output_modalities: ["text"],
+              },
+              {
+                id: "grok-imagine-video-1.5",
+                capability: "video",
+                endpoints: ["openai-video"],
+              },
+            ],
+          },
+          { headers: { etag } },
+        );
+      }
+
       if (path === "/v1/models" && req.method === "GET") {
         record(200);
         return Response.json({

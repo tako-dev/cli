@@ -9,11 +9,24 @@ export {
   _resetCatalog,
   _setCachePathForTest,
 } from "./catalog";
-export type { TakoModelEntry, TakoApiType } from "./tako";
+export type {
+  TakoModelEntry,
+  TakoApiType,
+  TakoCliClientKey,
+  TakoClientPresetEntry,
+  TakoClientPresets,
+} from "./tako";
 export {
   getTakoModels,
+  getFreshTakoModels,
   getTakoModelsAgeMs,
+  getTakoCliPreset,
+  lookupCachedTakoModelSync,
+  parseUnifiedCatalogResponse,
+  refreshTakoUnifiedCatalog,
   filterChatModels,
+  checkServerClientCompatibility,
+  filterClientCompatibleChatModels,
   refreshTakoModels,
   refreshAllTakoCatalogs,
   _resetTakoCatalog,

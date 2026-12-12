@@ -1,7 +1,14 @@
 import type { LaunchOption } from "./base";
 import type { Provider } from "../providers/types";
 import { PROXY_BASE_URL } from "../config";
-import { filterChatModels, getTakoModels, getTakoModelsAgeMs, refreshTakoModels } from "../models/tako";
+import {
+  checkServerClientCompatibility,
+  filterChatModels,
+  getTakoCliPreset,
+  getTakoModels,
+  getTakoModelsAgeMs,
+  refreshTakoModels,
+} from "../models/tako";
 
 export type AgyProviderLike = {
   type?: string;
@@ -224,7 +231,16 @@ export function getCachedAgyChatEntries(
     (providerOrConfig?.baseUrl && gatewayUrl !== providerOrConfig.baseUrl
       ? getTakoModels(providerOrConfig.baseUrl, "gemini", key)
       : null);
-  return raw ? filterChatModels(raw).filter((entry) => isAgySupportedModelId(entry.id)) : null;
+  if (!raw) return null;
+  const preset =
+    (gatewayUrl ? getTakoCliPreset(gatewayUrl, key, "agy") : undefined) ??
+    (providerOrConfig?.baseUrl ? getTakoCliPreset(providerOrConfig.baseUrl, key, "agy") : undefined);
+  const extraSet = preset?.extra_allowed_models?.length
+    ? new Set(preset.extra_allowed_models.map((id) => normalizeAgyModelId(id).toLowerCase()))
+    : undefined;
+  return filterChatModels(raw).filter(
+    (entry) => checkServerClientCompatibility(entry, "agy", extraSet) ?? isAgySupportedModelId(entry.id),
+  );
 }
 
 export function resolveAgyGatewayModels(
@@ -378,9 +394,10 @@ export function resolveAgyServerContextWindow(
   const targetBase = normalizeAgyModelBase(modelId);
   let matched: number | undefined;
   for (const entry of entries) {
-    if (!Number.isFinite(entry.contextWindow) || entry.contextWindow <= 0) continue;
+    const win = entry.effectiveContextWindow ?? entry.contextWindow;
+    if (!Number.isFinite(win) || win <= 0) continue;
     if (normalizeAgyModelBase(entry.id) === targetBase) {
-      matched = matched === undefined ? entry.contextWindow : Math.min(matched, entry.contextWindow);
+      matched = matched === undefined ? win : Math.min(matched, win);
     }
   }
   return matched;
@@ -423,10 +440,11 @@ export function resolveAgyAutoCompactOverride(
 
   let minCompactTokens: number | null = null;
   for (const entry of entries) {
-    if (!Number.isFinite(entry.contextWindow) || entry.contextWindow <= 0) continue;
+    const win = entry.effectiveContextWindow ?? entry.contextWindow;
+    if (!Number.isFinite(win) || win <= 0) continue;
     const base = normalizeAgyModelBase(entry.id);
     if (!base || AGY_LIGHTWEIGHT_MODEL_RE.test(base)) continue;
-    const tokens = computeAgyAutoCompactTokens(entry.contextWindow);
+    const tokens = computeAgyAutoCompactTokens(win);
     if (tokens !== null && (minCompactTokens === null || tokens < minCompactTokens)) {
       minCompactTokens = tokens;
     }

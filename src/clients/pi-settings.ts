@@ -5,7 +5,9 @@ import { createSpinner, log } from "../logger";
 import { TAKO_DIR } from "../config";
 import { ensureClientReady, getNodePath } from "../installer";
 import type { ProviderContext } from "../providers/types";
+import { writeTextFileAtomic } from "../models/atomic-write";
 import { PI_DEFAULT_MODEL } from "./pi";
+import { resolveServerCliDefaultModel } from "./runtime-config";
 
 export const PI_SETTINGS_PATH = join(homedir(), ".pi", "agent", "settings.json");
 export const PI_PACKAGE = "git:github.com/Barrierml/tako-pi";
@@ -83,9 +85,7 @@ export async function readJson(path: string): Promise<Record<string, unknown>> {
 }
 
 export async function writeJson(path: string, value: Record<string, unknown>): Promise<void> {
-  const fs = await import("fs/promises");
-  await fs.mkdir(dirname(path), { recursive: true });
-  await fs.writeFile(path, JSON.stringify(value, null, 2) + "\n");
+  writeTextFileAtomic(path, JSON.stringify(value, null, 2) + "\n");
 }
 
 export function resolvePiLookupCommand(platform: NodeJS.Platform): string {
@@ -261,7 +261,8 @@ export function applyPiSettings(
   const optionModel = selectedOptionIds
     ?.find((id) => id.startsWith("model-"))
     ?.slice("model-".length);
-  const model = optionModel || provider.model || PI_DEFAULT_MODEL;
+  const serverDefault = resolveServerCliDefaultModel(provider, "pi_cli", "openai", PI_DEFAULT_MODEL);
+  const model = optionModel || provider.model || serverDefault;
   if (model) next.defaultModel = model;
 
   if (!asRecord(next.compaction)) {
