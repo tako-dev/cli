@@ -4,7 +4,14 @@ import { parse, stringify } from "smol-toml";
 import { ClientConfig, LaunchOption, parsePathLookup, pathLookupCommand, registerClient } from "./base";
 import type { Provider, ProviderContext } from "../providers/types";
 import { PROXY_BASE_URL, TOOLS_DIR } from "../config";
-import { loadCatalog, getTakoModels, filterChatModels, LOCAL_MODEL_OVERRIDES } from "../models";
+import {
+  loadCatalog,
+  getTakoModels,
+  getTakoCliPreset,
+  filterChatModels,
+  checkServerClientCompatibility,
+  LOCAL_MODEL_OVERRIDES,
+} from "../models";
 import { writeTextFileAtomic } from "../models/atomic-write";
 
 export const GROK_DEFAULT_MODEL = "grok-4.6";
@@ -122,7 +129,17 @@ export function collectGrokCatalogModels(provider?: Provider): Array<{
   loadCatalog();
   if (provider && (provider.type === "tako" || provider.type === "custom") && provider.baseUrl) {
     const raw = getTakoModels(provider.baseUrl, "openai", provider.apiKey);
-    const chat = raw ? filterChatModels(raw).filter((entry) => isGrokFamilyModel(entry.id)) : [];
+    const preset =
+      getTakoCliPreset(provider.baseUrl, provider.apiKey, "grok_cli") ??
+      getTakoCliPreset(provider.baseUrl, provider.apiKey, "grok");
+    const extraSet = preset?.extra_allowed_models?.length
+      ? new Set(preset.extra_allowed_models.map((id) => id.trim().toLowerCase()))
+      : undefined;
+    const chat = raw
+      ? filterChatModels(raw).filter(
+          (entry) => checkServerClientCompatibility(entry, "grok", extraSet) ?? isGrokFamilyModel(entry.id),
+        )
+      : [];
     if (raw !== null) {
       return chat.map((entry) => ({
         id: entry.id,

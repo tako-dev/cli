@@ -11,10 +11,12 @@
 import { BUNDLED_ENTRIES } from "../models/bundled";
 import { getModelEntry } from "../models/catalog";
 import {
+  checkServerClientCompatibility,
   filterChatModels,
   getTakoCliPreset,
   getTakoModels,
   type TakoApiType,
+  type TakoCliClientKey,
   type TakoModelEntry,
 } from "../models/tako";
 import type { Provider, ProviderContext } from "../providers/types";
@@ -156,9 +158,33 @@ export function buildClaudeContextWindowEnv(
   return {};
 }
 
+function presetKeyToCliClient(presetKey: string): TakoCliClientKey | undefined {
+  switch (presetKey.trim().toLowerCase()) {
+    case "claude_cli":
+    case "claude-code":
+    case "claude_code":
+      return "claude-code";
+    case "codex_cli":
+    case "codex":
+      return "codex";
+    case "agy":
+    case "antigravity":
+    case "antigravity_cli":
+      return "agy";
+    case "pi":
+    case "pi_cli":
+      return "pi";
+    case "grok":
+    case "grok_cli":
+      return "grok";
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Resolve server-recommended CLI default model (`client_presets.cli[presetKey].default_model`),
- * intersected with the caller's available chat models, falling back to `fallbackModel`.
+ * intersected with the caller's available & compatible chat models, falling back to `fallbackModel`.
  */
 export function resolveServerCliDefaultModel(
   provider: Pick<Provider, "type" | "baseUrl" | "apiKey"> | undefined,
@@ -171,7 +197,17 @@ export function resolveServerCliDefaultModel(
   }
   const preset = getTakoCliPreset(provider.baseUrl, provider.apiKey, presetKey);
   const raw = getTakoModels(provider.baseUrl, apiType, provider.apiKey);
-  const chatIds = raw ? new Set(filterChatModels(raw).map((m) => m.id)) : null;
+  const cliClient = presetKeyToCliClient(presetKey);
+  const extraSet = preset?.extra_allowed_models?.length
+    ? new Set(preset.extra_allowed_models.map((id) => id.trim().toLowerCase()))
+    : undefined;
+  const chatIds = raw
+    ? new Set(
+        filterChatModels(raw)
+          .filter((m) => !cliClient || checkServerClientCompatibility(m, cliClient, extraSet) !== false)
+          .map((m) => m.id),
+      )
+    : null;
   if (preset?.default_model) {
     if (!chatIds || chatIds.size === 0 || chatIds.has(preset.default_model)) {
       return preset.default_model;

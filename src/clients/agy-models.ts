@@ -1,7 +1,14 @@
 import type { LaunchOption } from "./base";
 import type { Provider } from "../providers/types";
 import { PROXY_BASE_URL } from "../config";
-import { filterChatModels, getTakoModels, getTakoModelsAgeMs, refreshTakoModels } from "../models/tako";
+import {
+  checkServerClientCompatibility,
+  filterChatModels,
+  getTakoCliPreset,
+  getTakoModels,
+  getTakoModelsAgeMs,
+  refreshTakoModels,
+} from "../models/tako";
 
 export type AgyProviderLike = {
   type?: string;
@@ -224,7 +231,16 @@ export function getCachedAgyChatEntries(
     (providerOrConfig?.baseUrl && gatewayUrl !== providerOrConfig.baseUrl
       ? getTakoModels(providerOrConfig.baseUrl, "gemini", key)
       : null);
-  return raw ? filterChatModels(raw).filter((entry) => isAgySupportedModelId(entry.id)) : null;
+  if (!raw) return null;
+  const preset =
+    (gatewayUrl ? getTakoCliPreset(gatewayUrl, key, "agy") : undefined) ??
+    (providerOrConfig?.baseUrl ? getTakoCliPreset(providerOrConfig.baseUrl, key, "agy") : undefined);
+  const extraSet = preset?.extra_allowed_models?.length
+    ? new Set(preset.extra_allowed_models.map((id) => normalizeAgyModelId(id).toLowerCase()))
+    : undefined;
+  return filterChatModels(raw).filter(
+    (entry) => checkServerClientCompatibility(entry, "agy", extraSet) ?? isAgySupportedModelId(entry.id),
+  );
 }
 
 export function resolveAgyGatewayModels(

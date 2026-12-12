@@ -7,7 +7,7 @@ import type { ProviderContext, Provider } from "../providers/types";
 import { DEEPSEEK_ANTHROPIC_URL, resolveXiaomiBaseUrl, SUBAGENT_MODEL_CC_DEFAULT } from "../providers/types";
 import { log } from "../logger";
 import { t } from "../i18n";
-import { loadCatalog, getTakoModels, filterChatModels, getModelEntry } from "../models";
+import { loadCatalog, getTakoModels, filterClientCompatibleChatModels, getModelEntry } from "../models";
 import { BUNDLED_ENTRIES } from "../models/bundled";
 import { TAKO_DIR } from "../config";
 import { clientVersionMeets, getInstalledClientVersion } from "../installer";
@@ -205,7 +205,7 @@ export function buildClaudeModelPicker(
   const apiKey = token !== undefined || key !== undefined ? token || key : provider.apiKey;
   const raw = getFreshTakoModels(provider.baseUrl, "claude", apiKey);
   if (!raw || raw.length === 0) return undefined;
-  const chat = filterChatModels(raw);
+  const chat = filterClientCompatibleChatModels(raw, "claude-code");
   if (chat.length === 0) return undefined;
   return {
     options: chat.map((entry) => ({
@@ -592,7 +592,7 @@ function buildDynamicClaudeModels(provider: Provider): LaunchOption[] | null {
   if (!provider.baseUrl) return null;
   const raw = getTakoModels(provider.baseUrl, "claude", provider.apiKey);
   if (raw === null) return null;
-  const chat = filterChatModels(raw);
+  const chat = filterClientCompatibleChatModels(raw, "claude-code");
   return chat.map((e) => {
     const modelArg = appendOneMTagIfNeeded(e.id, e.contextWindow, e.append1mTag);
     return {

@@ -4,7 +4,7 @@ import { ClientConfig, LaunchOption, registerClient } from "./base";
 import { PROXY_BASE_URL } from "../config";
 import type { ProviderContext, Provider } from "../providers/types";
 import { parse, stringify } from "smol-toml";
-import { loadCatalog, getTakoModels, filterChatModels } from "../models";
+import { loadCatalog, getTakoModels, filterClientCompatibleChatModels } from "../models";
 import { BUNDLED_ENTRIES } from "../models/bundled";
 import { clientVersionMeets, getInstalledClientVersion } from "../installer";
 import { resolveEffectiveCliModelSpec, resolveServerCliDefaultModel } from "./runtime-config";
@@ -294,7 +294,7 @@ function buildDynamicCodexModels(provider: Provider): LaunchOption[] | null {
   if (!provider.baseUrl) return null;
   const raw = getTakoModels(provider.baseUrl, "openai", provider.apiKey);
   if (raw === null) return null;
-  const chat = filterChatModels(raw);
+  const chat = filterClientCompatibleChatModels(raw, "codex");
   return chat.map((e) => ({
     id: `model-${e.id}`,
     label: { en: e.displayName, zh: e.displayName },

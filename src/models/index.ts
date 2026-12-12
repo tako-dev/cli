@@ -12,6 +12,7 @@ export {
 export type {
   TakoModelEntry,
   TakoApiType,
+  TakoCliClientKey,
   TakoClientPresetEntry,
   TakoClientPresets,
 } from "./tako";
@@ -24,6 +25,8 @@ export {
   parseUnifiedCatalogResponse,
   refreshTakoUnifiedCatalog,
   filterChatModels,
+  checkServerClientCompatibility,
+  filterClientCompatibleChatModels,
   refreshTakoModels,
   refreshAllTakoCatalogs,
   _resetTakoCatalog,

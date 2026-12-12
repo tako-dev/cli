@@ -20,11 +20,16 @@ import {
 import {
   CLAUDE_CONTEXT_WINDOW_ENV_KEY,
   CLAUDE_MAX_CONTEXT_ENV_KEY,
+  CLAUDE_MODEL_PICKER_MIN_VERSION,
   TAKO_CONTEXT_WINDOW_ENV_KEY,
   appendOneMTagIfNeeded,
+  buildClaudeModelPicker,
   claudeCodeClient,
 } from "../src/clients/claude-code";
 import { codexClient } from "../src/clients/codex";
+import { buildPiModelOptions } from "../src/clients/pi";
+import { collectGrokCatalogModels } from "../src/clients/grok";
+import { resolveAgyGatewayModels } from "../src/clients/agy-models";
 import { resolveEffectiveCliModelSpec, resolveServerCliDefaultModel } from "../src/clients/runtime-config";
 import { resolveContextLimit } from "../src/statusline/segments/context";
 import { PROXY_BASE_URL } from "../src/config";
@@ -297,5 +302,118 @@ describe("Tako unified catalog (/api/catalog/me) + runtime-config SOT", () => {
     }) as typeof fetch;
     expect(lookupCachedTakoModelSync("deepseek-v4-flash")?.contextWindow).toBe(400_000);
     expect(resolveContextLimit("deepseek-v4-flash", "")).toBe(400_000);
+  });
+
+  it("enforces remote per-model supported_clients across CLI clients and unlocks Gemini everywhere", async () => {
+    let phase: "day1-restricted" | "day2-unlocked" = "day1-restricted";
+
+    globalThis.fetch = mock(async () =>
+      Response.json({
+        schema_version: 2,
+        catalog_version: phase,
+        client_presets: {
+          cli: {
+            codex_cli: {
+              default_model: "nextgen-alpha-1",
+              recommended_models: ["nextgen-alpha-1", "gemini-4-hydrogen"],
+            },
+          },
+        },
+        models: [
+          {
+            id: "gemini-4-hydrogen",
+            display_name: "Gemini 4 Hydrogen",
+            capability: "chat",
+            endpoints: ["gemini", "openai", "openai-response", "anthropic"],
+            context_window: 1000000,
+            supported_clients: [
+              "claude",
+              "codex",
+              "antigravity",
+              "workbuddy",
+              "claude_code",
+              "codex_cli",
+              "pi",
+            ],
+          },
+          {
+            id: "nextgen-alpha-1",
+            display_name: "NextGen Alpha 1",
+            capability: "chat",
+            endpoints: ["gemini", "openai", "openai-response", "anthropic"],
+            context_window: 512000,
+            supported_clients:
+              phase === "day1-restricted"
+                ? ["antigravity"]
+                : [
+                    "claude",
+                    "codex",
+                    "antigravity",
+                    "workbuddy",
+                    "claude_code",
+                    "codex_cli",
+                    "pi",
+                    "grok",
+                  ],
+          },
+        ],
+      }),
+    ) as typeof fetch;
+
+    const provider: Provider = {
+      id: "tako-compat",
+      name: "Tako",
+      type: "tako",
+      baseUrl: PROXY_BASE_URL,
+      apiKey: "sk-compat",
+      createdAt: "2026-12-12T00:00:00Z",
+    };
+
+    // Phase 1: Gemini 4 Hydrogen works across Claude Code, Codex, Pi, and AGY (but not Grok CLI),
+    // while nextgen-alpha-1 is restricted to Antigravity only.
+    await refreshTakoUnifiedCatalog(PROXY_BASE_URL, "sk-compat");
+
+    const claudeIdsDay1 = (claudeCodeClient.launchOptions?.(provider) ?? [])
+      .filter((o) => o.group === "model")
+      .map((o) => o.id);
+    const codexIdsDay1 = (codexClient.launchOptions?.(provider) ?? [])
+      .filter((o) => o.group === "model")
+      .map((o) => o.id);
+    const piIdsDay1 = buildPiModelOptions(provider).map((o) => o.id);
+    const agyIdsDay1 = resolveAgyGatewayModels(provider);
+    const grokIdsDay1 = collectGrokCatalogModels(provider).map((m) => m.id);
+    const pickerDay1 = buildClaudeModelPicker(provider, CLAUDE_MODEL_PICKER_MIN_VERSION, {
+      ANTHROPIC_BASE_URL: `${PROXY_BASE_URL}/api`,
+    });
+
+    expect(claudeIdsDay1).toEqual(["model-gemini-4-hydrogen"]);
+    expect(pickerDay1?.options.map((o) => o.model)).toEqual(["gemini-4-hydrogen"]);
+    expect(codexIdsDay1).toEqual(["model-gemini-4-hydrogen"]);
+    expect(piIdsDay1).toEqual(["model-gemini-4-hydrogen"]);
+    expect(agyIdsDay1).toEqual(["gemini-4-hydrogen", "nextgen-alpha-1"]);
+    expect(grokIdsDay1).toEqual([]);
+    // codex_cli default_model ("nextgen-alpha-1") is incompatible on Day 1, so it falls back to recommended "gemini-4-hydrogen"
+    expect(resolveServerCliDefaultModel(provider, "codex_cli", "openai", "gpt-5.5")).toBe("gemini-4-hydrogen");
+
+    // Phase 2: Remote server unlocks nextgen-alpha-1 for all clients without any CLI update.
+    phase = "day2-unlocked";
+    await refreshTakoUnifiedCatalog(PROXY_BASE_URL, "sk-compat");
+
+    const claudeIdsDay2 = (claudeCodeClient.launchOptions?.(provider) ?? [])
+      .filter((o) => o.group === "model")
+      .map((o) => o.id);
+    const codexIdsDay2 = (codexClient.launchOptions?.(provider) ?? [])
+      .filter((o) => o.group === "model")
+      .map((o) => o.id);
+    const piIdsDay2 = buildPiModelOptions(provider).map((o) => o.id);
+    const agyIdsDay2 = resolveAgyGatewayModels(provider);
+    const grokIdsDay2 = collectGrokCatalogModels(provider).map((m) => m.id);
+
+    expect(claudeIdsDay2).toEqual(["model-gemini-4-hydrogen", "model-nextgen-alpha-1"]);
+    expect(codexIdsDay2).toEqual(["model-gemini-4-hydrogen", "model-nextgen-alpha-1"]);
+    expect(piIdsDay2).toEqual(["model-gemini-4-hydrogen", "model-nextgen-alpha-1"]);
+    expect(agyIdsDay2).toEqual(["gemini-4-hydrogen", "nextgen-alpha-1"]);
+    expect(grokIdsDay2).toEqual(["nextgen-alpha-1"]);
+    expect(resolveServerCliDefaultModel(provider, "codex_cli", "openai", "gpt-5.5")).toBe("nextgen-alpha-1");
   });
 });

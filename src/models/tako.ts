@@ -57,6 +57,10 @@ export interface TakoModelEntry {
   outputModalities?: string[];
   /** Optional sub-capability tags (e.g. ['reasoning','code','video.first_last_frame']). */
   capabilityTags?: string[];
+  /** Optional authoritative list of clients this model supports (e.g. ['claude','codex','antigravity','workbuddy','claude_code','codex_cli','pi','grok']). */
+  supportedClients?: string[];
+  /** Optional negative list from client_overrides.unsupported_clients when top-level supported_clients wasn't materialized. */
+  unsupportedClients?: string[];
   /** Optional explicit Claude Code [1m] flag from client_overrides.claude_code.append_1m_tag. */
   append1mTag?: boolean;
   /** Optional Codex effective_context_window_percent override. */
@@ -205,6 +209,7 @@ interface CodexModelDTO {
   input_modalities?: unknown;
   output_modalities?: unknown;
   capability_tags?: unknown;
+  supported_clients?: unknown;
   append_1m_tag?: boolean;
   codex_effective_window_percent?: number;
 }
@@ -247,6 +252,9 @@ export function parseCodexResponse(json: unknown, apiType?: TakoApiType): TakoMo
       if (outMods) entry.outputModalities = outMods;
       const capTags = sanitizeStringArray(raw.capability_tags);
       if (capTags) entry.capabilityTags = capTags;
+      if (Array.isArray(raw.supported_clients)) {
+        entry.supportedClients = (sanitizeStringArray(raw.supported_clients) ?? []).map((c) => c.toLowerCase());
+      }
       if (typeof raw.append_1m_tag === "boolean") entry.append1mTag = raw.append_1m_tag;
       if (typeof raw.codex_effective_window_percent === "number" && raw.codex_effective_window_percent > 0) {
         entry.codexEffectiveWindowPercent = raw.codex_effective_window_percent;
@@ -380,6 +388,19 @@ export function parseUnifiedCatalogResponse(
     if (outMods) entry.outputModalities = outMods;
     const capTags = sanitizeStringArray(raw.capability_tags ?? raw.features);
     if (capTags) entry.capabilityTags = capTags;
+    const rawUnsup = sanitizeStringArray(clientOverrides?.unsupported_clients)?.map((c) => c.toLowerCase());
+    if (rawUnsup && rawUnsup.length > 0) {
+      entry.unsupportedClients = rawUnsup;
+    }
+    const rawSup = Array.isArray(raw.supported_clients)
+      ? raw.supported_clients
+      : (Array.isArray(clientOverrides?.supported_clients) ? clientOverrides.supported_clients : undefined);
+    if (Array.isArray(rawSup)) {
+      const blocked = new Set(rawUnsup ?? []);
+      entry.supportedClients = (sanitizeStringArray(rawSup) ?? [])
+        .map((c) => c.toLowerCase())
+        .filter((c) => !blocked.has(c));
+    }
     if (typeof claudeOverride?.append_1m_tag === "boolean") {
       entry.append1mTag = claudeOverride.append_1m_tag;
     }
@@ -555,6 +576,55 @@ export async function refreshTakoUnifiedCatalog(
  */
 export function filterChatModels(entries: TakoModelEntry[]): TakoModelEntry[] {
   return entries.filter((e) => !e.category || e.category === "chat" || e.category === "router");
+}
+
+export type TakoCliClientKey = "claude-code" | "codex" | "agy" | "pi" | "grok";
+
+const CLI_CLIENT_ALIASES: Record<TakoCliClientKey, readonly string[]> = {
+  "claude-code": ["claude_code", "claude-code", "claude", "claude_cli", "claude-cli"],
+  codex: ["codex_cli", "codex-cli", "codex"],
+  agy: ["antigravity", "agy", "antigravity_cli", "antigravity-cli", "gemini_cli", "gemini-cli"],
+  pi: ["pi", "pi_cli", "pi-cli", "pi_web", "pi-web"],
+  grok: ["grok", "grok_cli", "grok-cli", "grok_build", "grok-build"],
+};
+
+/**
+ * Authoritatively checks whether a catalog entry supports the given CLI client.
+ * - When the remote server provides `supportedClients` (`supported_clients`), that list is strictly authoritative
+ *   (so models that only support one client do not leak into others, and newly unlocked models work everywhere
+ *   without updating CLI hardcoded patterns).
+ * - When talking to a legacy `/v1/models` or `/v1beta/models` gateway without `supported_clients`, returns `undefined`
+ *   for client-specific legacy fallbacks (`agy` / `grok`) or `true` for general chat clients.
+ */
+export function checkServerClientCompatibility(
+  entry: Pick<TakoModelEntry, "id" | "category" | "supportedClients" | "unsupportedClients">,
+  client: TakoCliClientKey,
+  extraAllowedIds?: ReadonlySet<string>,
+): boolean | undefined {
+  if (entry.category && entry.category !== "chat" && entry.category !== "router") {
+    return false;
+  }
+  const lowerId = entry.id.trim().toLowerCase().replace(/^models\//, "");
+  if (extraAllowedIds?.has(lowerId)) {
+    return true;
+  }
+  const aliases = CLI_CLIENT_ALIASES[client];
+  if (Array.isArray(entry.unsupportedClients) && entry.unsupportedClients.some((c) => aliases.includes(c.trim().toLowerCase()))) {
+    return false;
+  }
+  if (Array.isArray(entry.supportedClients)) {
+    return entry.supportedClients.some((c) => aliases.includes(c.trim().toLowerCase()));
+  }
+  return undefined;
+}
+
+export function filterClientCompatibleChatModels(
+  entries: TakoModelEntry[],
+  client: Exclude<TakoCliClientKey, "agy" | "grok">,
+): TakoModelEntry[] {
+  return filterChatModels(entries).filter(
+    (entry) => checkServerClientCompatibility(entry, client) !== false,
+  );
 }
 
 export function getTakoModels(baseUrl: string, apiType: TakoApiType, apiKey?: string): TakoModelEntry[] | null {

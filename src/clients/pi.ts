@@ -1,6 +1,6 @@
 import { ClientConfig, LaunchOption, registerClient } from "./base";
 import type { Provider } from "../providers/types";
-import { loadCatalog, getTakoModels, filterChatModels } from "../models";
+import { loadCatalog, getTakoModels, filterClientCompatibleChatModels } from "../models";
 import { BUNDLED_ENTRIES } from "../models/bundled";
 import { setupPiConfigFiles, takoPiEnv } from "./pi-settings";
 
@@ -19,7 +19,7 @@ function buildDynamicPiModels(provider: Provider): LaunchOption[] | null {
   if (!provider.baseUrl) return null;
   const raw = getTakoModels(provider.baseUrl, "claude", provider.apiKey);
   if (raw === null) return null;
-  const chat = filterChatModels(raw);
+  const chat = filterClientCompatibleChatModels(raw, "pi");
   return chat.map((e) => ({
     id: `model-${e.id}`,
     label: { en: e.displayName, zh: e.displayName },
