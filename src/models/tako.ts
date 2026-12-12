@@ -130,13 +130,20 @@ function loadDiskOnce(): void {
   }
 }
 
-async function writeDisk(): Promise<void> {
-  try {
-    const snap: DiskSnapshot = { version: 2, buckets: Object.fromEntries(memory) };
-    await writeTextFileAtomic(cachePath(), JSON.stringify(snap));
-  } catch {
-    // 写不进就算了
-  }
+let writeDiskChain: Promise<void> = Promise.resolve();
+
+function writeDisk(): Promise<void> {
+  const target = cachePath();
+  const next = writeDiskChain.then(async () => {
+    try {
+      const snap: DiskSnapshot = { version: 2, buckets: Object.fromEntries(memory) };
+      await writeTextFileAtomic(target, JSON.stringify(snap));
+    } catch {
+      // 写不进就算了
+    }
+  });
+  writeDiskChain = next;
+  return next;
 }
 
 async function fetchWithHardTimeout(
