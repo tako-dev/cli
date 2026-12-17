@@ -44,7 +44,7 @@ function searchQuery(args: string[], command: string): string {
 
 export async function runSessionsCommand(args: string[]): Promise<void> {
   if (args.length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
-    const { startApp } = await import("../ui/ink");
+    const { startApp } = await import("../ui/tui");
     const { handleLaunchResult } = await import("../ui/shared/launch");
     const result = await startApp({ initialSessionSearch: true });
     if (result?.type === "launch") await handleLaunchResult(result);

@@ -107,9 +107,15 @@ export class MeshHubConnector {
     }
     const token = await resolveHubBearerToken(cfg);
     const baseUrl = cfg.hub.url.replace(/\/+$/, "");
+    let hubOrigin: string | undefined;
+    try {
+      hubOrigin = new URL(baseUrl).origin;
+    } catch {}
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
+      "User-Agent": "tako-mesh/1.0",
       "X-Mesh-Device-Id": cfg.deviceId,
+      ...(hubOrigin ? { Origin: hubOrigin } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     };
 

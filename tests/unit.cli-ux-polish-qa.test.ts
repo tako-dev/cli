@@ -367,7 +367,7 @@ describe("UX-02: Launcher panel ergonomics (Tab/Shift+Tab focus & explicit Defau
         reverse: boolean,
         hasOptions: boolean,
       ) => "search" | "projects" | "options";
-    }>("../src/ui/ink/launcher-keys");
+    }>("../src/ui/tui/launcher-keys");
     expect(typeof keysMod?.nextLauncherFocus).toBe("function");
     const nextLauncherFocus = keysMod!.nextLauncherFocus!;
 
@@ -946,90 +946,51 @@ describe("UX-04: Provider / API Key / Version view exports, initial props & <=60
     );
 
     const script = `
-      import React from "react";
-      import { render } from "ink";
-      import { EventEmitter } from "node:events";
-      import { PassThrough } from "node:stream";
       import "./src/clients";
-      import { ClientVersionView } from "./src/ui/ink/views/ClientVersionView";
-      import { ProviderMenuView } from "./src/ui/ink/views/ProviderMenuView";
-      import { LauncherView } from "./src/ui/ink/views/LauncherView";
+      import { createVersionViewTestHarness } from "./src/ui/tui/versions-view";
+      import { createProviderMenuTestHarness } from "./src/ui/tui/providers-view";
+      import { createLauncherTestHarness } from "./src/ui/tui/launcher-view";
 
       globalThis.fetch = (async () => Response.json({ versions: {}, "dist-tags": {}, data: {} })) as typeof fetch;
 
-      function mountAndCapture(
-        el: React.ReactElement,
-        waitMs = 0,
-        ready?: (frame: string) => boolean,
+      async function captureUntil(
+        create: () => { screenText: () => string; dispose: () => void },
+        ready: (frame: string) => boolean,
         maxWaitMs = 2000,
       ): Promise<string> {
-        return new Promise((resolve) => {
-          class Out extends EventEmitter {
-            columns = 140;
-            rows = 45;
-            isTTY = true;
-            frames: string[] = [];
-            write(chunk: string) { this.frames.push(String(chunk)); return true; }
+        const h = create();
+        try {
+          const deadline = Date.now() + maxWaitMs;
+          while (Date.now() < deadline && !ready(h.screenText())) {
+            await Bun.sleep(25);
           }
-          const stdin = Object.assign(new PassThrough(), {
-            isTTY: true,
-            setRawMode() { return stdin; },
-            ref() { return stdin; },
-            unref() { return stdin; },
-          });
-          const stdout = new Out() as any;
-          const app = render(el, { stdout, stdin: stdin as any, debug: true, exitOnCtrlC: false, patchConsole: false });
-          const finish = () => {
-            const last = stdout.frames.at(-1) ?? "";
-            app.unmount();
-            stdin.destroy();
-            resolve(last);
-          };
-          if (!ready) {
-            setTimeout(finish, waitMs);
-            return;
-          }
-          const deadline = Date.now() + Math.max(waitMs, maxWaitMs);
-          const poll = () => {
-            const last = stdout.frames.at(-1) ?? "";
-            if (ready(last) || Date.now() >= deadline) {
-              finish();
-              return;
-            }
-            setTimeout(poll, 25);
-          };
-          setTimeout(poll, Math.min(waitMs, 25));
-        });
+          return h.screenText();
+        } finally {
+          h.dispose();
+        }
       }
 
-      const stripAnsi = (s: string) => s.replace(/\\u001b\\[[0-9;]*m/g, "").trim();
-
-      const versionFrame = await mountAndCapture(
-        React.createElement(ClientVersionView, { onDone: () => {}, initialClientId: "agy" }),
-        30,
+      const versionFrame = await captureUntil(
+        () => createVersionViewTestHarness({ onDone: () => {}, initialClientId: "agy", columns: 140, rows: 35 }),
         (frame) => frame.includes("Antigravity (agy)"),
       );
-      const providerTabFrame = await mountAndCapture(
-        React.createElement(ProviderMenuView, { onDone: () => {}, initialClientId: "agy" }),
-        40,
+      const providerTabFrame = await captureUntil(
+        () => createProviderMenuTestHarness({ onDone: () => {}, initialClientId: "agy", columns: 140, rows: 35 }),
         (frame) => frame.includes("Antigravity (agy)"),
       );
-      const providerRekeyFrame = await mountAndCapture(
-        React.createElement(ProviderMenuView, {
+      const providerRekeyFrame = await captureUntil(
+        () => createProviderMenuTestHarness({
           onDone: () => {},
           initialClientId: "agy",
           initialRekeyProviderId: "prov-rekey-qa",
+          columns: 140,
+          rows: 35,
         }),
-        80,
         (frame) => /API Key|输入.*Key|Enter.*Key|更新.*Key|Update.*Key/i.test(frame) && !frame.includes("添加服务商") && !frame.includes("Add Provider"),
       );
-      const launcherFrame = await mountAndCapture(
-        React.createElement(LauncherView, { onResult: () => {} }),
-        120,
-        (frame) => {
-          const clean = stripAnsi(frame);
-          return clean.length > 0 && clean !== "Loading..." && /Tako/.test(clean);
-        },
+      const launcherFrame = await captureUntil(
+        () => createLauncherTestHarness({ onResult: () => {}, columns: 140, rows: 35 }),
+        (frame) => frame.includes("Tako") && !frame.includes("Loading Tako Cockpit"),
       );
 
       console.log(JSON.stringify({ versionFrame, providerTabFrame, providerRekeyFrame, launcherFrame }));
@@ -1077,10 +1038,10 @@ describe("UX-04: Provider / API Key / Version view exports, initial props & <=60
     expect(rendered.providerRekeyFrame).not.toContain("Add Provider");
   });
 
-  it("UX04-VIEW-01b: enforces <= 600 lines on LauncherView.tsx, core views, and all newly added src files", () => {
-    const launcherLines = countLines(join(SRC_ROOT, "ui", "ink", "views", "LauncherView.tsx"));
-    const providerMenuLines = countLines(join(SRC_ROOT, "ui", "ink", "views", "ProviderMenuView.tsx"));
-    const clientVersionLines = countLines(join(SRC_ROOT, "ui", "ink", "views", "ClientVersionView.tsx"));
+  it("UX04-VIEW-01b: enforces <= 600 lines on launcher-view.ts, core views, and all newly added src files", () => {
+    const launcherLines = countLines(join(SRC_ROOT, "ui", "tui", "launcher-view.ts"));
+    const providerMenuLines = countLines(join(SRC_ROOT, "ui", "tui", "providers-view.ts"));
+    const clientVersionLines = countLines(join(SRC_ROOT, "ui", "tui", "versions-view.ts"));
 
     expect(launcherLines).toBeLessThanOrEqual(600);
     expect(providerMenuLines).toBeLessThanOrEqual(600);

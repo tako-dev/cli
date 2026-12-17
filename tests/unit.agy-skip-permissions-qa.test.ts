@@ -12,9 +12,6 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
-import React from "react";
-import { render } from "ink";
 import "../src/clients";
 import type { LaunchOption } from "../src/clients/base";
 import type { Provider, ProviderContext } from "../src/providers/types";
@@ -36,29 +33,6 @@ function makeTempDir(prefix: string): string {
 
 function stripAnsi(input: string): string {
   return input.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, "");
-}
-
-function createInkHarness(element: React.ReactElement) {
-  const stdout = new PassThrough() as unknown as NodeJS.WriteStream;
-  (stdout as any).columns = 120;
-  (stdout as any).rows = 35;
-  let output = "";
-  stdout.on("data", (chunk) => {
-    output += chunk.toString("utf8");
-  });
-  const stdin = new PassThrough() as unknown as NodeJS.ReadStream;
-  (stdin as any).isTTY = true;
-  (stdin as any).setRawMode = () => stdin;
-  (stdin as any).ref = () => stdin;
-  (stdin as any).unref = () => stdin;
-  const app = render(element, { stdout, stdin, debug: true, exitOnCtrlC: false });
-  return {
-    getOutput: () => output,
-    send: (data: string) => {
-      stdin.write(data);
-    },
-    unmount: () => app.unmount(),
-  };
 }
 
 function createFakeAgyExecutable(dir: string): { fakeAgyBin: string; argvFile: string } {
@@ -140,7 +114,7 @@ function makeAgyTestOptions(): LaunchOption[] {
 describe("SKIP-01: First-launch defaultOn preservation contract (launcher-data.ts)", () => {
   it("TC-SKIP01-01: resolveInitialClientOptionIds keeps defaultOn 'skip-permissions' alongside providerModel / fallbackModelId on first launch", async () => {
     const launcherDataMod = (await import("../src/ui/shared/launcher-data")) as Record<string, unknown>;
-    const launcherViewMod = await import("../src/ui/ink/views/LauncherView");
+    const launcherViewMod = await import("../src/ui/tui/launcher-view");
 
     expect(typeof launcherDataMod.resolveInitialClientOptionIds).toBe("function");
     const resolveInitialClientOptionIds = launcherDataMod.resolveInitialClientOptionIds as (
@@ -179,7 +153,7 @@ describe("SKIP-01: First-launch defaultOn preservation contract (launcher-data.t
   it("TC-SKIP01-02: resolveInitialClientOptionIds respects explicit user uncheck when savedIds only retains a model or sentinel", async () => {
     const launcherDataMod = (await import("../src/ui/shared/launcher-data")) as Record<string, unknown>;
     const launchOptionsMod = await import("../src/ui/shared/launch-options");
-    const launcherViewMod = await import("../src/ui/ink/views/LauncherView");
+    const launcherViewMod = await import("../src/ui/tui/launcher-view");
 
     expect(typeof launcherDataMod.resolveInitialClientOptionIds).toBe("function");
     const resolveInitialClientOptionIds = launcherDataMod.resolveInitialClientOptionIds as (
@@ -249,7 +223,7 @@ describe("SKIP-01: First-launch defaultOn preservation contract (launcher-data.t
     const script = `
       import "./src/clients";
       import { loadLauncherData } from "./src/ui/shared/launcher-data";
-      import { buildInitialEnabled } from "./src/ui/ink/views/LauncherView";
+      import { buildInitialEnabled } from "./src/ui/tui/launcher-view";
 
       const loaded = await loadLauncherData(45);
       const agyEntry = loaded.clients.find((item) => item.client.id === "agy");
@@ -713,7 +687,7 @@ describe("SKIP-04: LauncherOptionsSection unfocused flag visibility & session-re
   it("TC-SKIP04-01: Ink renders '--dangerously-skip-permissions' in LauncherOptionsSection when skip-permissions is enabled even if unfocused (focusedArea=false)", async () => {
     const { buildAgyLaunchOptions } = await import("../src/clients/agy");
     const { buildOptionRows } = await import("../src/ui/shared/launch-options");
-    const { LauncherOptionsSection } = await import("../src/ui/ink/views/LauncherChrome");
+    const { renderOptionsSectionToText } = await import("../src/ui/tui/chrome");
 
     const provider: Provider = {
       id: "custom-agy",
@@ -728,26 +702,18 @@ describe("SKIP-04: LauncherOptionsSection unfocused flag visibility & session-re
 
     for (const zh of [true, false]) {
       const optionRows = buildOptionRows(options, zh);
-      const harness = createInkHarness(
-        React.createElement(LauncherOptionsSection, {
-          optionRows,
-          options,
-          enabled,
-          focusedArea: false,
-          optionIdx: 0,
-          color: "green",
-          currentProv: provider,
-          provName: provider.name,
-          zh,
-        }),
-      );
-      try {
-        const plain = stripAnsi(harness.getOutput());
-        expect(plain).toContain("◉");
-        expect(plain).toContain("--dangerously-skip-permissions");
-      } finally {
-        harness.unmount();
-      }
+      const plain = renderOptionsSectionToText({
+        optionRows,
+        options,
+        enabled,
+        focusedArea: false,
+        optionIdx: 0,
+        currentProv: provider,
+        provName: provider.name,
+        zh,
+      });
+      expect(plain).toContain("◉");
+      expect(plain).toContain("--dangerously-skip-permissions");
     }
   });
 
@@ -829,12 +795,9 @@ describe("SKIP-04: LauncherOptionsSection unfocused flag visibility & session-re
     );
 
     const script = `
-      import React from "react";
-      import { render } from "ink";
-      import { PassThrough } from "node:stream";
       import "./src/clients";
       import { getLastSelectedOptionsForClient, recordProjectLaunch } from "./src/project-history";
-      import { LauncherView } from "./src/ui/ink/views/LauncherView";
+      import { createLauncherTestHarness } from "./src/ui/tui/launcher-view";
       import { handleLaunchResult } from "./src/ui/shared/launch";
 
       const projectPath = ${JSON.stringify(projectPath)};
@@ -844,40 +807,25 @@ describe("SKIP-04: LauncherOptionsSection unfocused flag visibility & session-re
       await recordProjectLaunch(projectPath, "agy", undefined);
       const afterUndefined = await getLastSelectedOptionsForClient("agy", projectPath);
 
-      let output = "";
       let resumeResult = null;
-      const stdout = new PassThrough();
-      stdout.columns = 120;
-      stdout.rows = 35;
-      stdout.on("data", (chunk) => { output += chunk.toString("utf8"); });
-      const stdin = new PassThrough();
-      stdin.isTTY = true;
-      stdin.setRawMode = () => stdin;
-      stdin.ref = () => stdin;
-      stdin.unref = () => stdin;
-
-      const app = render(
-        React.createElement(LauncherView, {
-          initialSessionSearch: true,
-          onResult: (res) => { resumeResult = res; },
-        }),
-        { stdout, stdin, debug: true, exitOnCtrlC: false },
-      );
+      const h = createLauncherTestHarness({
+        initialSessionSearch: true,
+        onResult: (res) => { resumeResult = res; },
+      });
 
       const deadline = Date.now() + 4000;
-      while (Date.now() < deadline && !output.includes("验证续接不冲掉")) {
+      while (Date.now() < deadline && !h.screenText().includes("验证续接不冲掉")) {
         await Bun.sleep(40);
       }
-      stdin.write("\\r");
-      // 事件驱动等待 onResult 触发；固定 sleep 在负载下系统性 flaky（CI 红同源）
+      h.app.press("enter");
       const enterDeadline = Date.now() + 4000;
       while (Date.now() < enterDeadline && !resumeResult) {
         await Bun.sleep(25);
       }
-      app.unmount();
+      h.dispose();
 
       if (!resumeResult || resumeResult.type !== "launch") {
-        throw new Error("Expected LauncherView session Enter to emit launch result, got: " + JSON.stringify(resumeResult));
+        throw new Error("Expected Launcher session Enter to emit launch result, got: " + JSON.stringify(resumeResult));
       }
 
       await handleLaunchResult(resumeResult);

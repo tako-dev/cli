@@ -1,29 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { PassThrough } from "node:stream";
-import React from "react";
-import { render } from "ink";
 import type { OfficialQuota } from "../src/quota";
 import { fg } from "../src/statusline/colors";
 import { QuotaSegment } from "../src/statusline/segments/quota";
-import { QuotaLine } from "../src/ui/ink/views/LauncherChrome";
-
-function renderInkOnce(element: React.ReactElement): string {
-  const stdout = new PassThrough() as unknown as NodeJS.WriteStream;
-  (stdout as any).columns = 120;
-  (stdout as any).rows = 20;
-  let output = "";
-  stdout.on("data", (chunk) => {
-    output += chunk.toString("utf8");
-  });
-  const stdin = new PassThrough() as unknown as NodeJS.ReadStream;
-  (stdin as any).isTTY = true;
-  (stdin as any).setRawMode = () => stdin;
-  (stdin as any).ref = () => stdin;
-  (stdin as any).unref = () => stdin;
-  const app = render(element, { stdout, stdin, debug: true, exitOnCtrlC: false });
-  app.unmount();
-  return output;
-}
+import { renderQuotaLineToText } from "../src/ui/tui/chrome";
 
 describe("Tako wallet balance UI rendering (Statusline & Launcher)", () => {
   it("Statusline QuotaSegment renders wallet balance with green/yellow/red thresholds for pay-as-you-go users", () => {
@@ -88,12 +67,12 @@ describe("Tako wallet balance UI rendering (Statusline & Launcher)", () => {
       fetchedAt: Date.now(),
     };
 
-    const zhOut = renderInkOnce(React.createElement(QuotaLine, { quota: paygoQuota, zh: true }));
+    const zhOut = renderQuotaLineToText(paygoQuota, true);
     expect(zhOut).toContain("余额:");
     expect(zhOut).toContain("$12.50");
     expect(zhOut).not.toContain("今日");
 
-    const enOut = renderInkOnce(React.createElement(QuotaLine, { quota: paygoQuota, zh: false }));
+    const enOut = renderQuotaLineToText(paygoQuota, false);
     expect(enOut).toContain("Balance:");
     expect(enOut).toContain("$12.50");
     expect(enOut).not.toContain("Today");
@@ -106,7 +85,7 @@ describe("Tako wallet balance UI rendering (Statusline & Launcher)", () => {
       balanceUsd: 88,
       fetchedAt: Date.now(),
     };
-    const planOut = renderInkOnce(React.createElement(QuotaLine, { quota: planQuota, zh: true }));
+    const planOut = renderQuotaLineToText(planQuota, true);
     expect(planOut).toContain("5h");
     expect(planOut).toContain("75%");
     expect(planOut).toContain("7d");

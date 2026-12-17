@@ -1,11 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
-import React from "react";
-import { render } from "ink";
 import "../src/clients";
 import {
   AGY_SKIP_PERMISSIONS_FLAG,
@@ -22,7 +18,7 @@ import {
 import { clearLocaleOverride, setLocale } from "../src/i18n";
 import { resetLogHandler, setLogHandler } from "../src/logger";
 import { buildPassthroughArgs } from "../src/quick-launch-args";
-import { LauncherOptionsSection } from "../src/ui/ink/views/LauncherChrome";
+import { renderOptionsSectionToText } from "../src/ui/tui/chrome";
 import {
   buildOptionRows,
   EXPLICIT_DEFAULT_MODEL_SENTINEL,
@@ -41,43 +37,6 @@ const SAMPLE_PROV: Provider = {
   model: "gemini-4-hydrogen",
   createdAt: "2026-11-19T00:00:00.000Z",
 };
-
-function renderInkFrame(element: React.ReactElement): string {
-  class CaptureOut extends EventEmitter {
-    columns = 120;
-    rows = 30;
-    isTTY = true;
-    frames: string[] = [];
-    write(chunk: unknown) {
-      this.frames.push(String(chunk));
-      return true;
-    }
-  }
-  const stdin = Object.assign(new PassThrough(), {
-    isTTY: true,
-    setRawMode() {
-      return stdin;
-    },
-    ref() {
-      return stdin;
-    },
-    unref() {
-      return stdin;
-    },
-  });
-  const stdout = new CaptureOut() as unknown as NodeJS.WriteStream & { frames: string[] };
-  const app = render(element, {
-    stdout,
-    stdin: stdin as unknown as NodeJS.ReadStream,
-    debug: true,
-    exitOnCtrlC: false,
-    patchConsole: false,
-  });
-  const frame = stdout.frames.at(-1) ?? "";
-  app.unmount();
-  stdin.destroy();
-  return frame;
-}
 
 describe("resolveInitialClientOptionIds & loadLauncherData defaultOn preservation", () => {
   const options: LaunchOption[] = buildAgyLaunchOptions(SAMPLE_PROV);
@@ -236,7 +195,7 @@ describe("Session resume preserves lastSelectedOptionIds", () => {
     expect(checkType.selectedOptionIds).toBeUndefined();
 
     const paneSource = readFileSync(
-      join(import.meta.dir, "..", "src", "ui", "ink", "views", "LauncherSessionPane.tsx"),
+      join(import.meta.dir, "..", "src", "ui", "tui", "session-pane.ts"),
       "utf8",
     );
     expect(paneSource).toContain("selectedOptionIds: undefined");
@@ -531,36 +490,30 @@ describe("Quick-launch --no-skip-permissions, --yolo, LauncherChrome flag visibi
     const options = buildAgyLaunchOptions(SAMPLE_PROV);
     const rows = buildOptionRows(options, true);
 
-    const checkedUnfocused = renderInkFrame(
-      React.createElement(LauncherOptionsSection, {
-        optionRows: rows,
-        options,
-        enabled: new Set(["skip-permissions"]),
-        focusedArea: false,
-        optionIdx: 0,
-        color: "green",
-        currentProv: SAMPLE_PROV,
-        provName: "Tako",
-        zh: true,
-      }),
-    );
+    const checkedUnfocused = renderOptionsSectionToText({
+      optionRows: rows,
+      options,
+      enabled: new Set(["skip-permissions"]),
+      focusedArea: false,
+      optionIdx: 0,
+      currentProv: SAMPLE_PROV,
+      provName: "Tako",
+      zh: true,
+    });
     expect(checkedUnfocused).toContain("◉");
     expect(checkedUnfocused).toContain("跳过权限确认");
     expect(checkedUnfocused).toContain("--dangerously-skip-permissions");
 
-    const uncheckedUnfocused = renderInkFrame(
-      React.createElement(LauncherOptionsSection, {
-        optionRows: rows,
-        options,
-        enabled: new Set(),
-        focusedArea: false,
-        optionIdx: 0,
-        color: "green",
-        currentProv: SAMPLE_PROV,
-        provName: "Tako",
-        zh: true,
-      }),
-    );
+    const uncheckedUnfocused = renderOptionsSectionToText({
+      optionRows: rows,
+      options,
+      enabled: new Set(),
+      focusedArea: false,
+      optionIdx: 0,
+      currentProv: SAMPLE_PROV,
+      provName: "Tako",
+      zh: true,
+    });
     expect(uncheckedUnfocused).toContain("○");
     expect(uncheckedUnfocused).not.toContain("--dangerously-skip-permissions");
   });

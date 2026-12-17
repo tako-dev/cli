@@ -9,7 +9,7 @@ import {
   modelPickerWindow,
   resolveModelPickerEntries,
 } from "../src/ui/shared/model-picker";
-import { nextLauncherFocus } from "../src/ui/ink/launcher-keys";
+import { nextLauncherFocus } from "../src/ui/tui/launcher-keys";
 
 function model(id: string, label = id): LaunchOption {
   return {

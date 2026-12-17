@@ -1,8 +1,8 @@
 /**
- * UI 模块入口 — Ink 单实例路由
+ * UI 模块入口 — Tako Cyber-Cockpit TUI (tui@0.5.2) 单实例路由
  */
 
-import { startApp } from "./ink";
+import { startApp } from "./tui";
 import { runPreLaunchSetup, handleLaunchResult } from "./shared/launch";
 
 /**

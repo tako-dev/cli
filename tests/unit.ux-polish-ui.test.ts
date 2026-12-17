@@ -2,15 +2,11 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
-import React from "react";
-import { render } from "ink";
 import "../src/clients";
 import type { ClientConfig, LaunchOption } from "../src/clients/base";
-import { ClientVersionView } from "../src/ui/ink/views/ClientVersionView";
-import { GroupPicker, ProviderPicker } from "../src/ui/ink/views/LauncherPickers";
-import { ProviderMenuView } from "../src/ui/ink/views/ProviderMenuView";
 import { isClientInstalledFast } from "../src/ui/shared/launcher-data";
+import { renderGroupPickerToText, renderProviderPickerToText } from "../src/ui/tui/pickers";
+import { createVersionViewTestHarness } from "../src/ui/tui/versions-view";
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -18,29 +14,6 @@ afterEach(() => {
     rmSync(d, { recursive: true, force: true });
   }
 });
-
-function createInkHarness(element: React.ReactElement) {
-  const stdout = new PassThrough() as unknown as NodeJS.WriteStream;
-  (stdout as any).columns = 120;
-  (stdout as any).rows = 35;
-  let output = "";
-  stdout.on("data", (chunk) => {
-    output += chunk.toString("utf8");
-  });
-  const stdin = new PassThrough() as unknown as NodeJS.ReadStream;
-  (stdin as any).isTTY = true;
-  (stdin as any).setRawMode = () => stdin;
-  (stdin as any).ref = () => stdin;
-  (stdin as any).unref = () => stdin;
-  const app = render(element, { stdout, stdin, debug: true, exitOnCtrlC: false });
-  return {
-    getOutput: () => output,
-    send: (data: string) => {
-      stdin.write(data);
-    },
-    unmount: () => app.unmount(),
-  };
-}
 
 describe("isClientInstalledFast & UX Polish UI / CLI contracts", () => {
   it("detects system clients via resolveBin without throwing", async () => {
@@ -80,76 +53,62 @@ describe("isClientInstalledFast & UX Polish UI / CLI contracts", () => {
       },
     ];
 
-    const h1 = createInkHarness(
-      React.createElement(GroupPicker, {
-        group: "model",
-        options: modelOptions,
-        enabled: new Set<string>(),
-        pickerIdx: 0,
-        color: "green",
-        zh: true,
-        query: "",
-      }),
-    );
-    expect(h1.getOutput()).toContain("默认（跟随客户端，不传 --model）");
-    expect(h1.getOutput()).toContain("★");
-    h1.unmount();
+    const out1 = renderGroupPickerToText({
+      group: "model",
+      options: modelOptions,
+      enabled: new Set<string>(),
+      pickerIdx: 0,
+      zh: true,
+      query: "",
+    });
+    expect(out1).toContain("默认（跟随客户端，不传 --model）");
+    expect(out1).toContain("★");
 
-    const h2 = createInkHarness(
-      React.createElement(GroupPicker, {
-        group: "model",
-        options: modelOptions,
-        enabled: new Set<string>(),
-        pickerIdx: 0,
-        color: "green",
-        zh: false,
-        query: "opus",
-      }),
-    );
-    expect(h2.getOutput()).not.toContain("Default (client built-in, no --model)");
-    expect(h2.getOutput()).toContain("Claude Opus 4.6");
-    h2.unmount();
+    const out2 = renderGroupPickerToText({
+      group: "model",
+      options: modelOptions,
+      enabled: new Set<string>(),
+      pickerIdx: 0,
+      zh: false,
+      query: "opus",
+    });
+    expect(out2).not.toContain("Default (client built-in, no --model)");
+    expect(out2).toContain("Claude Opus 4.6");
 
-    const h3 = createInkHarness(
-      React.createElement(ProviderPicker, {
-        provs: [
-          {
-            id: "tako-builtin",
-            name: "Tako",
-            type: "tako",
-            apiKey: "cr_test",
-            supportedClients: ["agy"],
-            builtin: true,
-          },
-        ],
-        provIdx: 0,
-        pickerIdx: 0,
-        color: "green",
-        zh: true,
-      }),
-    );
-    expect(h3.getOutput()).toContain("改Key");
-    expect(h3.getOutput()).toContain("管理");
-    h3.unmount();
+    const out3 = renderProviderPickerToText({
+      provs: [
+        {
+          id: "tako-builtin",
+          name: "Tako",
+          type: "tako",
+          apiKey: "cr_test",
+          supportedClients: ["agy"],
+          builtin: true,
+        },
+      ],
+      provIdx: 0,
+      pickerIdx: 0,
+      zh: true,
+    });
+    expect(out3).toContain("改Key");
+    expect(out3).toContain("管理");
   });
 
   it("renders ClientVersionView focused on initialClientId='agy' with one-click 'latest' entry", async () => {
-    const h = createInkHarness(
-      React.createElement(ClientVersionView, {
-        initialClientId: "agy",
-        onDone: () => {},
-      }),
-    );
+    const h = createVersionViewTestHarness({
+      initialClientId: "agy",
+      onDone: () => {},
+    });
     try {
       const deadline = Date.now() + 2000;
-      while (Date.now() < deadline && !h.getOutput().includes("latest")) {
+      while (Date.now() < deadline && !h.screenText().includes("latest")) {
         await Bun.sleep(40);
       }
-      const out = h.getOutput();
+      const out = h.screenText();
       expect(out).toContain("latest");
       expect(out).toMatch(/官方最新（安装\/更新）|official latest/);
     } finally {
-      h.unmount();
+      h.dispose();
     }
   });
 
@@ -217,12 +176,9 @@ describe("isClientInstalledFast & UX Polish UI / CLI contracts", () => {
     const tmp = mkdtempSync(join(tmpdir(), "tako-rekey-"));
     tempDirs.push(tmp);
     const script = `
-      import React from "react";
-      import { render } from "ink";
-      import { PassThrough } from "node:stream";
       import "./src/clients";
       import { addProvider, getProviders } from "./src/providers";
-      import { ProviderMenuView } from "./src/ui/ink/views/ProviderMenuView";
+      import { createProviderMenuTestHarness } from "./src/ui/tui/providers-view";
 
       const created = await addProvider({
         name: "My Custom Gateway",
@@ -234,30 +190,23 @@ describe("isClientInstalledFast & UX Polish UI / CLI contracts", () => {
       });
 
       let doneCalled = false;
-      const stdout = new PassThrough();
-      stdout.columns = 120;
-      stdout.rows = 35;
-      const stdin = new PassThrough();
-      stdin.isTTY = true;
-      stdin.setRawMode = () => stdin;
-      stdin.ref = () => stdin;
-      stdin.unref = () => stdin;
+      const h = createProviderMenuTestHarness({
+        initialClientId: "agy",
+        initialRekeyProviderId: created.id,
+        onDone: () => { doneCalled = true; },
+      });
 
-      const app = render(
-        React.createElement(ProviderMenuView, {
-          initialClientId: "agy",
-          initialRekeyProviderId: created.id,
-          onDone: () => { doneCalled = true; },
-        }),
-        { stdout, stdin, debug: true, exitOnCtrlC: false },
-      );
-
-      await Bun.sleep(80);
-      stdin.write("sk-brand-new-key");
-      await Bun.sleep(40);
-      stdin.write("\\r");
-      await Bun.sleep(80);
-      app.unmount();
+      const deadline = Date.now() + 1500;
+      while (Date.now() < deadline && h.ctrl.screen !== "add-key") {
+        await Bun.sleep(25);
+      }
+      h.app.type("sk-brand-new-key");
+      h.app.press("enter");
+      const saveDeadline = Date.now() + 1500;
+      while (Date.now() < saveDeadline && !doneCalled) {
+        await Bun.sleep(25);
+      }
+      h.dispose();
 
       const after = await getProviders();
       const updated = after.find((p) => p.id === created.id);
