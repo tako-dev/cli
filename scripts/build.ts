@@ -21,7 +21,12 @@ rmSync("dist", { recursive: true, force: true });
 const result = await Bun.build({
   entrypoints: ["src/index.ts"],
   outdir: "dist",
-  naming: "index.js",
+  splitting: true,
+  format: "esm",
+  naming: {
+    entry: "index.js",
+    chunk: "chunks/[name]-[hash].[ext]",
+  },
   minify: true,
   target: "bun" as const,
   define: {
@@ -30,9 +35,10 @@ const result = await Bun.build({
 });
 
 if (result.success) {
-  const file = result.outputs[0];
-  const size = (file.size / 1024).toFixed(2);
-  console.log(`  ✓ dist/index.js (${size} KB)`);
+  const entryFile = result.outputs.find((o) => o.path.endsWith("/dist/index.js") || o.path.endsWith("\\dist\\index.js")) ?? result.outputs[0];
+  const size = (entryFile.size / 1024).toFixed(2);
+  const totalSize = (result.outputs.reduce((acc, o) => acc + o.size, 0) / 1024).toFixed(2);
+  console.log(`  ✓ dist/index.js (${size} KB headless entry, ${totalSize} KB total across ${result.outputs.length} chunks)`);
 
   // 确保有 shebang，这样 Unix 系统可以直接执行
   // Windows 不使用 shebang，有没有都不影响

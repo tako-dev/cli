@@ -10,10 +10,15 @@ function existingDirectory(path: string | undefined): string | undefined {
 
 export function resumeArgs(session: UnifiedSession, cwd = session.cwd): { clientId: string; args: string[] } {
   if (session.source === "claude") return { clientId: "claude-code", args: ["--resume", session.nativeId] };
+  if (session.source === "workbuddy") return { clientId: "workbuddy", args: ["-r", session.nativeId] };
   if (session.source === "codex") return { clientId: "codex", args: ["resume", session.nativeId, ...(cwd ? ["-C", cwd] : [])] };
+  if (session.source === "traex") return { clientId: "traex", args: ["resume", session.nativeId, ...(cwd ? ["-C", cwd] : [])] };
   if (session.source === "grok") return { clientId: "grok", args: ["--resume", session.nativeId] };
   if (session.source === "pi") return { clientId: "pi", args: ["--session", session.nativeId] };
   if (session.source === "agy") return { clientId: "agy", args: ["--conversation", session.nativeId] };
+  if (session.source === "dsh-tako") {
+    throw new Error("DSH Tako desktop sessions must be resumed inside DSH Tako.app.");
+  }
   throw new Error("Tako does not support resuming Gemini sessions yet; use search or detail view instead.");
 }
 

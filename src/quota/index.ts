@@ -49,18 +49,72 @@ function readDiskCache(): Record<string, OfficialQuota> {
   }
 }
 
-function writeDiskCache(map: Record<string, OfficialQuota>): void {
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+export function sweepStaleQuotaTempFiles(targetPath = diskCachePath()): number {
+  let removed = 0;
   try {
     const fs = require("node:fs") as typeof import("node:fs");
-    const path = diskCachePath();
+    const dir = dirname(targetPath);
+    const base = targetPath.split(/[\\/]/).pop() || "quota-cache.json";
+    const prefix = `${base}.tmp.`;
+    const now = Date.now();
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith(prefix)) continue;
+      const fullPath = join(dir, name);
+      const rest = name.slice(prefix.length);
+      const pidPart = Number.parseInt(rest.split(".")[0] ?? "", 10);
+      let shouldRemove = Number.isInteger(pidPart) && pidPart > 0 && !isPidAlive(pidPart);
+      if (!shouldRemove) {
+        try {
+          const info = fs.statSync(fullPath);
+          if (now - info.mtimeMs > 60_000) shouldRemove = true;
+        } catch {
+          shouldRemove = true;
+        }
+      }
+      if (shouldRemove) {
+        try {
+          fs.rmSync(fullPath, { force: true });
+          removed++;
+        } catch {}
+      }
+    }
+  } catch {}
+  return removed;
+}
+
+function writeDiskCache(map: Record<string, OfficialQuota>): void {
+  const fs = require("node:fs") as typeof import("node:fs");
+  const path = diskCachePath();
+  const nonce = Math.random().toString(36).slice(2, 8);
+  const tmp = `${path}.tmp.${process.pid}.${nonce}`;
+  try {
     const dir = dirname(path);
     if (dir) fs.mkdirSync(dir, { recursive: true });
-    // 简单 atomic write：先写 tmp 再 rename
-    const tmp = `${path}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify(map));
-    fs.renameSync(tmp, path);
+    fs.writeFileSync(tmp, JSON.stringify(map), { mode: 0o600 });
+    try {
+      fs.renameSync(tmp, path);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST" || code === "EPERM") {
+        try { fs.unlinkSync(path); } catch {}
+        fs.renameSync(tmp, path);
+      } else {
+        throw err;
+      }
+    }
+    sweepStaleQuotaTempFiles(path);
   } catch {
-    // 写不进就算了
+    try { fs.rmSync(tmp, { force: true }); } catch {}
   }
 }
 

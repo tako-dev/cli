@@ -1,11 +1,19 @@
-import type { NativeSessionSource, ParsedNativeSession } from "./types";
+import type { NativeSessionSource, ParsedNativeSession, ParsedSessionMessage } from "./types";
 import type { SessionDatabase } from "./database";
-import { open } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 
 const MAX_SOURCE_TEXT = 2_500_000;
 const SOURCE_HEAD_BYTES = 256_000;
 
-async function readBoundedSessionText(path: string, size: number): Promise<string> {
+export async function readBoundedSessionText(path: string, size: number): Promise<string> {
+  if (path.endsWith(".zstd")) {
+    const compressed = await readFile(path);
+    const decompressed = Bun.zstdDecompressSync(compressed);
+    const text = new TextDecoder().decode(decompressed);
+    if (text.length <= MAX_SOURCE_TEXT) return text;
+    const tailChars = MAX_SOURCE_TEXT - SOURCE_HEAD_BYTES;
+    return `${text.slice(0, SOURCE_HEAD_BYTES)}\n${text.slice(-tailChars)}`;
+  }
   if (size <= MAX_SOURCE_TEXT) return Bun.file(path).text();
   const handle = await open(path, "r");
   try {
@@ -18,6 +26,21 @@ async function readBoundedSessionText(path: string, size: number): Promise<strin
   } finally {
     await handle.close();
   }
+}
+
+export async function tailIncrementalSessionMessages(
+  source: NativeSessionSource,
+  path: string,
+  parser: VersionedParser,
+  sinceOrdinal = 0,
+): Promise<{ messages: ParsedSessionMessage[]; nextOrdinal: number; byteSize: number }> {
+  const info = await stat(path);
+  const text = await readBoundedSessionText(path, info.size);
+  const parsed = parser(text, path);
+  if (!parsed) return { messages: [], nextOrdinal: sinceOrdinal, byteSize: info.size };
+  const newer = parsed.messages.filter((m) => m.ordinal >= sinceOrdinal);
+  const nextOrdinal = parsed.messages.length;
+  return { messages: newer, nextOrdinal, byteSize: info.size };
 }
 
 export interface SessionIndexCandidate {

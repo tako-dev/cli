@@ -114,6 +114,8 @@ Commands:
   tako quota                   Print Tako quota as JSON
   tako agent [--model X]       Start agent mode
   tako sessions [search]       Search and resume native sessions
+  tako plugin <sync|list>      Sync Tako MCP, skills & hooks across local CLI/IDE clients
+  tako mesh <list|status|mcp>  Local cross-client AI Session Mesh & Remote Hub uplink
   tako skill list              List available skills
   tako skill install <name>    Install skill to current project
   tako models [--refresh]      List models exposed by Tako providers
@@ -264,6 +266,22 @@ export async function runCli(main: UiMain): Promise<void> {
   // mcp-server 命令（被 agy 等客户端以 stdio JSON-RPC 模式调用，绝不可输出杂讯到 stdout）
   if (args[0] === "mcp-server") {
     await runTakoMcpServer();
+    return;
+  }
+
+  // mesh 命令：tako mesh <mcp|list|status|whois|hook|hub-sync|daemon>
+  if (args[0] === "mesh") {
+    const { runMeshCommand } = await import("./mesh/cmd");
+    const code = await runMeshCommand(args.slice(1));
+    if (code !== 0) process.exit(code);
+    return;
+  }
+
+  // plugin 命令：tako plugin <list|sync|unsync>
+  if (args[0] === "plugin") {
+    const { runPluginCommand } = await import("./plugins/cmd");
+    const code = await runPluginCommand(args.slice(1));
+    if (code !== 0) process.exit(code);
     return;
   }
 
