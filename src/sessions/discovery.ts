@@ -5,6 +5,7 @@ import { join, dirname } from "node:path";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { agyConversationIdFromPath, isAgyTranscriptPath } from "./adapters/agy";
+import { isDshSessionPath } from "./adapters/dsh-tako";
 import type { NativeSessionSource } from "./types";
 import type { SessionIndexCandidate } from "./indexer";
 
@@ -131,15 +132,30 @@ export async function discoverNativeSessions(home = homedir()): Promise<SessionI
   const grokHome = home === homedir()
     ? (process.env.GROK_HOME?.trim() || join(home, ".grok"))
     : join(home, ".grok");
-  const agyHome = home === homedir()
+  const agyCliHome = home === homedir()
     ? (process.env.AGY_HOME?.trim() || join(home, ".gemini", "antigravity-cli"))
     : join(home, ".gemini", "antigravity-cli");
+  const agyDesktopHome = join(home, ".gemini", "antigravity");
+  const workbuddyHome = home === homedir()
+    ? (process.env.WORKBUDDY_HOME?.trim() || join(home, ".workbuddy"))
+    : join(home, ".workbuddy");
+  const dshHome = home === homedir()
+    ? (process.env.DSH_TAKO_HOME?.trim() || join(home, ".dsh-tako"))
+    : join(home, ".dsh-tako");
+  const traeHome = home === homedir()
+    ? (process.env.TRAE_HOME?.trim() || join(home, ".trae"))
+    : join(home, ".trae");
+
   const specs: Array<[NativeSessionSource, string, (path: string) => boolean]> = [
     ["claude", join(home, ".claude", "projects"), (path) => path.endsWith(".jsonl")],
+    ["workbuddy", join(workbuddyHome, "projects"), (path) => path.endsWith(".jsonl")],
+    ["workbuddy", join(home, ".codebuddy", "projects"), (path) => path.endsWith(".jsonl")],
     ["codex", join(home, ".codex", "sessions"), (path) => path.endsWith(".jsonl")],
+    ["traex", join(traeHome, "sessions"), (path) => path.endsWith(".jsonl")],
     ["gemini", join(home, ".gemini", "tmp"), isGeminiSessionPath],
     ["grok", join(grokHome, "sessions"), isGrokSessionPath],
     ["pi", join(home, ".pi", "agent", "sessions"), isPiSessionPath],
+    ["dsh-tako", join(dshHome, "sessions"), isDshSessionPath],
   ];
   const output: SessionIndexCandidate[] = [];
   for (const [source, root, accept] of specs) {
@@ -156,31 +172,38 @@ export async function discoverNativeSessions(home = homedir()): Promise<SessionI
     }
   }
 
-  // Antigravity (agy): 单层枚举 <agyHome>/brain/<dirent>/.system_generated/logs/transcript.jsonl
-  const agySummaries = readAgyConversationSummaries(agyHome);
-  try {
-    const brainDir = join(agyHome, "brain");
-    const entries = await readdir(brainDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const transcriptPath = join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl");
-      if (!isAgyTranscriptPath(transcriptPath)) continue;
-      const id = agyConversationIdFromPath(transcriptPath) ?? entry.name;
-      const meta = agySummaries.get(id) ?? agySummaries.get(id.toLowerCase());
-      if (meta?.isSubagent === true) continue;
-      try {
-        const info = await stat(transcriptPath);
-        output.push({
-          source: "agy",
-          path: transcriptPath,
-          size: info.size,
-          mtimeMs: info.mtimeMs,
-          cwd: meta?.cwd,
-          title: meta?.title,
-        });
-      } catch {}
-    }
-  } catch {}
+  // Antigravity (agy CLI + Antigravity.app Desktop): 枚举 brain/<dirent>/.system_generated/logs/transcript.jsonl
+  const seenAgyIds = new Set<string>();
+  const agyHomes = agyCliHome === agyDesktopHome ? [agyCliHome] : [agyCliHome, agyDesktopHome];
+  for (const agyHome of agyHomes) {
+    const agySummaries = readAgyConversationSummaries(agyHome);
+    try {
+      const brainDir = join(agyHome, "brain");
+      const entries = await readdir(brainDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const transcriptPath = join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl");
+        if (!isAgyTranscriptPath(transcriptPath)) continue;
+        const id = agyConversationIdFromPath(transcriptPath) ?? entry.name;
+        const normId = id.toLowerCase();
+        if (seenAgyIds.has(normId)) continue;
+        const meta = agySummaries.get(id) ?? agySummaries.get(normId);
+        if (meta?.isSubagent === true) continue;
+        try {
+          const info = await stat(transcriptPath);
+          seenAgyIds.add(normId);
+          output.push({
+            source: "agy",
+            path: transcriptPath,
+            size: info.size,
+            mtimeMs: info.mtimeMs,
+            cwd: meta?.cwd,
+            title: meta?.title,
+          });
+        } catch {}
+      }
+    } catch {}
+  }
 
   return output;
 }

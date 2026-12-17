@@ -1,10 +1,17 @@
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync, statSync } from "node:fs";
 import { basename, dirname } from "node:path";
-import type { NativeSessionSource, ParsedNativeSession, UnifiedSession, ParsedSessionMessage } from "./types";
+import type {
+  LiveSessionRecord,
+  LiveSessionStatus,
+  NativeSessionSource,
+  ParsedNativeSession,
+  UnifiedSession,
+  ParsedSessionMessage,
+} from "./types";
 import { withSessionIndexLockSync } from "./lock";
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const MAX_DETAIL_MESSAGES = 24;
 const MAX_MESSAGE_TEXT = 2_048;
 const MAX_DEFAULT_SEARCH_TEXT = 32 * 1_024;
@@ -75,12 +82,35 @@ export class SessionDatabase {
   private migrate(): void {
     const row = this.db.query("PRAGMA user_version").get() as { user_version: number };
     if (row.user_version === SCHEMA_VERSION) return;
+    if (row.user_version === 5) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS live_sessions (
+          session_key TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL,
+          form_factor TEXT NOT NULL DEFAULT 'cli',
+          pid INTEGER,
+          ppid INTEGER,
+          cwd TEXT,
+          git_remote TEXT,
+          git_org TEXT,
+          rpc_endpoint TEXT,
+          pty_socket TEXT,
+          status TEXT NOT NULL DEFAULT 'idle_online',
+          heartbeat_at INTEGER NOT NULL,
+          meta_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS live_sessions_hb_idx ON live_sessions(heartbeat_at DESC);
+        PRAGMA user_version = ${SCHEMA_VERSION};
+      `);
+      return;
+    }
     this.db.exec(`
       DROP TABLE IF EXISTS search_fts;
       DROP TABLE IF EXISTS search_docs;
       DROP TABLE IF EXISTS messages;
       DROP TABLE IF EXISTS source_files;
       DROP TABLE IF EXISTS sessions;
+      DROP TABLE IF EXISTS live_sessions;
       PRAGMA auto_vacuum = INCREMENTAL;
       CREATE TABLE sessions (
         session_key TEXT PRIMARY KEY,
@@ -107,6 +137,22 @@ export class SessionDatabase {
         parser_version INTEGER NOT NULL,
         session_key TEXT
       );
+      CREATE TABLE live_sessions (
+        session_key TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        form_factor TEXT NOT NULL DEFAULT 'cli',
+        pid INTEGER,
+        ppid INTEGER,
+        cwd TEXT,
+        git_remote TEXT,
+        git_org TEXT,
+        rpc_endpoint TEXT,
+        pty_socket TEXT,
+        status TEXT NOT NULL DEFAULT 'idle_online',
+        heartbeat_at INTEGER NOT NULL,
+        meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE INDEX live_sessions_hb_idx ON live_sessions(heartbeat_at DESC);
       CREATE VIRTUAL TABLE search_fts USING fts5(
         session_key UNINDEXED,
         default_content,
@@ -239,8 +285,87 @@ export class SessionDatabase {
   }
 
   clear(): void {
-    this.db.exec("DELETE FROM search_fts; DELETE FROM messages; DELETE FROM source_files; DELETE FROM sessions; PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+    this.db.exec("DELETE FROM search_fts; DELETE FROM messages; DELETE FROM source_files; DELETE FROM sessions; DELETE FROM live_sessions; PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
     this.secureFiles();
+  }
+
+  upsertLiveSession(record: LiveSessionRecord): void {
+    this.db
+      .query(
+        `INSERT INTO live_sessions(
+          session_key, client_id, form_factor, pid, ppid, cwd, git_remote, git_org,
+          rpc_endpoint, pty_socket, status, heartbeat_at, meta_json
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(session_key) DO UPDATE SET
+          client_id=excluded.client_id,
+          form_factor=excluded.form_factor,
+          pid=coalesce(excluded.pid, live_sessions.pid),
+          ppid=coalesce(excluded.ppid, live_sessions.ppid),
+          cwd=coalesce(excluded.cwd, live_sessions.cwd),
+          git_remote=coalesce(excluded.git_remote, live_sessions.git_remote),
+          git_org=coalesce(excluded.git_org, live_sessions.git_org),
+          rpc_endpoint=coalesce(excluded.rpc_endpoint, live_sessions.rpc_endpoint),
+          pty_socket=coalesce(excluded.pty_socket, live_sessions.pty_socket),
+          status=excluded.status,
+          heartbeat_at=excluded.heartbeat_at,
+          meta_json=excluded.meta_json`,
+      )
+      .run(
+        record.sessionKey,
+        record.clientId,
+        record.formFactor,
+        record.pid ?? null,
+        record.ppid ?? null,
+        record.cwd ?? null,
+        record.gitRemote ?? null,
+        record.gitOrg ?? null,
+        record.rpcEndpoint ?? null,
+        record.ptySocket ?? null,
+        record.status,
+        record.heartbeatAt,
+        JSON.stringify(record.meta ?? {}),
+      );
+    this.secureFiles();
+  }
+
+  getLiveSession(sessionKey: string): LiveSessionRecord | null {
+    const row = this.db
+      .query("SELECT * FROM live_sessions WHERE session_key = ?")
+      .get(sessionKey) as Record<string, any> | null;
+    return row ? this.mapLiveRow(row) : null;
+  }
+
+  listLiveSessions(): LiveSessionRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM live_sessions ORDER BY heartbeat_at DESC")
+      .all() as Array<Record<string, any>>;
+    return rows.map((r) => this.mapLiveRow(r));
+  }
+
+  deleteLiveSession(sessionKey: string): void {
+    this.db.query("DELETE FROM live_sessions WHERE session_key = ?").run(sessionKey);
+  }
+
+  private mapLiveRow(row: Record<string, any>): LiveSessionRecord {
+    let meta: Record<string, unknown> | undefined;
+    try {
+      meta = row.meta_json ? JSON.parse(row.meta_json) : undefined;
+    } catch {}
+    return {
+      sessionKey: String(row.session_key),
+      clientId: String(row.client_id),
+      formFactor: row.form_factor === "ide" ? "ide" : "cli",
+      pid: typeof row.pid === "number" ? row.pid : undefined,
+      ppid: typeof row.ppid === "number" ? row.ppid : undefined,
+      cwd: typeof row.cwd === "string" ? row.cwd : undefined,
+      gitRemote: typeof row.git_remote === "string" ? row.git_remote : undefined,
+      gitOrg: typeof row.git_org === "string" ? row.git_org : undefined,
+      rpcEndpoint: typeof row.rpc_endpoint === "string" ? row.rpc_endpoint : undefined,
+      ptySocket: typeof row.pty_socket === "string" ? row.pty_socket : undefined,
+      status: (row.status as LiveSessionStatus) || "idle_online",
+      heartbeatAt: Number(row.heartbeat_at) || 0,
+      meta,
+    };
   }
 
   optimize(): void {

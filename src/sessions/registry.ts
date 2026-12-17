@@ -1,9 +1,12 @@
 import { parseAgySessionText } from "./adapters/agy";
 import { parseClaudeSessionText } from "./adapters/claude";
 import { parseCodexSessionText } from "./adapters/codex";
+import { parseDshTakoSessionText } from "./adapters/dsh-tako";
 import { parseGeminiSessionText } from "./adapters/gemini";
 import { parseGrokSessionText } from "./adapters/grok";
 import { parsePiSessionText } from "./adapters/pi";
+import { parseTraexSessionText } from "./adapters/traex";
+import { parseWorkBuddySessionText } from "./adapters/workbuddy";
 import type { NativeSessionSource, ParsedNativeSession } from "./types";
 
 export type SessionTextParser = ((
@@ -20,4 +23,7 @@ export const SESSION_PARSERS: Record<NativeSessionSource, SessionTextParser> = {
   grok: Object.assign(parseGrokSessionText as unknown as SessionTextParser, { parserVersion: 1 }),
   pi: Object.assign(parsePiSessionText, { parserVersion: 1 }),
   agy: Object.assign(parseAgySessionText, { parserVersion: 1 }),
+  workbuddy: Object.assign(parseWorkBuddySessionText, { parserVersion: 1 }),
+  "dsh-tako": Object.assign(parseDshTakoSessionText, { parserVersion: 1 }),
+  traex: Object.assign(parseTraexSessionText, { parserVersion: 1 }),
 };

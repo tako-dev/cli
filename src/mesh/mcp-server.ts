@@ -1,0 +1,297 @@
+import { createInterface } from "node:readline";
+import { MeshBus } from "./bus";
+import type { LiveSessionStatus } from "../sessions/types";
+import type { LaunchFormMode } from "./launcher";
+
+export const TAKO_MESH_MCP_TOOLS = [
+  {
+    name: "tako_session_list",
+    description:
+      "List local AI coding sessions across all CLI and Desktop IDE tools (Claude Code, Codex, Antigravity/agy, WorkBuddy, Grok, Pi, Trae, DSH Tako), showing online/resumable status and marking your own session with isSelf=true.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        client: {
+          type: "string",
+          description: "Optional filter by client source (agy, claude, workbuddy, codex, grok, pi, traex, dsh-tako).",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional substring filter on working directory.",
+        },
+        status: {
+          type: "string",
+          enum: ["running", "idle_online", "offline_resumable"],
+          description: "Optional filter by session status.",
+        },
+        query: {
+          type: "string",
+          description: "Optional keyword search across title, preview, and project name.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          default: 25,
+        },
+      },
+    },
+  },
+  {
+    name: "tako_session_launch",
+    description:
+      "Launch a new AI session in any local CLI or Desktop IDE (with optional isolated Git worktree so parallel collaborators do not conflict on files).",
+    inputSchema: {
+      type: "object",
+      required: ["client", "cwd"],
+      properties: {
+        client: {
+          type: "string",
+          description: "Target client to launch (claude, workbuddy, codex, agy, grok, pi, antigravity, dsh-tako).",
+        },
+        cwd: {
+          type: "string",
+          description: "Working directory path for the new session.",
+        },
+        prompt: {
+          type: "string",
+          description: "Initial task prompt to run in headless mode.",
+        },
+        mode: {
+          type: "string",
+          enum: ["headless", "terminal", "gui"],
+          default: "headless",
+        },
+        model: {
+          type: "string",
+          description: "Optional model identifier override.",
+        },
+        isolate_worktree: {
+          type: "boolean",
+          default: false,
+          description: "Create a clean sibling Git worktree automatically before launching.",
+        },
+        name: {
+          type: "string",
+          description: "Optional short name for worktree branch slug.",
+        },
+      },
+    },
+  },
+  {
+    name: "tako_session_chat",
+    description:
+      "Send a message to another local CLI or IDE session (auto-selecting in-place Local RPC wake, managed PTY socket, hook mailbox, or headless resume) and optionally wait for its reply.",
+    inputSchema: {
+      type: "object",
+      required: ["session_id", "message"],
+      properties: {
+        session_id: {
+          type: "string",
+          description: "Target sessionId from tako_session_list (e.g. 'workbuddy:uuid' or 'claude:uuid').",
+        },
+        message: {
+          type: "string",
+          description: "Prompt or question to deliver to the target session.",
+        },
+        wait: {
+          type: "boolean",
+          default: true,
+          description: "Wait synchronously for the reply (true) or dispatch asynchronously (false).",
+        },
+        timeout_ms: {
+          type: "integer",
+          minimum: 1000,
+          maximum: 600000,
+          default: 120000,
+        },
+      },
+    },
+  },
+  {
+    name: "tako_session_read",
+    description:
+      "Read normalized conversation turns from a local CLI or IDE session incrementally by turn cursor.",
+    inputSchema: {
+      type: "object",
+      required: ["session_id"],
+      properties: {
+        session_id: {
+          type: "string",
+          description: "Target sessionId from tako_session_list.",
+        },
+        since_turn: {
+          type: "integer",
+          minimum: 0,
+          default: 0,
+          description: "Return turns with ordinal >= since_turn.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          default: 20,
+        },
+      },
+    },
+  },
+] as const;
+
+export async function dispatchTakoMeshToolCall(
+  bus: MeshBus,
+  toolName: string,
+  args: Record<string, any>,
+  callerPid = process.ppid,
+): Promise<{ isError?: boolean; content: Array<{ type: "text"; text: string }> }> {
+  try {
+    if (toolName === "tako_session_list") {
+      const sessions = await bus.listSessions({
+        client: typeof args.client === "string" ? args.client : undefined,
+        cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+        status: typeof args.status === "string" ? (args.status as LiveSessionStatus) : undefined,
+        query: typeof args.query === "string" ? args.query : undefined,
+        limit: typeof args.limit === "number" ? args.limit : undefined,
+        callerPid,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify({ ok: true, count: sessions.length, sessions }, null, 2) }],
+      };
+    }
+
+    if (toolName === "tako_session_launch") {
+      const res = await bus.launchSession({
+        client: String(args.client ?? ""),
+        cwd: String(args.cwd ?? process.cwd()),
+        prompt: typeof args.prompt === "string" ? args.prompt : undefined,
+        mode: typeof args.mode === "string" ? (args.mode as LaunchFormMode) : undefined,
+        model: typeof args.model === "string" ? args.model : undefined,
+        isolateWorktree: Boolean(args.isolate_worktree),
+        name: typeof args.name === "string" ? args.name : undefined,
+      });
+      return {
+        isError: !res.ok,
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    }
+
+    if (toolName === "tako_session_chat") {
+      const res = await bus.chatSession({
+        sessionId: String(args.session_id ?? ""),
+        message: String(args.message ?? ""),
+        wait: args.wait !== false,
+        timeoutMs: typeof args.timeout_ms === "number" ? args.timeout_ms : undefined,
+        callerPid,
+      });
+      return {
+        isError: !res.ok,
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    }
+
+    if (toolName === "tako_session_read") {
+      const res = await bus.readSession({
+        sessionId: String(args.session_id ?? ""),
+        sinceTurn: typeof args.since_turn === "number" ? args.since_turn : undefined,
+        limit: typeof args.limit === "number" ? args.limit : undefined,
+      });
+      return {
+        isError: !res.ok,
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    }
+
+    return {
+      isError: true,
+      content: [{ type: "text", text: `Unknown tool: ${toolName}` }],
+    };
+  } catch (err) {
+    return {
+      isError: true,
+      content: [{ type: "text", text: `Tool execution error: ${(err as Error).message}` }],
+    };
+  }
+}
+
+export async function runTakoMeshMcpServer(opts?: {
+  stdin?: NodeJS.ReadableStream;
+  stdout?: NodeJS.WritableStream;
+  bus?: MeshBus;
+  callerPid?: number;
+}): Promise<void> {
+  const stdin = opts?.stdin ?? process.stdin;
+  const stdout = opts?.stdout ?? process.stdout;
+  const bus = opts?.bus ?? new MeshBus();
+  const callerPid = opts?.callerPid ?? process.ppid;
+
+  const writeMsg = (payload: Record<string, unknown>) => {
+    stdout.write(`${JSON.stringify(payload)}\n`);
+  };
+
+  const rl = createInterface({ input: stdin, crlfDelay: Infinity });
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let req: any;
+    try {
+      req = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!req || typeof req !== "object") continue;
+    const id = req.id;
+    const method = req.method;
+
+    if (method === "notifications/initialized" || id === undefined) {
+      continue;
+    }
+
+    if (method === "initialize") {
+      writeMsg({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: req.params?.protocolVersion || "2025-11-25",
+          capabilities: { tools: {} },
+          serverInfo: { name: "tako-mesh", version: process.env.VERSION || "0.4.0" },
+          instructions:
+            "Tako Mesh connects all local CLI and Desktop IDE AI sessions on this machine. Use tako_session_list, tako_session_read, tako_session_launch, and tako_session_chat to collaborate across tools.",
+        },
+      });
+      continue;
+    }
+
+    if (method === "ping") {
+      writeMsg({ jsonrpc: "2.0", id, result: {} });
+      continue;
+    }
+
+    if (method === "tools/list") {
+      writeMsg({
+        jsonrpc: "2.0",
+        id,
+        result: { tools: TAKO_MESH_MCP_TOOLS },
+      });
+      continue;
+    }
+
+    if (method === "tools/call") {
+      const toolName = String(req.params?.name ?? "");
+      const rawArgs = req.params?.arguments;
+      const parsedArgs =
+        typeof rawArgs === "string"
+          ? JSON.parse(rawArgs || "{}")
+          : rawArgs && typeof rawArgs === "object"
+            ? rawArgs
+            : {};
+      const result = await dispatchTakoMeshToolCall(bus, toolName, parsedArgs, callerPid);
+      writeMsg({ jsonrpc: "2.0", id, result });
+      continue;
+    }
+
+    writeMsg({
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    });
+  }
+}

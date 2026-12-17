@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 
 import { runCliWithHandlers } from "./app";
-import { main } from "./ui";
 
-await runCliWithHandlers(main);
+await runCliWithHandlers(async () => {
+  const { main } = await import("./ui");
+  await main();
+});
