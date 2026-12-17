@@ -103,6 +103,8 @@ export interface TakoConfig {
   adminToken?: string;
   /** Antigravity (agy) 专用网关 API Key（可选；未设置时自动回退到 provider/tako apiKey） */
   agyApiKey?: string;
+  /** Antigravity 云端席位网关地址（可选；默认 https://seat.shiroha.tech） */
+  agySeatGatewayUrl?: string;
   /**
    * Antigravity 进度反馈预设开关。默认开启（undefined = 未设置，按开启处理）；
    * 用户显式关闭后持久化为 false，启动与 agy 配置同步时只摘除标记块、不再写回。
