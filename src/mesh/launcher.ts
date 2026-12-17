@@ -1,8 +1,13 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { resolveGitRepoInfo } from "./config";
-import { resolveWorkBuddyCliEntry, resolveWorkBuddyEffectiveModel } from "./live-probe";
+import {
+  resolveWorkBuddyCliEntry,
+  resolveWorkBuddyEffectiveModel,
+  resolveWorkBuddyNodeBinary,
+} from "./live-probe";
 
 export type LaunchFormMode = "headless" | "terminal" | "gui";
 
@@ -82,6 +87,12 @@ export function buildCleanCrossClientEnv(targetClient: string): NodeJS.ProcessEn
       if (k.startsWith("ANTIGRAVITY_")) delete env[k];
     }
   }
+  if (targetClient === "workbuddy") {
+    const wbHome = join(homedir(), ".workbuddy");
+    env.CODEBUDDY_CONFIG_DIR = wbHome;
+    env.WORKBUDDY_CONFIG_DIR = wbHome;
+    env.CODEBUDDY_HOST = "workbuddy-desktop";
+  }
   return env;
 }
 
@@ -108,10 +119,10 @@ function buildHeadlessLaunchCommand(
       const sid = crypto.randomUUID();
       const wbModel = resolveWorkBuddyEffectiveModel(model);
       const wbModelArgs = wbModel ? ["--model", wbModel] : [];
-      const wbMcpPath = join(process.env.HOME || "", ".workbuddy", "mcp.json");
-      const wbMcpArgs = wbMcpPath && existsSync(wbMcpPath) ? ["--mcp-config", wbMcpPath] : [];
+      const wbMcpPath = join(homedir(), ".workbuddy", "mcp.json");
+      const wbMcpArgs = existsSync(wbMcpPath) ? ["--mcp-config", wbMcpPath] : [];
       return {
-        cmd: "node",
+        cmd: resolveWorkBuddyNodeBinary(),
         args: [wb, "--session-id", sid, "-y", ...wbModelArgs, ...wbMcpArgs, "-p", prompt],
         sessionKeyPrefix: "workbuddy",
         preAssignedId: sid,
@@ -174,7 +185,7 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
 
   const mode: LaunchFormMode = req.mode ?? (["antigravity", "claude-desktop", "dsh-tako"].includes(req.client) ? "gui" : "headless");
 
-  if (mode === "gui") {
+  if (mode === "gui" && !(req.client === "workbuddy" && req.prompt?.trim())) {
     const appName = macAppBundleName(req.client);
     if (process.platform === "darwin" && appName) {
       try {
@@ -238,6 +249,17 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
           error: stderr.trim() || `Process exited with code ${code}`,
         });
         return;
+      }
+      if (mode === "gui" && req.client === "workbuddy" && process.platform === "darwin" && spec.preAssignedId) {
+        try {
+          execFileSync("open", [`workbuddy://chat/${encodeURIComponent(spec.preAssignedId)}`], {
+            timeout: 10_000,
+          });
+        } catch {
+          try {
+            execFileSync("open", ["-a", "WorkBuddy", targetCwd], { timeout: 10_000 });
+          } catch {}
+        }
       }
       resolvePromise({
         ok: true,

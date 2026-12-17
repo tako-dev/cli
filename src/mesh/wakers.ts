@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { UnifiedSession } from "../sessions/types";
 import { resolveMeshDir } from "./config";
@@ -11,6 +12,7 @@ import {
   resolveManagedPtySocket,
   resolveWorkBuddyCliEntry,
   resolveWorkBuddyEffectiveModel,
+  resolveWorkBuddyNodeBinary,
 } from "./live-probe";
 
 export type WakeDriverUsed = "local_rpc" | "pty_socket" | "hook_mailbox" | "headless_resume";
@@ -151,9 +153,13 @@ function buildHeadlessResumeCommand(
       if (!wbEntry) return null;
       const wbModel = resolveWorkBuddyEffectiveModel(session.model);
       const wbModelArgs = wbModel ? ["--model", wbModel] : [];
-      const wbMcpPath = join(process.env.HOME || "", ".workbuddy", "mcp.json");
-      const wbMcpArgs = wbMcpPath && existsSync(wbMcpPath) ? ["--mcp-config", wbMcpPath] : [];
-      return { cmd: "node", args: [wbEntry, "-r", session.nativeId, "-y", ...wbModelArgs, ...wbMcpArgs, "-p", message], cwd };
+      const wbMcpPath = join(homedir(), ".workbuddy", "mcp.json");
+      const wbMcpArgs = existsSync(wbMcpPath) ? ["--mcp-config", wbMcpPath] : [];
+      return {
+        cmd: resolveWorkBuddyNodeBinary(),
+        args: [wbEntry, "-r", session.nativeId, "-y", ...wbModelArgs, ...wbMcpArgs, "-p", message],
+        cwd,
+      };
     }
     case "codex":
       return {

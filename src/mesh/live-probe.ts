@@ -80,6 +80,23 @@ export function resolveWorkBuddyCliEntry(): string | undefined {
   return candidates.find((p) => existsSync(p));
 }
 
+export function resolveWorkBuddyNodeBinary(home = homedir()): string {
+  const versionsDir = join(home, ".workbuddy", "binaries", "node", "versions");
+  if (existsSync(versionsDir)) {
+    try {
+      const versions = readdirSync(versionsDir).sort().reverse();
+      for (const ver of versions) {
+        const bin =
+          process.platform === "win32"
+            ? join(versionsDir, ver, "node.exe")
+            : join(versionsDir, ver, "bin", "node");
+        if (existsSync(bin)) return bin;
+      }
+    } catch {}
+  }
+  return "node";
+}
+
 /**
  * Resolves the effective WorkBuddy CLI `--model` identifier.
  * When Tako Switch manages WorkBuddy (`~/.workbuddy/models.json`), unauthenticated CLI runs

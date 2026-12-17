@@ -149,6 +149,7 @@ export async function discoverNativeSessions(home = homedir()): Promise<SessionI
   const specs: Array<[NativeSessionSource, string, (path: string) => boolean]> = [
     ["claude", join(home, ".claude", "projects"), (path) => path.endsWith(".jsonl")],
     ["workbuddy", join(workbuddyHome, "projects"), (path) => path.endsWith(".jsonl")],
+    ["workbuddy", join(home, ".codebuddy", "projects"), (path) => path.endsWith(".jsonl")],
     ["codex", join(home, ".codex", "sessions"), (path) => path.endsWith(".jsonl")],
     ["traex", join(traeHome, "sessions"), (path) => path.endsWith(".jsonl")],
     ["gemini", join(home, ".gemini", "tmp"), isGeminiSessionPath],
