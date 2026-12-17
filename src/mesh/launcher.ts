@@ -158,13 +158,13 @@ function buildHeadlessLaunchCommand(
   }
 }
 
-function registerWorkBuddyDesktopSession(opts: {
+export function registerWorkBuddyDesktopSession(opts: {
   sessionId: string;
   cwd: string;
   prompt: string;
   model?: string;
   home?: string;
-}): void {
+}): boolean {
   const wbHome = join(opts.home ?? homedir(), ".workbuddy");
   const projectsDir = join(wbHome, "projects");
   if (existsSync(projectsDir)) {
@@ -185,32 +185,105 @@ function registerWorkBuddyDesktopSession(opts: {
   }
 
   const dbPath = join(wbHome, "workbuddy.db");
-  if (!existsSync(dbPath)) return;
+  if (!existsSync(dbPath)) return false;
   let db: Database | null = null;
   try {
     db = new Database(dbPath);
     db.exec("PRAGMA busy_timeout = 3000");
-    const userRow = db
-      .query("SELECT user_id FROM sessions WHERE user_id IS NOT NULL AND user_id != '' ORDER BY updated_at DESC LIMIT 1")
-      .get() as { user_id?: string } | null;
-    const userId = userRow?.user_id || "anonymous";
-    const effectiveModel = resolveWorkBuddyEffectiveModel(opts.model) ?? null;
+
+    const cols = db.query("PRAGMA table_info(sessions)").all() as Array<{
+      name: string;
+      type: string;
+      notnull: number;
+      dflt_value: string | null;
+      pk: number;
+    }>;
+    if (!Array.isArray(cols) || cols.length === 0) return false;
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has("id")) return false;
+
+    const orderCol = colNames.has("updated_at") ? "updated_at" : "rowid";
+    const templateRow = (db
+      .query(`SELECT * FROM sessions ORDER BY ${orderCol} DESC LIMIT 1`)
+      .get() ?? {}) as Record<string, unknown>;
+
+    const effectiveModel = resolveWorkBuddyEffectiveModel(opts.model, opts.home ?? homedir()) ?? null;
     const title = opts.prompt.replace(/\s+/g, " ").trim().slice(0, 60) || "Tako Mesh Session";
     const now = Date.now();
-    const addon = JSON.stringify({
-      version: 1,
-      welcomeMode: "working",
-      interactionMode: "craft",
-      permissionMode: "bypassPermissions",
-    });
-    db.query(
-      `INSERT OR REPLACE INTO sessions (
-        id, cwd, user_id, title, status, created_at, updated_at, last_activity_at,
-        is_playground, source_mode, mode, model, permission_mode, use_sandbox_cli,
-        addon_selection, thought_level, transport, unread
-      ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, 0, 'craft', 'craft', ?, 'bypassPermissions', 1, ?, 'medium', 'local', 0)`,
-    ).run(opts.sessionId, opts.cwd, userId, title, now, now, now, effectiveModel, addon);
+    const overrides: Record<string, unknown> = {
+      id: opts.sessionId,
+      cwd: opts.cwd,
+      user_id:
+        typeof templateRow.user_id === "string" && templateRow.user_id.trim()
+          ? templateRow.user_id
+          : "anonymous",
+      title,
+      custom_title: null,
+      status: "active",
+      created_at: now,
+      updated_at: now,
+      last_activity_at: now,
+      deleted_at: null,
+      is_playground: 0,
+      is_background_automation: null,
+      source_mode: templateRow.source_mode ?? "craft",
+      mode: templateRow.mode ?? "craft",
+      model: effectiveModel ?? (templateRow.model as string | null) ?? null,
+      permission_mode: templateRow.permission_mode ?? "bypassPermissions",
+      use_sandbox_cli: templateRow.use_sandbox_cli ?? 1,
+      addon_selection:
+        templateRow.addon_selection ??
+        JSON.stringify({
+          version: 1,
+          welcomeMode: "working",
+          interactionMode: "craft",
+          permissionMode: "bypassPermissions",
+        }),
+      thought_level: templateRow.thought_level ?? "medium",
+      transport: "local",
+      unread: 0,
+      space_id: null,
+      group_id: null,
+      group_title: null,
+      released_from_automation_id: null,
+    };
+
+    const insertCols: string[] = [];
+    const insertVals: any[] = [];
+    for (const col of cols) {
+      let val: unknown;
+      if (Object.prototype.hasOwnProperty.call(overrides, col.name)) {
+        val = overrides[col.name];
+      } else if (Object.prototype.hasOwnProperty.call(templateRow, col.name)) {
+        val = templateRow[col.name];
+      } else {
+        val = undefined;
+      }
+
+      if (val === undefined || val === null) {
+        if (col.dflt_value !== null) {
+          // Let SQLite populate its own column DEFAULT
+          continue;
+        }
+        if (col.notnull === 1) {
+          const upperType = (col.type || "").toUpperCase();
+          val = upperType.includes("INT") || upperType.includes("NUM") || upperType.includes("REAL") ? 0 : "";
+        } else {
+          val = null;
+        }
+      }
+
+      insertCols.push(`"${col.name.replace(/"/g, '""')}"`);
+      insertVals.push(val);
+    }
+
+    const placeholders = insertCols.map(() => "?").join(", ");
+    db.query(`INSERT OR REPLACE INTO sessions (${insertCols.join(", ")}) VALUES (${placeholders})`).run(
+      ...insertVals,
+    );
+    return true;
   } catch {
+    return false;
   } finally {
     try {
       db?.close();

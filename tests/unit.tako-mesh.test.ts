@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,6 +13,7 @@ import { syncTakoPlugins } from "../src/plugins/sync";
 import { MeshBus, formatMeshEnvelope } from "../src/mesh/bus";
 import { isSessionAllowedForUplink, redactSecretsForUplink, saveMeshConfig } from "../src/mesh/config";
 import { MeshHubConnector } from "../src/mesh/hub-connector";
+import { registerWorkBuddyDesktopSession } from "../src/mesh/launcher";
 import { dispatchTakoMeshToolCall } from "../src/mesh/mcp-server";
 
 const tempDirs: string[] = [];
@@ -75,6 +77,52 @@ describe("Tako CLI v0.4 - Quota cache orphan cleanup & desktop session adapters"
     expect(parsed!.session.userMessageCount).toBe(1);
     expect(parsed!.session.assistantMessageCount).toBe(1);
     expect(parsed!.session.preview).toBe("Found token verification in auth.ts.");
+  });
+
+  it("adapts dynamically when WorkBuddy desktop SQLite sessions table adds or drops columns", () => {
+    const fakeHome = makeTmpDir("wb-schema-drift-");
+    const wbDir = join(fakeHome, ".workbuddy");
+    const projDir = join(wbDir, "projects", "Users-dev-demo");
+    mkdirSync(projDir, { recursive: true });
+    const sid = "11111111-2222-4333-8444-555555555555";
+    writeFileSync(join(projDir, `${sid}.jsonl`), "{}\n");
+
+    const dbPath = join(wbDir, "workbuddy.db");
+    const db = new Database(dbPath);
+    // Simulate a future WorkBuddy schema that dropped `addon_selection` / `thought_level`
+    // and added two brand-new NOT NULL columns without DEFAULT values.
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        cwd TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        title TEXT,
+        status TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        v6_tenant_scope TEXT NOT NULL,
+        v6_schema_epoch INTEGER NOT NULL
+      );
+      INSERT INTO sessions (id, cwd, user_id, title, status, updated_at, v6_tenant_scope, v6_schema_epoch)
+      VALUES ('existing-001', '/Users/dev/old', 'uid-real-123', 'Old Chat', 'active', 1700000000000, 'personal-space', 6);
+    `);
+    db.close();
+
+    const ok = registerWorkBuddyDesktopSession({
+      sessionId: sid,
+      cwd: "/Users/dev/demo",
+      prompt: "Check today news",
+      home: fakeHome,
+    });
+    expect(ok).toBe(true);
+    expect(existsSync(join(projDir, `${sid}.acp-session.json`))).toBe(true);
+
+    const verifyDb = new Database(dbPath, { readonly: true });
+    const row = verifyDb.query("SELECT * FROM sessions WHERE id = ?").get(sid) as Record<string, any>;
+    verifyDb.close();
+    expect(row.user_id).toBe("uid-real-123");
+    expect(row.v6_tenant_scope).toBe("personal-space");
+    expect(row.v6_schema_epoch).toBe(6);
+    expect(row.title).toBe("Check today news");
   });
 
   it("decompresses and indexes DSH Tako .jsonl.zstd sessions natively", async () => {
