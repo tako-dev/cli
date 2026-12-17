@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { TAKO_DIR } from "../config";
-import { getFreshTakoModels } from "../models/tako";
+import { filterChatModels, getFreshTakoModels } from "../models/tako";
 import { clientVersionMeets, getInstalledClientVersion } from "../installer";
 import type { ProviderContext } from "../providers/types";
 import type { ClientConfig, ClientLaunchSetup, ClientLaunchSetupContext } from "./base";
@@ -92,7 +92,8 @@ export async function setupGeminiNativeMenu(
   const baseUrl = env.GOOGLE_GEMINI_BASE_URL ?? provider.baseUrl;
   const key = env.GEMINI_API_KEY ?? provider.apiKey;
   if (!baseUrl || !key) return;
-  const models = getFreshTakoModels(baseUrl, "gemini", key);
+  const rawModels = getFreshTakoModels(baseUrl, "gemini", key);
+  const models = rawModels ? filterChatModels(rawModels) : null;
   if (!models?.length) return;
   const workingDir = context.workingDir ?? process.cwd();
   const system = resolve(workingDir, env.GEMINI_CLI_SYSTEM_SETTINGS_PATH || (platform() === "darwin"

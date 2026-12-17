@@ -3,7 +3,7 @@ import { join } from "path";
 import { ClientConfig, type LaunchOption, type ClientLaunchSetupContext } from "./base";
 import { readGeminiSettings, setupGeminiNativeMenu } from "./gemini-native";
 import type { ProviderContext, Provider } from "../providers/types";
-import { getTakoModels } from "../models/tako";
+import { filterChatModels, getTakoModels } from "../models/tako";
 
 const GEMINI_DIR = join(homedir(), ".gemini");
 const GEMINI_SETTINGS_PATH = join(GEMINI_DIR, "settings.json");
@@ -39,7 +39,7 @@ export function buildGeminiModelOptions(provider?: Provider): LaunchOption[] {
   if (!provider || (provider.type !== "tako" && provider.type !== "custom") || !provider.baseUrl) return [];
   const models = getTakoModels(provider.baseUrl, "gemini", provider.apiKey);
   if (!models) return [];
-  return models.map((entry) => ({
+  return filterChatModels(models).map((entry) => ({
     id: `model-${entry.id}`,
     label: { en: entry.displayName, zh: entry.displayName },
     shortLabel: entry.displayName,

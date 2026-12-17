@@ -132,9 +132,12 @@ export function collectGrokCatalogModels(provider?: Provider): Array<{
     const preset =
       getTakoCliPreset(provider.baseUrl, provider.apiKey, "grok_cli") ??
       getTakoCliPreset(provider.baseUrl, provider.apiKey, "grok");
-    const extraSet = preset?.extra_allowed_models?.length
-      ? new Set(preset.extra_allowed_models.map((id) => id.trim().toLowerCase()))
-      : undefined;
+    const extraIds = Array.isArray(preset?.extra_allowed_models)
+      ? preset.extra_allowed_models
+          .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          .map((id) => id.trim().toLowerCase())
+      : [];
+    const extraSet = extraIds.length > 0 ? new Set(extraIds) : undefined;
     const chat = raw
       ? filterChatModels(raw).filter(
           (entry) => checkServerClientCompatibility(entry, "grok", extraSet) ?? isGrokFamilyModel(entry.id),

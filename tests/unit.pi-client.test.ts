@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import "../src/clients";
 import { getAllClients, getClient, getClientLaunchOptions } from "../src/clients/base";
 import { piClient } from "../src/clients/pi";
@@ -16,6 +19,7 @@ import {
   patchPiCcHeaderSource,
   planTakoPiAction,
   withDefaultPiPackages,
+  writeJson,
 } from "../src/clients/pi-settings";
 import { resolveLaunchTarget, stripPiOnlyArgs, wantsPiWeb } from "../src/launcher";
 import { resolveDefaultClientIndex } from "../src/ui/shared/launcher-data";
@@ -210,5 +214,23 @@ describe("pi-cc-header stale ctx patch", () => {
     expect(first.changed).toBe(true);
     expect(first.next).toContain("catch {");
     expect(patchPiCcHeaderSource(first.next).changed).toBe(false);
+  });
+});
+
+describe("Pi settings atomic writeJson", () => {
+  it("awaits atomic write completion before resolving and surfaces write errors", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tako-pi-writejson-"));
+    try {
+      const target = join(tmp, "nested", "settings.json");
+      const payload = { defaultProvider: "tako", defaultModel: "gpt-6.2-sol" };
+      await writeJson(target, payload);
+      // Immediate synchronous read proves writeTextFileAtomic finished writing and renaming before writeJson resolved.
+      expect(JSON.parse(readFileSync(target, "utf-8"))).toEqual(payload);
+
+      // Passing an existing directory as target fails rename; awaiting writeJson must reject rather than resolve early.
+      await expect(writeJson(tmp, payload)).rejects.toThrow();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

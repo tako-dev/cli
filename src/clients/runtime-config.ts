@@ -198,9 +198,12 @@ export function resolveServerCliDefaultModel(
   const preset = getTakoCliPreset(provider.baseUrl, provider.apiKey, presetKey);
   const raw = getTakoModels(provider.baseUrl, apiType, provider.apiKey);
   const cliClient = presetKeyToCliClient(presetKey);
-  const extraSet = preset?.extra_allowed_models?.length
-    ? new Set(preset.extra_allowed_models.map((id) => id.trim().toLowerCase()))
-    : undefined;
+  const extraIds = Array.isArray(preset?.extra_allowed_models)
+    ? preset.extra_allowed_models
+        .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        .map((id) => id.trim().toLowerCase())
+    : [];
+  const extraSet = extraIds.length > 0 ? new Set(extraIds) : undefined;
   const chatIds = raw
     ? new Set(
         filterChatModels(raw)
@@ -208,14 +211,15 @@ export function resolveServerCliDefaultModel(
           .map((m) => m.id),
       )
     : null;
-  if (preset?.default_model) {
-    if (!chatIds || chatIds.size === 0 || chatIds.has(preset.default_model)) {
-      return preset.default_model;
+  const defaultModel = typeof preset?.default_model === "string" ? preset.default_model.trim() : "";
+  if (defaultModel) {
+    if (!chatIds || chatIds.has(defaultModel)) {
+      return defaultModel;
     }
   }
-  if (preset?.recommended_models?.length && chatIds && chatIds.size > 0) {
-    const hit = preset.recommended_models.find((id) => chatIds.has(id));
-    if (hit) return hit;
+  if (Array.isArray(preset?.recommended_models) && chatIds && chatIds.size > 0) {
+    const hit = preset.recommended_models.find((id) => typeof id === "string" && chatIds.has(id.trim()));
+    if (hit) return hit.trim();
   }
   return fallbackModel;
 }

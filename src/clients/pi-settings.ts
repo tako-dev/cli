@@ -85,7 +85,7 @@ export async function readJson(path: string): Promise<Record<string, unknown>> {
 }
 
 export async function writeJson(path: string, value: Record<string, unknown>): Promise<void> {
-  writeTextFileAtomic(path, JSON.stringify(value, null, 2) + "\n");
+  await writeTextFileAtomic(path, JSON.stringify(value, null, 2) + "\n");
 }
 
 export function resolvePiLookupCommand(platform: NodeJS.Platform): string {
