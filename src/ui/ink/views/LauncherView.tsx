@@ -548,7 +548,7 @@ function LauncherViewInner({
 
       <LauncherFooter
         focus={focus}
-        resumeUnsupported={sessionSearch.sessionResults[sessionSearch.sessionIdx]?.session.resumeCapability === "unsupported"}
+        resumeUnsupported={sessionSearch.sessionResults[sessionSearch.sessionIdx]?.session.resumeCapability !== "direct"}
         zh={zh}
       />
     </Box>

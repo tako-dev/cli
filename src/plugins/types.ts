@@ -53,4 +53,5 @@ export interface ClientPluginSyncReport {
   detected: boolean;
   changed: boolean;
   actions: string[];
+  errors?: string[];
 }

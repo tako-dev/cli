@@ -17,6 +17,9 @@ describe("native session resume", () => {
     expect(resumeArgs(session("pi"))).toEqual({ clientId: "pi", args: ["--session", "id"] });
     expect(resumeArgs(session("agy"))).toEqual({ clientId: "agy", args: ["--conversation", "id"] });
     expect(() => resumeArgs(session("gemini"))).toThrow("does not support resuming Gemini");
+    expect(() => resumeArgs(session("workbuddy"))).toThrow(/WorkBuddy/i);
+    expect(() => resumeArgs(session("traex"))).toThrow(/Trae/i);
+    expect(() => resumeArgs(session("dsh-tako"))).toThrow(/DSH Tako/i);
   });
 
   it("prepares a Grok resume in the original project directory", () => {

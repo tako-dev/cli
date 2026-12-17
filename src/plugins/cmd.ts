@@ -38,16 +38,20 @@ export async function runPluginCommand(args: string[]): Promise<number> {
       plugins: pluginFilter,
       remove: sub === "unsync",
     });
+    const hasErrors = reports.some((r) => (r.errors?.length ?? 0) > 0);
     if (wantJson) {
-      console.log(JSON.stringify({ ok: true, mode: sub, reports }));
-      return 0;
+      console.log(JSON.stringify({ ok: !hasErrors, mode: sub, reports }));
+      return hasErrors ? 1 : 0;
     }
     for (const r of reports) {
       if (!r.detected) continue;
       const detail = r.actions.length > 0 ? r.actions.join(", ") : "up to date";
       console.log(`  ${r.changed ? "✓" : "·"} ${r.client.padEnd(16)} ${detail}`);
+      for (const err of r.errors ?? []) {
+        console.error(`    ! ${err}`);
+      }
     }
-    return 0;
+    return hasErrors ? 1 : 0;
   }
 
   console.error(`Unknown plugin subcommand: ${sub}. Usage: tako plugin <list|sync|unsync> [--client <id>] [--only <plugin>] [--json]`);

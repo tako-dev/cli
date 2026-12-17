@@ -1,12 +1,16 @@
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, posix as posixPath, resolve } from "node:path";
 
 export interface MeshPrivacyConfig {
-  /** If non-empty, ONLY sessions whose git remote org/owner is in this allowlist (case-insensitive) may leave localhost via Hub uplink. */
+  /** If true, explicitly allows sessions with a valid cwd without an allowedGitOrgs/allowedPathPatterns match (still subject to excludePathPatterns). Default: false (fail-closed). */
+  allowAll?: boolean;
+  /** Explicit allowlist of git remote orgs/owners (case-insensitive) allowed to leave localhost via Hub uplink. */
   allowedGitOrgs?: string[];
-  /** Glob/substring patterns that are unconditionally blocked from leaving localhost via Hub uplink. */
+  /** Explicit allowlist of path glob patterns allowed to leave localhost via Hub uplink. */
+  allowedPathPatterns?: string[];
+  /** Glob patterns that are unconditionally blocked from leaving localhost via Hub uplink. */
   excludePathPatterns?: string[];
 }
 
@@ -25,6 +29,8 @@ export interface TakoMeshConfig {
   enabled: boolean;
   deviceId: string;
   maxHops?: number;
+  /** Explicitly opt in to passing permission-bypass flags (--dangerously-skip-permissions / -y) in headless mesh launches/resumes. Default: false. */
+  allowSkipPermissions?: boolean;
   privacy?: MeshPrivacyConfig;
   hub?: MeshHubEndpointConfig;
 }
@@ -57,6 +63,7 @@ export async function loadMeshConfig(takoHome?: string): Promise<TakoMeshConfig>
     enabled: true,
     deviceId: defaultDeviceId(takoHome),
     maxHops: 3,
+    allowSkipPermissions: false,
   };
   try {
     if (!existsSync(cfgPath)) return fallback;
@@ -66,6 +73,7 @@ export async function loadMeshConfig(takoHome?: string): Promise<TakoMeshConfig>
       enabled: raw.enabled !== false,
       deviceId: typeof raw.deviceId === "string" && raw.deviceId.trim() ? raw.deviceId.trim() : fallback.deviceId,
       maxHops: typeof raw.maxHops === "number" && raw.maxHops > 0 ? raw.maxHops : 3,
+      allowSkipPermissions: raw.allowSkipPermissions === true,
       privacy: raw.privacy && typeof raw.privacy === "object" ? raw.privacy : undefined,
       hub: raw.hub && typeof raw.hub === "object" && typeof raw.hub.url === "string" ? raw.hub : undefined,
     };
@@ -142,34 +150,128 @@ export function resolveGitRepoInfo(cwd?: string): GitRepoInfo {
   return {};
 }
 
-function matchesExcludePattern(targetPath: string, pattern: string): boolean {
-  const normPath = targetPath.replace(/\\/g, "/").toLowerCase();
-  const cleanPattern = pattern.replace(/\\/g, "/").replace(/^\*\*\/|\*\*$/g, "").replace(/\*/g, "").toLowerCase();
-  return Boolean(cleanPattern) && normPath.includes(cleanPattern);
+function expandTildePath(value: string, home = homedir()): string {
+  const trimmed = value.trim();
+  if (trimmed === "~") return home;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return `${home.replace(/[\\/]+$/, "")}/${trimmed.slice(2)}`;
+  }
+  return trimmed;
+}
+
+function normalizePosixPath(value: string): string {
+  const replaced = value.replace(/\\/g, "/");
+  const driveMatch = replaced.match(/^([A-Za-z]:)(\/.*)?$/);
+  if (driveMatch) {
+    const drive = driveMatch[1].toLowerCase();
+    const rest = posixPath.normalize(driveMatch[2] || "/").replace(/\/+$/, "");
+    return `${drive}${rest || "/"}`;
+  }
+  const normalized = posixPath.normalize(replaced);
+  return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
+}
+
+function globToRegExpSource(glob: string): string {
+  let out = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i];
+    if (ch === "/" && glob[i + 1] === "*" && glob[i + 2] === "*" && i + 3 === glob.length) {
+      out += "(?:/.*)?";
+      i += 2;
+      continue;
+    }
+    if (ch === "*") {
+      if (glob[i + 1] === "*") {
+        while (glob[i + 1] === "*") i++;
+        if (glob[i + 1] === "/") {
+          i++;
+          out += "(?:.*/)?";
+        } else {
+          out += ".*";
+        }
+      } else {
+        out += "[^/]*";
+      }
+    } else if (ch === "?") {
+      out += "[^/]";
+    } else if (".+^${}()|[]\\".includes(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+export function matchesExcludePattern(targetPath: string, pattern: string, home = homedir()): boolean {
+  const rawPat = pattern.trim();
+  if (!rawPat || !targetPath.trim()) return false;
+  const normPath = normalizePosixPath(expandTildePath(targetPath, home)).toLowerCase();
+  const rawNormPat = expandTildePath(rawPat, home).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  if (!rawNormPat) return false;
+
+  const isAbsolutePat = rawNormPat.startsWith("/") || /^[a-z]:\//.test(rawNormPat);
+  if (isAbsolutePat) {
+    const normPat = normalizePosixPath(rawNormPat);
+    const re = new RegExp(`^${globToRegExpSource(normPat)}(?:/.*)?$`);
+    return re.test(normPath);
+  }
+
+  const stripped = rawNormPat.replace(/^(?:\*\*\/)+/, "");
+  if (!stripped) return true;
+  const re = new RegExp(`(?:^|/)${globToRegExpSource(stripped)}(?:/.*)?$`);
+  return re.test(normPath);
 }
 
 /**
  * Physical egress privacy gate: determines whether a local session is allowed to leave localhost via Hub Uplink.
+ * Fail-closed by default: sessions without a cwd or without an explicit allow policy (allowedGitOrgs,
+ * allowedPathPatterns, or allowAll: true) are never uploaded to a remote Hub.
  * Note: Local 127.0.0.1 MCP peer-to-peer chat is unaffected; this gate strictly governs remote Hub synchronization.
  */
 export function isSessionAllowedForUplink(
   session: { cwd?: string; gitOrg?: string },
   privacy?: MeshPrivacyConfig,
+  opts?: { home?: string },
 ): boolean {
-  if (!privacy) return true;
-  if (session.cwd && Array.isArray(privacy.excludePathPatterns)) {
+  if (!privacy) return false;
+  if (!session.cwd || !session.cwd.trim()) return false;
+
+  const home = opts?.home ?? homedir();
+  if (Array.isArray(privacy.excludePathPatterns)) {
     for (const pat of privacy.excludePathPatterns) {
-      if (matchesExcludePattern(session.cwd, pat)) return false;
+      if (typeof pat === "string" && matchesExcludePattern(session.cwd, pat, home)) {
+        return false;
+      }
     }
   }
-  if (Array.isArray(privacy.allowedGitOrgs) && privacy.allowedGitOrgs.length > 0) {
-    const allow = new Set(privacy.allowedGitOrgs.map((o) => o.trim().toLowerCase()).filter(Boolean));
+
+  const allowedOrgs = Array.isArray(privacy.allowedGitOrgs)
+    ? privacy.allowedGitOrgs.map((o) => o.trim().toLowerCase()).filter(Boolean)
+    : [];
+  const allowedPaths = Array.isArray(privacy.allowedPathPatterns)
+    ? privacy.allowedPathPatterns.map((p) => p.trim()).filter(Boolean)
+    : [];
+
+  if (allowedOrgs.length === 0 && allowedPaths.length === 0) {
+    return privacy.allowAll === true;
+  }
+
+  if (allowedOrgs.length > 0) {
+    const allow = new Set(allowedOrgs);
     const resolvedOrg = (session.gitOrg ?? resolveGitRepoInfo(session.cwd).gitOrg ?? "").toLowerCase();
-    if (!resolvedOrg || !allow.has(resolvedOrg)) {
-      return false;
+    if (resolvedOrg && allow.has(resolvedOrg)) {
+      return true;
     }
   }
-  return true;
+
+  if (allowedPaths.length > 0) {
+    if (allowedPaths.some((pat) => matchesExcludePattern(session.cwd!, pat, home))) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 const SECRET_REDACTION_PATTERNS: RegExp[] = [

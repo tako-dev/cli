@@ -212,7 +212,7 @@ export function useLauncherSessionSearch({
     if (key.return) {
       const selected = results.find((r) => r.session.key === selectedSessionKeyRef.current) ?? results[sessionIdxRef.current];
       if (!selected) return;
-      if (selected.session.resumeCapability === "unsupported") { setSessionDetailKey(selected.session.key); return; }
+      if (selected.session.resumeCapability !== "direct") { setSessionDetailKey(selected.session.key); return; }
       try {
         const prepared = prepareResume(selected.session, currentCwd);
         onResult({
@@ -322,9 +322,10 @@ export function LauncherSessionDetail({
     <Box paddingLeft={2} flexDirection="column">
       <Text bold color="cyan">{sessionDetail.session.title ?? sessionDetailKey}</Text>
       <Text dimColor>{sessionDetail.session.cwd}</Text>
-      {sessionDetail.session.resumeCapability === "unsupported" && (
+      {sessionDetail.session.resumeCapability !== "direct" && (
         <Text color="yellow">
-          {zh ? "此来源暂不支持直接续接，仅可搜索和查看。" : "This source is view-only and cannot be resumed yet."}
+          {sessionDetail.session.resumeHint ??
+            (zh ? "此来源暂不支持直接续接，仅可搜索和查看。" : "This source is view-only and cannot be resumed yet.")}
         </Text>
       )}
       {sessionDetail.messages.map((message) => (

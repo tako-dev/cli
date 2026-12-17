@@ -95,12 +95,17 @@ export class MeshHubConnector {
       }));
   }
 
-  async syncOnce(): Promise<{
+  async syncOnce(opts?: {
+    executeCommands?: boolean;
+    timeoutMs?: number;
+  }): Promise<{
     ok: boolean;
     uploadedSessions: number;
     executedCommands: number;
     error?: string;
   }> {
+    const executeCommands = opts?.executeCommands !== false;
+    const timeoutMs = opts?.timeoutMs ?? 10_000;
     const cfg = await loadMeshConfig(this.takoHome);
     if (!cfg.enabled || !cfg.hub?.url) {
       return { ok: true, uploadedSessions: 0, executedCommands: 0 };
@@ -125,7 +130,7 @@ export class MeshHubConnector {
         timestamp: Date.now(),
         sessions: allowedSessions,
       }),
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!hbRes.ok) {
       return {
@@ -149,6 +154,14 @@ export class MeshHubConnector {
       });
     }
 
+    if (!executeCommands) {
+      return {
+        ok: true,
+        uploadedSessions: allowedSessions.length,
+        executedCommands: 0,
+      };
+    }
+
     // 2. Poll or drain remote mailbox commands
     let commands: HubRemoteCommand[] = Array.isArray(hbData.commands) ? hbData.commands : [];
     if (commands.length === 0) {
@@ -156,7 +169,7 @@ export class MeshHubConnector {
         method: "POST",
         headers,
         body: JSON.stringify({ device_id: cfg.deviceId, limit: 5 }),
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(timeoutMs),
       }).catch(() => null);
       if (pollRes?.ok) {
         const pollJson = (await pollRes.json().catch(() => ({}))) as { commands?: HubRemoteCommand[] };

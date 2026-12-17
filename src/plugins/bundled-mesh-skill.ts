@@ -1,8 +1,9 @@
-export const TAKO_MESH_SKILL_MARKDOWN = `<!-- managed-by: tako-cli -->
----
+export const TAKO_MESH_SKILL_MARKDOWN = `---
 name: tako-mesh
 description: "Discover, launch, wake up, and chat directly with any local CLI or IDE AI session (Claude Code, Codex, Antigravity/agy, WorkBuddy, Grok, Pi, Trae, DSH Tako) on this machine via Tako Mesh MCP tools."
 ---
+
+<!-- managed-by: tako-cli -->
 
 # Tako Mesh — Cross-Client Local Session Collaboration
 

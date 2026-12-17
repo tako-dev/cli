@@ -2,7 +2,7 @@ import type { ParsedNativeSession } from "../types";
 import { parseCodexSessionText } from "./codex";
 import { parseClaudeSessionText } from "./claude";
 
-const PARSER_VERSION = 1;
+const PARSER_VERSION = 2;
 
 export function parseTraexSessionText(
   text: string,
@@ -17,6 +17,8 @@ export function parseTraexSessionText(
       ...parsed.session,
       key: `traex:${parsed.session.nativeId}`,
       source: "traex",
+      resumeCapability: "unsupported",
+      resumeHint: "Trae sessions can be searched and viewed, or resumed inside Trae.",
     },
   };
 }

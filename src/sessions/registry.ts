@@ -23,7 +23,7 @@ export const SESSION_PARSERS: Record<NativeSessionSource, SessionTextParser> = {
   grok: Object.assign(parseGrokSessionText as unknown as SessionTextParser, { parserVersion: 1 }),
   pi: Object.assign(parsePiSessionText, { parserVersion: 1 }),
   agy: Object.assign(parseAgySessionText, { parserVersion: 1 }),
-  workbuddy: Object.assign(parseWorkBuddySessionText, { parserVersion: 1 }),
-  "dsh-tako": Object.assign(parseDshTakoSessionText, { parserVersion: 1 }),
-  traex: Object.assign(parseTraexSessionText, { parserVersion: 1 }),
+  workbuddy: Object.assign(parseWorkBuddySessionText, { parserVersion: 2 }),
+  "dsh-tako": Object.assign(parseDshTakoSessionText, { parserVersion: 2 }),
+  traex: Object.assign(parseTraexSessionText, { parserVersion: 2 }),
 };

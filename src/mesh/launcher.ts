@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { resolveGitRepoInfo } from "./config";
+import { loadMeshConfig, resolveGitRepoInfo } from "./config";
 import {
   resolveWorkBuddyCliEntry,
   resolveWorkBuddyEffectiveModel,
@@ -21,7 +21,51 @@ export interface MeshLaunchRequest {
   isolateWorktree?: boolean;
   name?: string;
   timeoutMs?: number;
+  takoHome?: string;
 }
+
+export const ALLOWED_LAUNCH_CLIENTS: ReadonlySet<string> = new Set([
+  "claude",
+  "claude-code",
+  "claude-desktop",
+  "workbuddy",
+  "codex",
+  "agy",
+  "antigravity",
+  "grok",
+  "pi",
+  "dsh-tako",
+]);
+
+export const TERMINAL_LAUNCH_CLIENTS: Readonly<Record<string, string>> = {
+  claude: "claude",
+  "claude-code": "claude",
+  codex: "codex",
+  agy: "agy",
+  grok: "grok",
+  pi: "pi",
+};
+
+export function quotePosixShellArg(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function buildMacTerminalCommand(targetCwd: string, client: string): string | null {
+  const cliFlag = TERMINAL_LAUNCH_CLIENTS[client];
+  if (!cliFlag) return null;
+  if (/[\r\n\0]/.test(targetCwd)) return null;
+  return `cd ${quotePosixShellArg(targetCwd)} && tako ${cliFlag}`;
+}
+
+export const MAC_TERMINAL_OSASCRIPT = [
+  "on run argv",
+  "  set shellCmd to item 1 of argv",
+  '  tell application "Terminal"',
+  "    do script shellCmd",
+  "    activate",
+  "  end tell",
+  "end run",
+].join("\n");
 
 export interface MeshLaunchResult {
   ok: boolean;
@@ -42,7 +86,8 @@ export function createIsolatedWorktree(cwd: string, nameHint?: string): { worktr
     throw new Error(`Directory '${cwd}' is not inside a Git repository; cannot create an isolated worktree.`);
   }
   const shortId = crypto.randomUUID().slice(0, 8);
-  const slug = (nameHint || shortId).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 32);
+  const rawSlug = (nameHint || shortId).replace(/[^A-Za-z0-9._-]/g, "-").replace(/^[.-]+/, "").slice(0, 32);
+  const slug = rawSlug || shortId;
   const branchName = `mesh/${slug}`;
   const parentDir = dirname(gitInfo.gitRoot);
   const repoBase = basename(gitInfo.gitRoot);
@@ -76,10 +121,14 @@ function macAppBundleName(client: string): string | undefined {
 export function buildCleanCrossClientEnv(targetClient: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (targetClient !== "agy" && targetClient !== "antigravity") {
-    const egress = env.EGRESS_PROXY;
+    const egress = env.EGRESS_PROXY?.trim();
+    const stripPatterns = (env.TAKO_MESH_STRIP_PROXY_PATTERNS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
     for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]) {
       const val = env[k] || "";
-      if ((egress && val === egress) || val.includes("agy-") || val.includes("127.0.0.1:7201")) {
+      if ((egress && val === egress) || stripPatterns.some((pattern) => val.includes(pattern))) {
         delete env[k];
       }
     }
@@ -97,19 +146,21 @@ export function buildCleanCrossClientEnv(targetClient: string): NodeJS.ProcessEn
   return env;
 }
 
-function buildHeadlessLaunchCommand(
+export function buildHeadlessLaunchCommand(
   client: string,
   prompt: string,
   model?: string,
+  opts?: { allowSkipPermissions?: boolean },
 ): { cmd: string; args: string[]; sessionKeyPrefix: string; preAssignedId?: string } | null {
   const modelArgs = model ? ["--model", model] : [];
+  const skipPerms = opts?.allowSkipPermissions === true;
   switch (client) {
     case "claude":
     case "claude-code": {
       const sid = crypto.randomUUID();
       return {
         cmd: "claude",
-        args: ["--session-id", sid, "--dangerously-skip-permissions", ...modelArgs, "-p", prompt],
+        args: ["--session-id", sid, ...(skipPerms ? ["--dangerously-skip-permissions"] : []), ...modelArgs, "-p", prompt],
         sessionKeyPrefix: "claude",
         preAssignedId: sid,
       };
@@ -124,7 +175,7 @@ function buildHeadlessLaunchCommand(
       const wbMcpArgs = existsSync(wbMcpPath) ? ["--mcp-config", wbMcpPath] : [];
       return {
         cmd: resolveWorkBuddyNodeBinary(),
-        args: [wb, "--session-id", sid, "-y", ...wbModelArgs, ...wbMcpArgs, "-p", prompt],
+        args: [wb, "--session-id", sid, ...(skipPerms ? ["-y"] : []), ...wbModelArgs, ...wbMcpArgs, "-p", prompt],
         sessionKeyPrefix: "workbuddy",
         preAssignedId: sid,
       };
@@ -202,6 +253,27 @@ export function registerWorkBuddyDesktopSession(opts: {
     const colNames = new Set(cols.map((c) => c.name));
     if (!colNames.has("id")) return false;
 
+    const existing = db.query("SELECT 1 FROM sessions WHERE id = ? LIMIT 1").get(opts.sessionId);
+    if (existing) return true;
+
+    // Inspect all UNIQUE indexes and composite primary-key columns on sessions so we never clone UNIQUE values from templateRow.
+    const uniqueCols = new Set<string>();
+    for (const col of cols) {
+      if (col.pk > 0 && col.name !== "id") uniqueCols.add(col.name);
+    }
+    const indexes = db.query("PRAGMA index_list(sessions)").all() as Array<{
+      name: string;
+      unique: number;
+    }>;
+    for (const idx of indexes) {
+      if (idx.unique !== 1 || !idx.name) continue;
+      const escapedIdx = idx.name.replace(/"/g, '""');
+      const idxCols = db.query(`PRAGMA index_info("${escapedIdx}")`).all() as Array<{ name: string | null }>;
+      for (const ic of idxCols) {
+        if (ic.name && ic.name !== "id") uniqueCols.add(ic.name);
+      }
+    }
+
     const orderCol = colNames.has("updated_at") ? "updated_at" : "rowid";
     const templateRow = (db
       .query(`SELECT * FROM sessions ORDER BY ${orderCol} DESC LIMIT 1`)
@@ -229,7 +301,7 @@ export function registerWorkBuddyDesktopSession(opts: {
       source_mode: templateRow.source_mode ?? "craft",
       mode: templateRow.mode ?? "craft",
       model: effectiveModel ?? (templateRow.model as string | null) ?? null,
-      permission_mode: templateRow.permission_mode ?? "bypassPermissions",
+      permission_mode: templateRow.permission_mode ?? "default",
       use_sandbox_cli: templateRow.use_sandbox_cli ?? 1,
       addon_selection:
         templateRow.addon_selection ??
@@ -237,7 +309,7 @@ export function registerWorkBuddyDesktopSession(opts: {
           version: 1,
           welcomeMode: "working",
           interactionMode: "craft",
-          permissionMode: "bypassPermissions",
+          permissionMode: "default",
         }),
       thought_level: templateRow.thought_level ?? "medium",
       transport: "local",
@@ -254,6 +326,20 @@ export function registerWorkBuddyDesktopSession(opts: {
       let val: unknown;
       if (Object.prototype.hasOwnProperty.call(overrides, col.name)) {
         val = overrides[col.name];
+      } else if (uniqueCols.has(col.name)) {
+        // Never clone UNIQUE column values from an existing user session.
+        if (col.dflt_value !== null) {
+          continue;
+        }
+        if (col.notnull === 1) {
+          const upperType = (col.type || "").toUpperCase();
+          val =
+            upperType.includes("INT") || upperType.includes("NUM") || upperType.includes("REAL")
+              ? now + Math.floor(Math.random() * 100_000)
+              : `mesh-${opts.sessionId}-${col.name}`;
+        } else {
+          val = null;
+        }
       } else if (Object.prototype.hasOwnProperty.call(templateRow, col.name)) {
         val = templateRow[col.name];
       } else {
@@ -278,10 +364,10 @@ export function registerWorkBuddyDesktopSession(opts: {
     }
 
     const placeholders = insertCols.map(() => "?").join(", ");
-    db.query(`INSERT OR REPLACE INTO sessions (${insertCols.join(", ")}) VALUES (${placeholders})`).run(
-      ...insertVals,
-    );
-    return true;
+    const result = db
+      .query(`INSERT OR IGNORE INTO sessions (${insertCols.join(", ")}) VALUES (${placeholders})`)
+      .run(...insertVals);
+    return result.changes > 0;
   } catch {
     return false;
   } finally {
@@ -293,6 +379,15 @@ export function registerWorkBuddyDesktopSession(opts: {
 
 export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLaunchResult> {
   const baseCwd = resolve(req.cwd || process.cwd());
+  if (!ALLOWED_LAUNCH_CLIENTS.has(req.client)) {
+    return {
+      ok: false,
+      client: req.client,
+      mode: req.mode ?? "headless",
+      cwd: baseCwd,
+      error: `Unsupported or disallowed client '${req.client}'. Allowed clients: ${[...ALLOWED_LAUNCH_CLIENTS].join(", ")}`,
+    };
+  }
   if (!existsSync(baseCwd)) {
     return { ok: false, client: req.client, mode: req.mode ?? "headless", cwd: baseCwd, error: `Directory does not exist: ${baseCwd}` };
   }
@@ -333,11 +428,19 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
   }
 
   if (mode === "terminal") {
-    const cliFlag = req.client === "claude-code" ? "claude" : req.client;
+    const shellCmd = buildMacTerminalCommand(targetCwd, req.client);
+    if (!shellCmd) {
+      return {
+        ok: false,
+        client: req.client,
+        mode,
+        cwd: targetCwd,
+        error: `Unsupported terminal client '${req.client}'. Supported terminal clients: ${Object.keys(TERMINAL_LAUNCH_CLIENTS).join(", ")}`,
+      };
+    }
     if (process.platform === "darwin") {
-      const script = `tell application "Terminal" to do script "cd ${JSON.stringify(targetCwd)} && tako ${cliFlag}"`;
       try {
-        execFileSync("osascript", ["-e", script], { timeout: 10_000 });
+        execFileSync("osascript", ["-e", MAC_TERMINAL_OSASCRIPT, "--", shellCmd], { timeout: 10_000 });
         return { ok: true, client: req.client, mode, cwd: targetCwd, worktreeCreated, branchName };
       } catch (err) {
         return { ok: false, client: req.client, mode, cwd: targetCwd, error: (err as Error).message };
@@ -348,7 +451,10 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
 
   // Headless collaborator launch
   const initialPrompt = req.prompt?.trim() || "Acknowledge session ready with a short one-line greeting.";
-  const spec = buildHeadlessLaunchCommand(req.client, initialPrompt, req.model);
+  const meshConfig = await loadMeshConfig(req.takoHome);
+  const spec = buildHeadlessLaunchCommand(req.client, initialPrompt, req.model, {
+    allowSkipPermissions: meshConfig.allowSkipPermissions === true,
+  });
   if (!spec) {
     return { ok: false, client: req.client, mode, cwd: targetCwd, error: `Unsupported headless client '${req.client}'` };
   }

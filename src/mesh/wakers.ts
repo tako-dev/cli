@@ -5,7 +5,7 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { UnifiedSession } from "../sessions/types";
-import { resolveMeshDir } from "./config";
+import { loadMeshConfig, resolveMeshDir } from "./config";
 import { buildCleanCrossClientEnv } from "./launcher";
 import {
   discoverAgyLiveDaemons,
@@ -140,14 +140,20 @@ export async function drainHookMailboxMessages(
   }
 }
 
-function buildHeadlessResumeCommand(
+export function buildHeadlessResumeCommand(
   session: UnifiedSession,
   message: string,
+  opts?: { allowSkipPermissions?: boolean },
 ): { cmd: string; args: string[]; cwd?: string } | null {
   const cwd = session.cwd;
+  const skipPerms = opts?.allowSkipPermissions === true;
   switch (session.source) {
     case "claude":
-      return { cmd: "claude", args: ["--resume", session.nativeId, "--dangerously-skip-permissions", "-p", message], cwd };
+      return {
+        cmd: "claude",
+        args: ["--resume", session.nativeId, ...(skipPerms ? ["--dangerously-skip-permissions"] : []), "-p", message],
+        cwd,
+      };
     case "workbuddy": {
       const wbEntry = resolveWorkBuddyCliEntry();
       if (!wbEntry) return null;
@@ -157,7 +163,7 @@ function buildHeadlessResumeCommand(
       const wbMcpArgs = existsSync(wbMcpPath) ? ["--mcp-config", wbMcpPath] : [];
       return {
         cmd: resolveWorkBuddyNodeBinary(),
-        args: [wbEntry, "-r", session.nativeId, "-y", ...wbModelArgs, ...wbMcpArgs, "-p", message],
+        args: [wbEntry, "-r", session.nativeId, ...(skipPerms ? ["-y"] : []), ...wbModelArgs, ...wbMcpArgs, "-p", message],
         cwd,
       };
     }
@@ -248,7 +254,10 @@ export async function deliverMessageToSession(opts: {
   }
 
   // P4: Headless --resume / -r execution
-  const spec = buildHeadlessResumeCommand(session, message);
+  const meshCfg = await loadMeshConfig(takoHome);
+  const spec = buildHeadlessResumeCommand(session, message, {
+    allowSkipPermissions: meshCfg.allowSkipPermissions === true,
+  });
   if (!spec) {
     return {
       ok: false,
