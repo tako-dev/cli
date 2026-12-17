@@ -9,7 +9,7 @@ import {
   timestampMs,
 } from "../parser-utils";
 
-const PARSER_VERSION = 1;
+const PARSER_VERSION = 2;
 const DSH_SESSION_PATH_RE = /[\\/]session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[\\/]/i;
 
 export function dshSessionIdFromPath(sourcePath: string): string | undefined {
@@ -107,7 +107,8 @@ export function parseDshTakoSessionText(
       assistantMessageCount,
       preview: assistant ?? firstUser ?? "",
       sourcePath,
-      resumeCapability: "partial",
+      resumeCapability: "unsupported",
+      resumeHint: "DSH Tako desktop sessions can be searched and viewed, or resumed inside DSH Tako.app.",
     },
   };
 }

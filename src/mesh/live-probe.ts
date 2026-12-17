@@ -123,9 +123,15 @@ export function resolveWorkBuddyEffectiveModel(requestedModel?: string, home = h
   }
 
   if (localIds.length === 0) return undefined;
+  const envPreferred = process.env.TAKO_WORKBUDDY_DEFAULT_MODEL?.trim();
+  if (envPreferred) {
+    if (envPreferred.startsWith("custom-local:")) return envPreferred;
+    if (localIds.includes(envPreferred)) return `custom-local:${envPreferred}`;
+    return envPreferred;
+  }
   const preferred =
     localIds.find((id) => id.includes("claude-sonnet")) ??
-    localIds.find((id) => id.includes("gemini") && id.includes("hydrogen")) ??
+    localIds.find((id) => id.includes("gemini")) ??
     localIds.find((id) => id.includes("gpt-")) ??
     localIds[0];
   return preferred ? `custom-local:${preferred}` : undefined;
@@ -185,7 +191,8 @@ export function inspectCallerProcessChain(startPid = process.ppid): CallerProces
         if (!match) break;
         const nextPpid = Number.parseInt(match[1], 10);
         const cmd = match[2];
-        if (!detectedClient && !cmd.includes("tako")) {
+        const isTakoMeshSelf = /\btako(?:\.exe|\.cmd)?\s+(?:mesh|mcp-server)\b/i.test(cmd);
+        if (!detectedClient && !isTakoMeshSelf) {
           detectedClient = detectClientFromCommandLine(cmd);
         }
         if (!nextPpid || nextPpid === cur) break;

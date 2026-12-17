@@ -1,7 +1,9 @@
 import { createInterface } from "node:readline";
 import { MeshBus } from "./bus";
 import type { LiveSessionStatus } from "../sessions/types";
-import type { LaunchFormMode } from "./launcher";
+import { ALLOWED_LAUNCH_CLIENTS, type LaunchFormMode } from "./launcher";
+
+const ALLOWED_LAUNCH_MODES: ReadonlySet<string> = new Set(["headless", "terminal", "gui"]);
 
 export const TAKO_MESH_MCP_TOOLS = [
   {
@@ -47,6 +49,7 @@ export const TAKO_MESH_MCP_TOOLS = [
       properties: {
         client: {
           type: "string",
+          enum: [...ALLOWED_LAUNCH_CLIENTS],
           description: "Target client to launch (claude, workbuddy, codex, agy, grok, pi, antigravity, dsh-tako).",
         },
         cwd: {
@@ -159,9 +162,46 @@ export async function dispatchTakoMeshToolCall(
     }
 
     if (toolName === "tako_session_launch") {
+      const client = typeof args.client === "string" ? args.client.trim() : "";
+      if (!ALLOWED_LAUNCH_CLIENTS.has(client)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: false,
+                  error: `Unsupported or disallowed client '${client}'. Allowed clients: ${[...ALLOWED_LAUNCH_CLIENTS].join(", ")}`,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+      if (args.mode !== undefined && (typeof args.mode !== "string" || !ALLOWED_LAUNCH_MODES.has(args.mode))) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: false,
+                  error: `Invalid launch mode '${String(args.mode)}'. Allowed modes: headless, terminal, gui`,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
       const res = await bus.launchSession({
-        client: String(args.client ?? ""),
-        cwd: String(args.cwd ?? process.cwd()),
+        client,
+        cwd: typeof args.cwd === "string" && args.cwd.trim() ? args.cwd : process.cwd(),
         prompt: typeof args.prompt === "string" ? args.prompt : undefined,
         mode: typeof args.mode === "string" ? (args.mode as LaunchFormMode) : undefined,
         model: typeof args.model === "string" ? args.model : undefined,
@@ -277,12 +317,42 @@ export async function runTakoMeshMcpServer(opts?: {
     if (method === "tools/call") {
       const toolName = String(req.params?.name ?? "");
       const rawArgs = req.params?.arguments;
-      const parsedArgs =
-        typeof rawArgs === "string"
-          ? JSON.parse(rawArgs || "{}")
-          : rawArgs && typeof rawArgs === "object"
-            ? rawArgs
-            : {};
+      let parsedArgs: Record<string, any>;
+      if (rawArgs === undefined || rawArgs === null) {
+        parsedArgs = {};
+      } else if (typeof rawArgs === "string") {
+        try {
+          const decoded = JSON.parse(rawArgs || "{}");
+          if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+            writeMsg({
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32602, message: "Invalid params: tool arguments must decode to a JSON object" },
+            });
+            continue;
+          }
+          parsedArgs = decoded;
+        } catch (err) {
+          writeMsg({
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: `Invalid params: malformed tool arguments JSON (${(err as Error).message})`,
+            },
+          });
+          continue;
+        }
+      } else if (typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+        parsedArgs = rawArgs;
+      } else {
+        writeMsg({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "Invalid params: tool arguments must be a JSON object" },
+        });
+        continue;
+      }
       const result = await dispatchTakoMeshToolCall(bus, toolName, parsedArgs, callerPid);
       writeMsg({ jsonrpc: "2.0", id, result });
       continue;

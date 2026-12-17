@@ -230,12 +230,12 @@ describe("Tako Plugin Sync Engine (idempotent multi-client mount & clean unsync)
     expect(codexToml).toContain("[mcp_servers.custom]");
     expect(codexToml).toContain("[mcp_servers.tako_mesh]");
 
-    // Idempotency check: second sync reports changed=false for JSON/TOML clients
+    // Idempotency check: second sync reports changed=false for all clients including agy
     const secondSync = await syncTakoPlugins({
       home,
       takoHome,
       platform: "darwin",
-      clients: ["claude-code", "workbuddy", "codex"],
+      clients: ["agy", "claude-code", "workbuddy", "codex"],
     });
     expect(secondSync.every((r) => r.changed === false)).toBe(true);
 

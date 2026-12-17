@@ -49,7 +49,13 @@ export function parseMeshEnvelope(text: string): { meta: MeshEnvelopeMeta; body:
   }
   const fromSession = m[1] === "none" ? undefined : m[1];
   const hopCount = Number.parseInt(m[2], 10) || 0;
-  const callChain = m[3] ? m[3].split(",").filter(Boolean) : [];
+  const callChain =
+    m[3] && m[3] !== "root"
+      ? m[3]
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => Boolean(s) && s !== "root")
+      : [];
   return {
     meta: { fromSession, hopCount, callChain },
     body: text.slice(m[0].length),
@@ -94,10 +100,23 @@ export class MeshBus {
     }
   }
 
-  /** Creates a deadlock error message if target -> caller forms an active synchronous wait cycle. */
-  checkSyncWaitCycle(callerSession: string | undefined, targetSession: string): string | null {
+  /** Creates a deadlock error message if target -> caller forms an active synchronous wait cycle or cross-process call chain loop. */
+  checkSyncWaitCycle(
+    callerSession: string | undefined,
+    targetSession: string,
+    callChain?: string[],
+    targetNativeId?: string,
+  ): string | null {
+    if (Array.isArray(callChain) && callChain.length > 0) {
+      const targetMatchesChain = callChain.some(
+        (entry) => entry === targetSession || (targetNativeId !== undefined && entry === targetNativeId),
+      );
+      if (targetMatchesChain) {
+        return `Circular mesh call chain detected (${[...callChain, targetSession].join(" -> ")}). Return your answer directly instead of calling back into an ancestor session.`;
+      }
+    }
     if (!callerSession) return null;
-    if (callerSession === targetSession) {
+    if (callerSession === targetSession || (targetNativeId !== undefined && callerSession === targetNativeId)) {
       return `Cannot synchronously chat with your own session (${targetSession}).`;
     }
     let cursor: string | undefined = targetSession;
@@ -136,13 +155,15 @@ export class MeshBus {
 
     if (session.source === "agy" && hasAgyDaemon) capabilities.push("local_rpc");
     if (resolveManagedPtySocket(session.key, this.takoHome)) capabilities.push("pty_socket");
-    if (session.resumeCapability === "direct") capabilities.push("headless_resume");
+    if (session.resumeCapability === "direct" || session.source === "workbuddy" || session.source === "traex") {
+      capabilities.push("headless_resume");
+    }
 
     const formFactor: "cli" | "ide" =
       live?.formFactor ??
       (session.source === "workbuddy" ||
       session.source === "dsh-tako" ||
-      session.sourcePath.includes("/.gemini/antigravity/brain/")
+      /[\\/]\.gemini[\\/]antigravity[\\/]brain[\\/]/i.test(session.sourcePath)
         ? "ide"
         : "cli");
 
@@ -254,7 +275,7 @@ export class MeshBus {
   }
 
   async launchSession(req: MeshLaunchRequest): Promise<MeshLaunchResult> {
-    const result = await launchMeshSession(req);
+    const result = await launchMeshSession({ ...req, takoHome: req.takoHome ?? this.takoHome });
     if (result.ok) {
       await this.ensureFreshIndex(true);
     }
@@ -280,7 +301,7 @@ export class MeshBus {
         ? await this.whois(opts.callerPid)
         : { sessionId: parsedEnv.meta.fromSession };
 
-    const fromSession = callerIdentity.sessionId;
+    const fromSession = callerIdentity.sessionId ?? parsedEnv.meta.fromSession;
     const hopCount = (opts.incomingHop ?? parsedEnv.meta.hopCount) + 1;
     if (hopCount > maxHops) {
       return {
@@ -292,27 +313,20 @@ export class MeshBus {
     }
 
     const wait = opts.wait !== false;
-    if (wait) {
-      const cycleErr = this.checkSyncWaitCycle(fromSession, opts.sessionId);
-      if (cycleErr) {
-        return {
-          ok: false,
-          sessionId: opts.sessionId,
-          driver: "headless_resume",
-          error: cycleErr,
-        };
-      }
-    }
-
     await this.ensureFreshIndex(false);
     const db = openSessionDatabase(this.dbPath);
     let targetSession: UnifiedSession | null = null;
+    let resolvedFromSession = fromSession;
     let liveStatus: LiveSessionStatus | undefined;
     try {
-      targetSession = db.getSession(opts.sessionId);
-      if (!targetSession) {
-        // Also support passing bare UUID without prefix
-        targetSession = db.listSessions().find((s) => s.nativeId === opts.sessionId) ?? null;
+      const allSessions = db.listSessions();
+      targetSession =
+        db.getSession(opts.sessionId) ??
+        allSessions.find((s) => s.nativeId === opts.sessionId) ??
+        null;
+      if (resolvedFromSession && !resolvedFromSession.includes(":")) {
+        const matchedFrom = allSessions.find((s) => s.nativeId === resolvedFromSession);
+        if (matchedFrom) resolvedFromSession = matchedFrom.key;
       }
       if (targetSession) {
         const live = db.getLiveSession(targetSession.key);
@@ -331,17 +345,35 @@ export class MeshBus {
       };
     }
 
-    const chain = [...(opts.incomingChain ?? parsedEnv.meta.callChain)];
-    if (fromSession && !chain.includes(fromSession)) chain.push(fromSession);
+    const targetKey = targetSession.key;
+    const incomingChain = (opts.incomingChain ?? parsedEnv.meta.callChain).filter((s) => Boolean(s) && s !== "root");
+    if (wait || incomingChain.length > 0) {
+      const cycleErr = this.checkSyncWaitCycle(
+        wait ? resolvedFromSession : undefined,
+        targetKey,
+        incomingChain,
+        targetSession.nativeId,
+      );
+      if (cycleErr) {
+        return {
+          ok: false,
+          sessionId: targetKey,
+          driver: "headless_resume",
+          error: cycleErr,
+        };
+      }
+    }
+
+    const chain = [...incomingChain];
+    if (resolvedFromSession && !chain.includes(resolvedFromSession)) chain.push(resolvedFromSession);
     const wrappedMessage = formatMeshEnvelope(parsedEnv.body, {
-      fromSession,
+      fromSession: resolvedFromSession,
       hopCount,
       callChain: chain,
     });
 
-    const targetKey = targetSession.key;
-    if (wait && fromSession) {
-      this.activeSyncWaits.set(fromSession, targetKey);
+    if (wait && resolvedFromSession) {
+      this.activeSyncWaits.set(resolvedFromSession, targetKey);
     }
     try {
       const res = await this.withSessionMutex(targetKey, () =>
@@ -349,7 +381,7 @@ export class MeshBus {
           session: targetSession!,
           liveStatus,
           message: wrappedMessage,
-          fromSession,
+          fromSession: resolvedFromSession,
           wait,
           timeoutMs: opts.timeoutMs,
           takoHome: this.takoHome,
@@ -360,8 +392,8 @@ export class MeshBus {
       }
       return { ...res, sessionId: targetKey };
     } finally {
-      if (wait && fromSession) {
-        this.activeSyncWaits.delete(fromSession);
+      if (wait && resolvedFromSession) {
+        this.activeSyncWaits.delete(resolvedFromSession);
       }
     }
   }
@@ -376,6 +408,7 @@ export class MeshBus {
     title?: string;
     cwd?: string;
     nextTurn: number;
+    hasMore?: boolean;
     turns: Array<{ turn: number; role: string; text: string; timestamp?: number }>;
     error?: string;
   }> {
@@ -405,7 +438,11 @@ export class MeshBus {
         parser,
         since,
       );
-      const sliced = messages.slice(-limit).map((m) => ({
+      const page = messages.slice(0, limit);
+      const hasMore = messages.length > page.length;
+      const computedNextTurn =
+        page.length > 0 ? page[page.length - 1].ordinal + 1 : Math.max(since, nextOrdinal);
+      const sliced = page.map((m) => ({
         turn: m.ordinal,
         role: m.role,
         text: m.text,
@@ -416,7 +453,8 @@ export class MeshBus {
         sessionId: session.key,
         title: session.title,
         cwd: session.cwd,
-        nextTurn: nextOrdinal,
+        nextTurn: computedNextTurn,
+        hasMore,
         turns: sliced,
       };
     } catch (err) {

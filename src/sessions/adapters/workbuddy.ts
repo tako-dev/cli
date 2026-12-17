@@ -10,7 +10,7 @@ import {
   timestampMs,
 } from "../parser-utils";
 
-const PARSER_VERSION = 1;
+const PARSER_VERSION = 2;
 const UUID_FILE_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 
 export function workbuddyIdFromPath(sourcePath: string): string | undefined {
@@ -123,7 +123,8 @@ export function parseWorkBuddySessionText(
       assistantMessageCount,
       preview: assistant ?? firstUser ?? "",
       sourcePath,
-      resumeCapability: "direct",
+      resumeCapability: "unsupported",
+      resumeHint: "WorkBuddy sessions can be searched, viewed, and messaged via Tako Mesh, or resumed inside WorkBuddy Desktop.",
     },
   };
 }
