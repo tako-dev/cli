@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { resolveGitRepoInfo } from "./config";
@@ -157,6 +158,66 @@ function buildHeadlessLaunchCommand(
   }
 }
 
+function registerWorkBuddyDesktopSession(opts: {
+  sessionId: string;
+  cwd: string;
+  prompt: string;
+  model?: string;
+  home?: string;
+}): void {
+  const wbHome = join(opts.home ?? homedir(), ".workbuddy");
+  const projectsDir = join(wbHome, "projects");
+  if (existsSync(projectsDir)) {
+    try {
+      for (const slug of readdirSync(projectsDir)) {
+        const dir = join(projectsDir, slug);
+        const jsonlPath = join(dir, `${opts.sessionId}.jsonl`);
+        if (existsSync(jsonlPath)) {
+          writeFileSync(
+            join(dir, `${opts.sessionId}.acp-session.json`),
+            JSON.stringify({ acpSessionId: opts.sessionId }) + "\n",
+            "utf8",
+          );
+          break;
+        }
+      }
+    } catch {}
+  }
+
+  const dbPath = join(wbHome, "workbuddy.db");
+  if (!existsSync(dbPath)) return;
+  let db: Database | null = null;
+  try {
+    db = new Database(dbPath);
+    db.exec("PRAGMA busy_timeout = 3000");
+    const userRow = db
+      .query("SELECT user_id FROM sessions WHERE user_id IS NOT NULL AND user_id != '' ORDER BY updated_at DESC LIMIT 1")
+      .get() as { user_id?: string } | null;
+    const userId = userRow?.user_id || "anonymous";
+    const effectiveModel = resolveWorkBuddyEffectiveModel(opts.model) ?? null;
+    const title = opts.prompt.replace(/\s+/g, " ").trim().slice(0, 60) || "Tako Mesh Session";
+    const now = Date.now();
+    const addon = JSON.stringify({
+      version: 1,
+      welcomeMode: "working",
+      interactionMode: "craft",
+      permissionMode: "bypassPermissions",
+    });
+    db.query(
+      `INSERT OR REPLACE INTO sessions (
+        id, cwd, user_id, title, status, created_at, updated_at, last_activity_at,
+        is_playground, source_mode, mode, model, permission_mode, use_sandbox_cli,
+        addon_selection, thought_level, transport, unread
+      ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, 0, 'craft', 'craft', ?, 'bypassPermissions', 1, ?, 'medium', 'local', 0)`,
+    ).run(opts.sessionId, opts.cwd, userId, title, now, now, now, effectiveModel, addon);
+  } catch {
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+}
+
 export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLaunchResult> {
   const baseCwd = resolve(req.cwd || process.cwd());
   if (!existsSync(baseCwd)) {
@@ -249,6 +310,14 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
           error: stderr.trim() || `Process exited with code ${code}`,
         });
         return;
+      }
+      if (req.client === "workbuddy" && spec.preAssignedId) {
+        registerWorkBuddyDesktopSession({
+          sessionId: spec.preAssignedId,
+          cwd: targetCwd,
+          prompt: initialPrompt,
+          model: req.model,
+        });
       }
       if (mode === "gui" && req.client === "workbuddy" && process.platform === "darwin" && spec.preAssignedId) {
         try {
