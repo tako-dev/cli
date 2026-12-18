@@ -4,11 +4,15 @@ import { getAllClients, getClient, getClientLaunchOptions } from "../src/clients
 import { piClient } from "../src/clients/pi";
 import { piWebClient } from "../src/clients/pi-web";
 import { TAKO_DIR } from "../src/config";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   PI_CC_HEADER_PACKAGE,
   PI_CLAUDE_CODE_UI_PACKAGE,
   PI_PACKAGE,
   applyPiSettings,
+  writeJson,
   hasLocalTakoPi,
   hasPackageSource,
   hasTakoPi,
@@ -210,5 +214,37 @@ describe("pi-cc-header stale ctx patch", () => {
     expect(first.changed).toBe(true);
     expect(first.next).toContain("catch {");
     expect(patchPiCcHeaderSource(first.next).changed).toBe(false);
+  });
+});
+
+describe("writeJson atomic persistence", () => {
+  it("fully persists content before the returned promise resolves", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "tako-pi-writejson-"));
+    try {
+      const target = join(dir, "agent", "settings.json");
+      await writeJson(target, { defaultProvider: "tako", defaultModel: "gpt-5.5" });
+      const onDisk = JSON.parse(await readFile(target, "utf-8"));
+      expect(onDisk.defaultProvider).toBe("tako");
+      expect(onDisk.defaultModel).toBe("gpt-5.5");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sequential awaited writes never overwrite newer content with a stale snapshot", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "tako-pi-writejson-seq-"));
+    try {
+      const target = join(dir, "settings.json");
+      await writeJson(target, { defaultProvider: "tako", defaultModel: "gpt-5.5" });
+      const second = JSON.parse(await readFile(target, "utf-8"));
+      second.packages = ["git:github.com/Barrierml/tako-pi"];
+      await writeJson(target, second);
+      const final = JSON.parse(await readFile(target, "utf-8"));
+      expect(final.defaultProvider).toBe("tako");
+      expect(final.defaultModel).toBe("gpt-5.5");
+      expect(final.packages).toEqual(["git:github.com/Barrierml/tako-pi"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
