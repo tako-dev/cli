@@ -92,23 +92,24 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
       const owner = sha256Hex(resolve(stateDir));
       if (receipt && receipt.owner !== owner) {
         const live = readLivePlaceholderTokens(homeDir);
-        if (live.hashes.length === 0 || live.hashes[0] === receipt.token_hash) {
+        if (flags.forgetLease || live.hashes.length === 0 || live.hashes[0] === receipt.token_hash) {
           throw new ForeignSeatOwnerError();
         }
       }
       const res = restorePersonalOrClearPlaceholder(homeDir, stateDir, {
         claimUntraced: flags.claimUntraced,
       });
-      if (flags.forgetLease && (!receipt || receipt.owner === owner)) {
+      const forgotLease = Boolean(flags.forgetLease && (!receipt || receipt.owner === owner));
+      if (forgotLease) {
         clearSeatReceipt(homeDir);
       }
       if (flags.json) {
-        console.log(JSON.stringify({ ok: true, ...res, forgot_lease: flags.forgetLease }));
+        console.log(JSON.stringify({ ok: true, ...res, forgot_lease: forgotLease }));
       } else if (res.restoredCli || res.restoredHub || res.restoredAppStorage) {
         console.log("✓ 已无损恢复原有个人 Google 登录态与桌面配置。");
       } else if (res.clearedPlaceholders > 0 || res.clearedCloudInstallationIds > 0 || res.clearedAppStorage) {
         console.log(`✓ 已清理 ${res.clearedPlaceholders} 个云端席位占位凭证及相关残余配置。`);
-      } else if (flags.forgetLease) {
+      } else if (forgotLease) {
         console.log("✓ 已清除本机未归还坐席回执。");
       } else {
         console.log("未检测到个人备份或占位凭证，无需恢复。");

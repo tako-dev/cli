@@ -234,6 +234,25 @@ export function applyCloudInstallationId(
   }
 }
 
+function isAppStorageStillInSeatState(
+  prev: ManagedFileEntry | undefined,
+  existingRaw: string,
+  parsedValidObject: boolean,
+  root: Record<string, unknown>,
+): boolean {
+  if (!prev) return false;
+  if (prev.cloudHash && prev.cloudHash === sha256Hex(existingRaw)) {
+    return true;
+  }
+  if (!parsedValidObject || !prev.seatValues) return false;
+  const prevSeatEmail = prev.seatValues["agy.onboarding.lastLoginUsername"];
+  if (prevSeatEmail) {
+    return root["agy.onboarding.lastLoginUsername"] === prevSeatEmail;
+  }
+  const entries = Object.entries(prev.seatValues);
+  return entries.length > 0 && entries.every(([k, v]) => root[k] === v);
+}
+
 export function prepareDesktopAppStorage(
   homeDir: string,
   stateDir: string,
@@ -248,12 +267,14 @@ export function prepareDesktopAppStorage(
   let supersededBackup: string | null = null;
 
   let root: Record<string, unknown> = {};
+  let parsedValidObject = false;
   const existingRaw = readOptionalText(storagePath);
   if (existingRaw !== null) {
     try {
       const parsed = JSON.parse(existingRaw);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         root = parsed as Record<string, unknown>;
+        parsedValidObject = true;
       }
     } catch {
       root = {};
@@ -277,9 +298,7 @@ export function prepareDesktopAppStorage(
 
   let nextEntry: ManagedFileEntry;
   if (existingRaw !== null) {
-    const existingHash = sha256Hex(existingRaw);
-    const unchangedFromSeat = Boolean(prev?.cloudHash && prev.cloudHash === existingHash);
-    if (unchangedFromSeat && prev) {
+    if (prev && isAppStorageStillInSeatState(prev, existingRaw, parsedValidObject, root)) {
       nextEntry = { ...prev, seatValues: { ...(prev.seatValues ?? {}), ...updates } };
     } else {
       const snap = writeIsolatedBackup(stateDir, "app_storage.json.bak", existingRaw);

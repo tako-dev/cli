@@ -551,6 +551,117 @@ describe("agy-seat personal backup, fresh-machine isolation & lossless restore",
     expect(afterRestore).toEqual(personalBob);
   });
 
+  test("desktop app_storage.json preserves pre-seat backup across multi-session runtime UI mutations (existing user)", () => {
+    const homeDir = makeTempDir("tako-seat-appstorage-multi-user-");
+    const stateDir = join(homeDir, ".tako", "agy-seat");
+    const storagePath = resolveDesktopAppStoragePath(homeDir, "linux");
+    mkdirSync(join(homeDir, ".config", "Antigravity"), { recursive: true });
+
+    const personalAlice = {
+      autoCheckForUpdates: "true",
+      "agy.onboarding.welcomeModalSeen": "false",
+      "agy.onboarding.lastLoginIsGcpTos": "true",
+      "agy.onboarding.lastLoginUsername": "alice@gmail.com",
+      userTheme: "dark",
+    };
+    writeFileSync(storagePath, JSON.stringify(personalAlice, null, 2) + "\n");
+
+    // Seat Run 1 injects seat identity and backs up alice's pre-seat config
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.mu1", "seat-u7@tako.local");
+    prepareDesktopAppStorage(homeDir, stateDir, "seat-u7@tako.local", true, "linux");
+
+    // Antigravity Desktop adds benign runtime UI keys while still in seat state (no --restore-on-exit)
+    const mutatedDuringRun1 = JSON.parse(readFileSync(storagePath, "utf8")) as Record<string, unknown>;
+    mutatedDuringRun1.windowBounds = { x: 10, y: 20, width: 1280, height: 800 };
+    mutatedDuringRun1.lastFocusTs = 1766400000;
+    writeFileSync(storagePath, JSON.stringify(mutatedDuringRun1, null, 2) + "\n");
+
+    // Seat Run 2 MUST recognize seat state despite runtime UI mutations and preserve alice's original backup
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.mu2", "seat-u8@tako.local");
+    prepareDesktopAppStorage(homeDir, stateDir, "seat-u8@tako.local", true, "linux");
+
+    // Direct restore after Run 2 restores alice's exact pre-seat config with zero seat residue
+    const res1 = restorePersonalOrClearPlaceholder(homeDir, stateDir, { platform: "linux" });
+    expect(res1.restoredAppStorage).toBe(true);
+    const restoredDirect = JSON.parse(readFileSync(storagePath, "utf8")) as Record<string, unknown>;
+    expect(restoredDirect).toEqual(personalAlice);
+
+    // Repeat with another runtime mutation AFTER Seat Run 2 (partial key restore path)
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.mu3", "seat-u7@tako.local");
+    prepareDesktopAppStorage(homeDir, stateDir, "seat-u7@tako.local", true, "linux");
+    const run3Mut = JSON.parse(readFileSync(storagePath, "utf8")) as Record<string, unknown>;
+    run3Mut.windowBounds = { width: 1440, height: 900 };
+    writeFileSync(storagePath, JSON.stringify(run3Mut, null, 2) + "\n");
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.mu4", "seat-u8@tako.local");
+    prepareDesktopAppStorage(homeDir, stateDir, "seat-u8@tako.local", true, "linux");
+    const run4Mut = JSON.parse(readFileSync(storagePath, "utf8")) as Record<string, unknown>;
+    run4Mut.sidebarCollapsed = true;
+    writeFileSync(storagePath, JSON.stringify(run4Mut, null, 2) + "\n");
+
+    const res2 = restorePersonalOrClearPlaceholder(homeDir, stateDir, { platform: "linux" });
+    expect(res2.restoredAppStorage).toBe(true);
+    const restoredMerged = JSON.parse(readFileSync(storagePath, "utf8")) as Record<string, unknown>;
+    expect(restoredMerged["agy.onboarding.lastLoginUsername"]).toBe("alice@gmail.com");
+    expect(restoredMerged.autoCheckForUpdates).toBe("true");
+    expect(restoredMerged["agy.onboarding.welcomeModalSeen"]).toBe("false");
+    expect(restoredMerged["agy.onboarding.lastLoginIsGcpTos"]).toBe("true");
+    expect(restoredMerged["ide-install-wizard-shown"]).toBeUndefined();
+    expect(restoredMerged["jetski.onboarding.cloudResourceDisclosureSeen"]).toBeUndefined();
+    expect(restoredMerged.didAskForNotificationPermission).toBeUndefined();
+    expect(restoredMerged.userTheme).toBe("dark");
+    expect(restoredMerged.sidebarCollapsed).toBe(true);
+  });
+
+  test("desktop app_storage.json cleans all seat keys across multi-session runtime UI mutations (fresh machine)", () => {
+    const homeDir = makeTempDir("tako-seat-appstorage-multi-fresh-");
+    const stateDir = join(homeDir, ".tako", "agy-seat");
+    const storagePath = resolveDesktopAppStoragePath(homeDir, "linux");
+
+    // Case 1: Fresh machine -> Seat Run 1 -> Desktop adds windowBounds -> Seat Run 2 -> restore removes file cleanly
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.mf1", "seat-u7@tako.local");
+    prepareDesktopAppStorage(homeDir, stateDir, "seat-u7@tako.local", true, "linux");
+    const mut1 = JSON.parse(readFileSync(storagePath, "utf8")) as Record<string, unknown>;
+    mut1.windowBounds = { width: 1200, height: 760 };
+    writeFileSync(storagePath, JSON.stringify(mut1, null, 2) + "\n");
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.mf2", "seat-u7@tako.local");
+    prepareDesktopAppStorage(homeDir, stateDir, "seat-u7@tako.local", true, "linux");
+
+    const res1 = restorePersonalOrClearPlaceholder(homeDir, stateDir, { platform: "linux" });
+    expect(res1.restoredAppStorage).toBe(false);
+    expect(res1.clearedAppStorage).toBe(true);
+    expect(existsSync(storagePath)).toBe(false);
+
+    // Case 2: Fresh machine -> Run 1 (empty seat email fallback) -> windowBounds -> Run 2 -> Run 2 adds layout -> restore strips all seat keys
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.mf3", "");
+    prepareDesktopAppStorage(homeDir, stateDir, "", true, "linux");
+    const mut2 = JSON.parse(readFileSync(storagePath, "utf8")) as Record<string, unknown>;
+    mut2.windowBounds = { width: 1024, height: 700 };
+    writeFileSync(storagePath, JSON.stringify(mut2, null, 2) + "\n");
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.mf4", "seat-u9@tako.local");
+    prepareDesktopAppStorage(homeDir, stateDir, "seat-u9@tako.local", true, "linux");
+    const mut3 = JSON.parse(readFileSync(storagePath, "utf8")) as Record<string, unknown>;
+    mut3.panelLayout = "split";
+    writeFileSync(storagePath, JSON.stringify(mut3, null, 2) + "\n");
+
+    const res2 = restorePersonalOrClearPlaceholder(homeDir, stateDir, { platform: "linux" });
+    expect(res2.restoredAppStorage).toBe(false);
+    expect(res2.clearedAppStorage).toBe(true);
+    expect(existsSync(storagePath)).toBe(true);
+    const cleaned = JSON.parse(readFileSync(storagePath, "utf8")) as Record<string, unknown>;
+    expect(cleaned["agy.onboarding.lastLoginUsername"]).toBeUndefined();
+    expect(cleaned.autoCheckForUpdates).toBeUndefined();
+    expect(cleaned["agy.onboarding.welcomeModalSeen"]).toBeUndefined();
+    expect(cleaned["agy.onboarding.lastLoginIsGcpTos"]).toBeUndefined();
+    expect(cleaned["ide-install-wizard-shown"]).toBeUndefined();
+    expect(cleaned["jetski.onboarding.cloudResourceDisclosureSeen"]).toBeUndefined();
+    expect(cleaned.didAskForNotificationPermission).toBeUndefined();
+    expect(cleaned.windowBounds).toEqual({ width: 1024, height: 700 });
+    expect(cleaned.panelLayout).toBe("split");
+  });
+
   test("refuses untraced placeholder restore by default and isolates cross-TAKO_HOME receipts/locks", () => {
     const homeDir = makeTempDir("tako-seat-own-");
     const stateA = join(homeDir, "cfg-a", "agy-seat");
@@ -846,6 +957,8 @@ describe("agy-seat classification, credentials, env stripping, and v1.0.1 gatewa
     let failNextRelease = true;
     let releasedByReceipt = false;
     let switchCount = 0;
+    const autoSwitchTargets = ["pro-backup-01", "pro-after-manual-03"];
+    const switchFromHistory: string[] = [];
 
     const mockGw = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
@@ -876,7 +989,29 @@ describe("agy-seat classification, credentials, env stripping, and v1.0.1 gatewa
         if (req.url === "/api/v1/leases/switch") {
           const parsed = JSON.parse(body || "{}");
           const prevAcc = currentAcc;
-          currentAcc = parsed.account_code && parsed.account_code !== "auto" ? parsed.account_code : "pro-backup-01";
+          if (parsed.from_account_code) {
+            switchFromHistory.push(String(parsed.from_account_code));
+          }
+          // Mirror real agy-seat-gateway: if from_account_code is stale (!== currentAcc), return already_switched
+          if (parsed.account_code === "auto" && parsed.from_account_code && parsed.from_account_code !== currentAcc) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                switched: false,
+                already_switched: true,
+                account_code: currentAcc,
+                remaining_pct: 92,
+                lease: { id: 77, provider: "gemini", account_code: currentAcc, slot_no: 2 },
+                switch_event: null,
+              }),
+            );
+            return;
+          }
+          currentAcc =
+            parsed.account_code && parsed.account_code !== "auto"
+              ? parsed.account_code
+              : (autoSwitchTargets.shift() ?? "pro-fallback-99");
           switchCount++;
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
@@ -1015,7 +1150,26 @@ describe("agy-seat classification, credentials, env stripping, and v1.0.1 gatewa
       expect(manualSwExit).toBe(0);
       expect(JSON.parse(manualSwStdout).account_code).toBe("pro-manual-02");
 
-      // 3. Subsequent request through bridge sees the switched account without restarting bridge
+      // 2b. Immediate switchable 429 from pro-manual-02 with NO intervening 2xx response MUST sync
+      //     currentAccount from X-Tako-Seat-Account and send from_account_code="pro-manual-02" (not stale pro-backup-01)
+      const r429AfterManual = await httpsViaConnectProxy({
+        proxyPort,
+        targetHost: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:streamGenerateContent?trigger429=1",
+        method: "POST",
+        caPem,
+      });
+      expect(r429AfterManual.status).toBe(429);
+
+      const switchedAfterManualEv = await readNextEvent();
+      expect(switchedAfterManualEv.event).toBe("seat_switched");
+      expect(switchedAfterManualEv.source).toBe("client");
+      expect(switchedAfterManualEv.switched).toBe(true);
+      expect(switchedAfterManualEv.from_account_code).toBe("pro-manual-02");
+      expect(switchedAfterManualEv.to_account_code).toBe("pro-after-manual-03");
+      expect(switchFromHistory).toContain("pro-manual-02");
+
+      // 3. Subsequent request through bridge sees the auto-switched account without restarting bridge
       const rAfter = await httpsViaConnectProxy({
         proxyPort,
         targetHost: "daily-cloudcode-pa.googleapis.com",
@@ -1023,7 +1177,7 @@ describe("agy-seat classification, credentials, env stripping, and v1.0.1 gatewa
         caPem,
       });
       expect(rAfter.status).toBe(200);
-      expect(JSON.parse(rAfter.body).account).toBe("pro-manual-02");
+      expect(JSON.parse(rAfter.body).account).toBe("pro-after-manual-03");
 
       // 4. Close bridge stdin -> release fails transiently (502), personal files STILL restored, receipt kept!
       bridgeProc.stdin.end();
@@ -1058,5 +1212,54 @@ describe("agy-seat classification, credentials, env stripping, and v1.0.1 gatewa
     } finally {
       await new Promise<void>((r) => mockGw.close(() => r()));
     }
+  });
+
+  test("restore-personal --forget-lease refuses foreign TAKO_HOME receipt and never reports forgot_lease: true", async () => {
+    const homeDir = makeTempDir("tako-seat-forget-foreign-");
+    const takoHomeA = join(homeDir, "cfg-a");
+    const takoHomeB = join(homeDir, "cfg-b");
+    const stateA = join(takoHomeA, "agy-seat");
+    const stateB = join(takoHomeB, "agy-seat");
+    mkdirSync(takoHomeA, { recursive: true });
+    mkdirSync(takoHomeB, { recursive: true });
+
+    // Config A writes receipt, while live placeholder on disk belongs to Config B (edge case where live hash !== receipt hash)
+    writeSeatReceipt(
+      homeDir,
+      buildSeatReceipt({
+        stateDir: stateA,
+        gatewayUrl: "https://seat.shiroha.tech",
+        leaseToken: "ya29.tako-seat.owner-a-tok",
+        takoToken: "sk-owner-a",
+        clientKind: "agy-cli",
+        deviceFingerprint: "fp-a",
+        leaseId: 91,
+        accountCode: "ultra-3",
+      }),
+    );
+    writePlaceholderTokens(homeDir, stateB, "ya29.tako-seat.owner-b-tok", "b@tako.local");
+
+    const entryPath = join(import.meta.dir, "..", "src", "index.ts");
+    const proc = Bun.spawn(
+      [process.execPath, entryPath, "agy", "seat", "restore-personal", "--forget-lease", "--json"],
+      {
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          USERPROFILE: homeDir,
+          TAKO_HOME: takoHomeB,
+          TAKO_DEV: "1",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const exitCode = await proc.exited;
+    const stdout = await new Response(proc.stdout).text();
+    expect(exitCode).toBe(1);
+    const parsed = JSON.parse(stdout) as { ok: boolean; forgot_lease?: boolean; error?: string };
+    expect(parsed.ok).toBe(false);
+    expect(parsed.forgot_lease).toBeUndefined();
+    expect(readSeatReceipt(homeDir)?.lease_id).toBe(91);
   });
 });

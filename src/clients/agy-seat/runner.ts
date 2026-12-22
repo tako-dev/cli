@@ -122,12 +122,13 @@ export async function runSeatSession(
         return;
       }
 
+      if (hdrAccount && hdrAccount.toLowerCase() !== currentAccount.toLowerCase()) {
+        currentAccount = hdrAccount;
+        syncReceiptAccount(hdrAccount);
+      }
+
       const { event: evName, canSwitch } = classifyUpstreamStatus(ev);
       if (!evName) return;
-
-      if (hdrAccount && hdrSwitched && hdrAccount.toLowerCase() !== currentAccount.toLowerCase()) {
-        currentAccount = hdrAccount;
-      }
       const fromAcc = currentAccount;
 
       if (canSwitch && autoSwitchEnabled) {
