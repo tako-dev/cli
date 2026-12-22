@@ -1,0 +1,200 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { SeatGatewayError } from "./gateway-client";
+
+export type SeatClientKind = "cli" | "hub" | "ide";
+
+export interface ParsedFlags {
+  positional: string[];
+  extraArgs: string[];
+  gatewayUrl?: string;
+  token?: string;
+  binPath?: string;
+  client?: string;
+  account?: string;
+  invite?: string;
+  provider?: string;
+  leaseToken?: string;
+  noAutoSwitch: boolean;
+  forgetLease: boolean;
+  claimUntraced: boolean;
+  json: boolean;
+  restoreOnExit: boolean;
+  releaseOnExit: boolean;
+  help: boolean;
+}
+
+export function normalizeClientKind(raw: string | undefined): SeatClientKind {
+  const v = (raw ?? "cli").trim().toLowerCase();
+  if (v === "hub" || v === "antigravity-hub") return "hub";
+  if (v === "ide" || v === "antigravity-ide") return "ide";
+  return "cli";
+}
+
+export function gatewayClientKind(kind: SeatClientKind): string {
+  switch (kind) {
+    case "hub":
+      return "antigravity-hub";
+    case "ide":
+      return "antigravity-ide";
+    default:
+      return "agy-cli";
+  }
+}
+
+export function normalizeClientOs(platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") return "windows";
+  if (platform === "darwin") return "darwin";
+  return platform;
+}
+
+export function findDesktopAntigravityBinary(
+  homeDir: string,
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env,
+): string | null {
+  const candidates: string[] = [];
+  if (platform === "darwin") {
+    candidates.push(
+      "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+      join(homeDir, "Applications", "Antigravity.app", "Contents", "MacOS", "Antigravity"),
+    );
+  } else if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim() || join(homeDir, "AppData", "Local");
+    candidates.push(
+      join(localAppData, "Programs", "Antigravity", "Antigravity.exe"),
+      join(localAppData, "Antigravity", "Antigravity.exe"),
+    );
+  }
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+export function printSeatHelp(): void {
+  console.log(`Tako Antigravity 云端席位模式（tako agy seat）
+
+用法:
+  tako agy seat [start] [cli|hub|ide] [选项] [-- <客户端参数...>]
+  tako agy --seat [--restore-on-exit] [--release-on-exit] [-- <agy 参数...>]
+  tako agy seat bridge [--client cli|hub|ide] [--json] [--restore-on-exit] [--release-on-exit]
+  tako agy seat carpool [--provider all|gemini|gpt] [--json]
+  tako agy seat switch [account_code|auto] [--invite CODE] [--json]
+  tako agy seat status [--json]
+  tako agy seat release [--lease-token <ya29.tako-seat...>] [--json]
+  tako agy seat inspect-personal [--json]
+  tako agy seat restore-personal [--forget-lease] [--claim-untraced] [--json]
+
+选项:
+  --gateway <URL>      覆盖席位网关地址（默认 https://seat.shiroha.tech）
+  --token <sk-...>     显式指定 Tako API Token（默认自动复用 ~/.tako/config.json）
+  --account <CODE>     可选指定拼车车号（留空自动优选高余量车位）
+  --invite <CODE>      可选私密拼车房邀请码
+  --no-auto-switch     禁用额度见底自动零重启换席
+  --bin <PATH>         覆盖本地 agy / Antigravity 可执行文件路径
+  --restore-on-exit    退出时自动无损恢复原有个人 Google 登录态
+  --release-on-exit    退出时自动归还云端席位
+  --forget-lease       restore-personal 专用：已确认远端租约失效时清除本地归还回执
+  --claim-untraced     restore-personal 专用：确认无其他坐席进程后清理未登记占位
+  --json               输出机器可读 JSON
+
+说明:
+  凭据读取优先级: --token -> TAKO_SEAT_API_KEY -> TAKO_API_KEY -> ~/.tako/config.json`);
+}
+
+export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
+  const out: ParsedFlags = {
+    positional: [],
+    extraArgs: [],
+    noAutoSwitch: false,
+    forgetLease: false,
+    claimUntraced: false,
+    json: false,
+    restoreOnExit: false,
+    releaseOnExit: false,
+    help: false,
+  };
+
+  let inExtra = false;
+  for (let i = 0; i < rawArgs.length; i++) {
+    const a = rawArgs[i]!;
+    if (inExtra) {
+      out.extraArgs.push(a);
+      continue;
+    }
+    if (a === "--") {
+      inExtra = true;
+      continue;
+    }
+    if (a === "-h" || a === "--help" || a === "help") {
+      out.help = true;
+    } else if (a === "--json") {
+      out.json = true;
+    } else if (a === "--restore-on-exit") {
+      out.restoreOnExit = true;
+    } else if (a === "--release-on-exit") {
+      out.releaseOnExit = true;
+    } else if (a === "--no-auto-switch") {
+      out.noAutoSwitch = true;
+    } else if (a === "--forget-lease") {
+      out.forgetLease = true;
+    } else if (a === "--claim-untraced") {
+      out.claimUntraced = true;
+    } else if (a === "--gateway" && i + 1 < rawArgs.length) {
+      out.gatewayUrl = rawArgs[++i];
+    } else if (a === "--token" && i + 1 < rawArgs.length) {
+      out.token = rawArgs[++i];
+    } else if (a === "--bin" && i + 1 < rawArgs.length) {
+      out.binPath = rawArgs[++i];
+    } else if (a === "--client" && i + 1 < rawArgs.length) {
+      out.client = rawArgs[++i];
+    } else if (a === "--account" && i + 1 < rawArgs.length) {
+      out.account = rawArgs[++i];
+    } else if (a === "--invite" && i + 1 < rawArgs.length) {
+      out.invite = rawArgs[++i];
+    } else if (a === "--provider" && i + 1 < rawArgs.length) {
+      out.provider = rawArgs[++i];
+    } else if (a === "--lease-token" && i + 1 < rawArgs.length) {
+      out.leaseToken = rawArgs[++i];
+    } else {
+      out.positional.push(a);
+    }
+  }
+  return out;
+}
+
+export function formatSeatError(err: unknown): string {
+  if (err instanceof SeatGatewayError) {
+    if (err.code === "SEAT_ACCESS_DENIED") {
+      return "当前账号尚未开通云端坐席权限（SEAT_ACCESS_DENIED），请联系管理员加入坐席白名单。";
+    }
+    if (err.code === "SEAT_IN_USE" || err.status === 409) {
+      return "当前账号已在另一终端占用活跃坐席（SEAT_IN_USE），请先在原终端归还后再领席。";
+    }
+    if (err.code === "SEAT_SUBSCRIPTION_REQUIRED" || err.code === "TAKO_SEAT_SUBSCRIPTION_REQUIRED") {
+      return "请先在 Tako 坐席拼车大厅开通坐席套餐后再启动。";
+    }
+    if (err.code === "SEAT_PERMISSION_DENIED") {
+      return "该车位为独享或私密拼车车位，请核对邀请码或选择其他公开车位。";
+    }
+    if (err.code === "QUOTA_EXHAUSTED" || err.code === "TAKO_QUOTA_EXHAUSTED") {
+      return `Tako 余额不足（${err.code}）：请先前往 https://tako.shiroha.tech 充值后再试。`;
+    }
+    if (err.code === "NO_SEAT_AVAILABLE") {
+      return "当前所选云端坐席已满或暂无已验活可用席位（默认单号最多 3 人拼车），请稍后重试或运行 `tako agy seat carpool` 查看实时车位。";
+    }
+    return `席位网关错误 (${err.status} ${err.code}): ${err.message}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function outputError(json: boolean, err: unknown): number {
+  const msg = formatSeatError(err);
+  if (json) {
+    console.log(JSON.stringify({ ok: false, error: msg }));
+  } else {
+    console.error(`✗ ${msg}`);
+  }
+  return 1;
+}
