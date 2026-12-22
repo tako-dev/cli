@@ -777,7 +777,7 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
     }
   });
 
-  it("executes default gpt-image-2.5-sunburst and multi-ref grok-imagine-image-quality against mock HTTP server", async () => {
+  it("executes default gpt-image-2.6-sunburst and multi-ref grok-imagine-image-quality against mock HTTP server", async () => {
     const requests: Array<{ path: string; auth: string | null; contentType: string; json?: Record<string, unknown> }> = [];
     const server = Bun.serve({
       port: 0,
@@ -817,7 +817,7 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
       expect(requests[0]).toMatchObject({
         path: "/v1/images/generations",
         auth: "Bearer cr_openai_key",
-        json: { model: "gpt-image-2.5-sunburst", prompt: "red minimalist logo", size: "1792x1024", response_format: "b64_json" },
+        json: { model: "gpt-image-2.6-sunburst", prompt: "red minimalist logo", size: "1792x1024", response_format: "b64_json" },
       });
 
       const singleEditRes = await executeTakoGenerateImage(
@@ -856,8 +856,8 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
   it("resolves image models: sunburst default, explicit passthrough, models[] dedupe and limits", async () => {
     const { imageModelSlug, resolveImageModels } = await import("../src/mcp/image-tool");
 
-    expect(TAKO_DEFAULT_IMAGE_MODEL).toBe("gpt-image-2.5-sunburst");
-    expect(resolveImageModels({ prompt: "x" })).toEqual({ models: ["gpt-image-2.5-sunburst"] });
+    expect(TAKO_DEFAULT_IMAGE_MODEL).toBe("gpt-image-2.6-sunburst");
+    expect(resolveImageModels({ prompt: "x" })).toEqual({ models: ["gpt-image-2.6-sunburst"] });
     // An explicit user choice is never overridden by the new default.
     expect(resolveImageModels({ model: "gpt-image-2" })).toEqual({ models: ["gpt-image-2"] });
     expect(resolveImageModels({ model: "models/wan2.7-image-pro" })).toEqual({ models: ["wan2.7-image-pro"] });
@@ -865,20 +865,20 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
     expect(
       resolveImageModels({
         model: "ignored",
-        models: ["gpt-image-2.5-sunburst", "nano-banana-2.1", "gpt-image-2.5-sunburst"],
+        models: ["gpt-image-2.6-sunburst", "nano-banana-2.1", "gpt-image-2.6-sunburst"],
       }),
-    ).toEqual({ models: ["gpt-image-2.5-sunburst", "nano-banana-2.1"] });
+    ).toEqual({ models: ["gpt-image-2.6-sunburst", "nano-banana-2.1"] });
     // Empty / whitespace-only models[] falls back to model or the default.
-    expect(resolveImageModels({ models: [] })).toEqual({ models: ["gpt-image-2.5-sunburst"] });
-    expect(resolveImageModels({ models: ["  "], model: "gpt-image-2.5-flare" })).toEqual({
-      models: ["gpt-image-2.5-flare"],
+    expect(resolveImageModels({ models: [] })).toEqual({ models: ["gpt-image-2.6-sunburst"] });
+    expect(resolveImageModels({ models: ["  "], model: "gpt-image-2.6-flare" })).toEqual({
+      models: ["gpt-image-2.6-flare"],
     });
     // At most 4 models; non-string entries are rejected.
     expect(resolveImageModels({ models: ["a", "b", "c", "d", "e"] }).error).toBeDefined();
     expect(resolveImageModels({ models: ["a", "b", "c", "d"] }).models).toHaveLength(4);
     expect(resolveImageModels({ models: [1] }).error).toBeDefined();
 
-    expect(imageModelSlug("gpt-image-2.5-sunburst")).toBe("gpt-image-2.5-sunburst");
+    expect(imageModelSlug("gpt-image-2.6-sunburst")).toBe("gpt-image-2.6-sunburst");
     expect(imageModelSlug("google/nano banana")).toBe("google-nano-banana");
     expect(imageModelSlug("  ")).toBe("model");
   });
@@ -917,7 +917,7 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
       const res = await executeTakoGenerateImage(
         {
           prompt: "compare prompt",
-          models: ["gpt-image-2.5-sunburst", "nano-banana-2.1", "gemini-3.1-flash-image"],
+          models: ["gpt-image-2.6-sunburst", "nano-banana-2.1", "gemini-3.1-flash-image"],
           output_path: "compare.png",
         },
         { env, cwd: outDir },
@@ -931,9 +931,9 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
       const byModel = Object.fromEntries(
         (summary.results as Array<Record<string, unknown>>).map((r) => [r.model, r]),
       );
-      expect(byModel["gpt-image-2.5-sunburst"]).toMatchObject({
+      expect(byModel["gpt-image-2.6-sunburst"]).toMatchObject({
         ok: true,
-        saved_path: join(outDir, "compare-gpt-image-2.5-sunburst.png"),
+        saved_path: join(outDir, "compare-gpt-image-2.6-sunburst.png"),
       });
       expect(byModel["nano-banana-2.1"]).toMatchObject({
         ok: true,
@@ -943,7 +943,7 @@ describe("Feature 2a: Tako MCP tool schemas, credential priority & API executors
       expect(String(byModel["gemini-3.1-flash-image"]!.error)).toContain("500");
 
       // Both successful images survive, with distinct model-suffixed names.
-      expect(Buffer.compare(readFileSync(join(outDir, "compare-gpt-image-2.5-sunburst.png")), PNG_1X1_BYTES)).toBe(0);
+      expect(Buffer.compare(readFileSync(join(outDir, "compare-gpt-image-2.6-sunburst.png")), PNG_1X1_BYTES)).toBe(0);
       expect(Buffer.compare(readFileSync(join(outDir, "compare-nano-banana-2.1.png")), pngAlt)).toBe(0);
       expect(existsSync(join(outDir, "compare.png"))).toBe(false);
       // Both successful images are attached for inline comparison.
