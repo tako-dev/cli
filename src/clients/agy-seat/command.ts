@@ -1,0 +1,356 @@
+import { resolve } from "node:path";
+import {
+  buildDeviceFingerprint,
+  getCarpoolHall,
+  getMySeat,
+  releaseSeat,
+  releaseSeatByReceipt,
+  resolveSeatCredentials,
+  resolveSeatStateDir,
+  switchSeat,
+  verifySwitchReceipt,
+} from "./gateway-client";
+import {
+  acquireSeatLock,
+  clearSeatReceipt,
+  ForeignSeatOwnerError,
+  PendingSeatReceiptError,
+  readSeatReceipt,
+  readSwitchProof,
+  writeSeatReceipt,
+} from "./session";
+import {
+  inspectPersonalGoogleAuth,
+  isPlaceholderOwnedByStateDir,
+  readLivePlaceholderTokens,
+  restorePersonalOrClearPlaceholder,
+  sha256Hex,
+  UntracedSeatPlaceholderError,
+} from "./tokens";
+import {
+  formatSeatError,
+  outputError,
+  parseSeatArgs,
+  printSeatHelp,
+} from "./cli-args";
+import { runSeatSession } from "./runner";
+
+export { findDesktopAntigravityBinary, formatSeatError, type SeatClientKind } from "./cli-args";
+
+const KNOWN_SUBCOMMANDS = new Set([
+  "start",
+  "bridge",
+  "carpool",
+  "hall",
+  "switch",
+  "status",
+  "release",
+  "inspect-personal",
+  "restore-personal",
+  "help",
+  "-h",
+  "--help",
+]);
+
+export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
+  const first = rawArgs[0]?.toLowerCase();
+  let sub = "start";
+  let rest = rawArgs;
+  if (first && KNOWN_SUBCOMMANDS.has(first)) {
+    sub = first === "-h" || first === "--help" ? "help" : first;
+    rest = rawArgs.slice(1);
+  }
+
+  const flags = parseSeatArgs(rest);
+  if (sub === "help" || flags.help) {
+    printSeatHelp();
+    return 0;
+  }
+
+  if (sub === "inspect-personal") {
+    const { homeDir, stateDir } = resolveSeatStateDir();
+    const info = inspectPersonalGoogleAuth(homeDir, stateDir);
+    if (flags.json) {
+      console.log(JSON.stringify(info));
+    } else {
+      console.log(`个人 CLI 登录态: ${info.hasLivePersonalCliToken ? "存在" : "无"}`);
+      console.log(`个人 Hub 登录态: ${info.hasLivePersonalHubToken ? "存在" : "无"}`);
+      console.log(`当前占位席位态: ${info.hasLivePlaceholder ? "活跃" : "无"}`);
+      console.log(
+        `安全备份: ${info.hasBackupCliToken || info.hasBackupHubToken ? `已备份 (${info.backupDir})` : "无"}`,
+      );
+    }
+    return 0;
+  }
+
+  if (sub === "restore-personal") {
+    const { homeDir, stateDir } = resolveSeatStateDir();
+    let lock: ReturnType<typeof acquireSeatLock> | null = null;
+    try {
+      lock = acquireSeatLock(homeDir);
+      const receipt = readSeatReceipt(homeDir);
+      const owner = sha256Hex(resolve(stateDir));
+      if (receipt && receipt.owner !== owner) {
+        const live = readLivePlaceholderTokens(homeDir);
+        if (live.hashes.length === 0 || live.hashes[0] === receipt.token_hash) {
+          throw new ForeignSeatOwnerError();
+        }
+      }
+      const res = restorePersonalOrClearPlaceholder(homeDir, stateDir, {
+        claimUntraced: flags.claimUntraced,
+      });
+      if (flags.forgetLease && (!receipt || receipt.owner === owner)) {
+        clearSeatReceipt(homeDir);
+      }
+      if (flags.json) {
+        console.log(JSON.stringify({ ok: true, ...res, forgot_lease: flags.forgetLease }));
+      } else if (res.restoredCli || res.restoredHub || res.restoredAppStorage) {
+        console.log("✓ 已无损恢复原有个人 Google 登录态与桌面配置。");
+      } else if (res.clearedPlaceholders > 0 || res.clearedCloudInstallationIds > 0 || res.clearedAppStorage) {
+        console.log(`✓ 已清理 ${res.clearedPlaceholders} 个云端席位占位凭证及相关残余配置。`);
+      } else if (flags.forgetLease) {
+        console.log("✓ 已清除本机未归还坐席回执。");
+      } else {
+        console.log("未检测到个人备份或占位凭证，无需恢复。");
+      }
+      return 0;
+    } catch (err) {
+      return outputError(flags.json, err);
+    } finally {
+      lock?.release();
+    }
+  }
+
+  const creds = resolveSeatCredentials({ token: flags.token, gatewayUrl: flags.gatewayUrl });
+
+  if (sub === "carpool" || sub === "hall") {
+    try {
+      const hall = await getCarpoolHall(creds.gatewayUrl, creds.token || undefined);
+      const provFilter = (flags.provider ?? "all").trim().toLowerCase();
+      if (flags.json) {
+        console.log(JSON.stringify({ ok: true, gateway_url: creds.gatewayUrl, ...hall }));
+        return 0;
+      }
+      console.log(`=== Tako 云端拼车坐席大厅 (${creds.gatewayUrl}) ===`);
+      if (hall.authenticated && hall.user) {
+        console.log(`当前用户: ${hall.user.username} (#${hall.user.user_id}) | 余额: ¥${hall.user.remain_cny.toFixed(2)}`);
+      }
+      const vehicles = (hall.vehicles ?? []).filter(
+        (v) => provFilter === "all" || v.provider.toLowerCase() === provFilter,
+      );
+      if (vehicles.length === 0) {
+        console.log("当前暂无匹配车辆。");
+      } else {
+        for (const v of vehicles) {
+          const mark = v.is_current_lease ? "*" : " ";
+          const quotaText = v.quota_known ? `${v.remaining_quota_pct.toFixed(0)}%` : "未知/待核验";
+          console.log(
+            ` ${mark} ${v.account_code.padEnd(20)} | ${v.provider.toUpperCase().padEnd(6)} | ${v.tier_label.padEnd(24)} | 余量:${quotaText} | 空余 ${v.available_seats}/${v.max_seats} 席 | ¥${v.seat_price_cny}/席`,
+          );
+        }
+      }
+      return 0;
+    } catch (err) {
+      return outputError(flags.json, err);
+    }
+  }
+
+  if (!creds.token && !(sub === "release" && flags.leaseToken)) {
+    const msg = "未找到 Tako 登录凭证：请先运行 `tako` 登录，或通过 TAKO_API_KEY / --token 指定。";
+    return outputError(flags.json, new Error(msg));
+  }
+
+  if (sub === "status") {
+    try {
+      const status = await getMySeat(creds.gatewayUrl, creds.token, "gemini");
+      if (flags.json) {
+        console.log(
+          JSON.stringify({
+            ok: true,
+            gateway_url: creds.gatewayUrl,
+            token_source: creds.tokenSource,
+            ...status,
+          }),
+        );
+      } else {
+        console.log(`席位网关: ${creds.gatewayUrl} (凭据来源: ${creds.tokenSource})`);
+        if (status.tako_user) {
+          const usd =
+            status.tako_user.available_usd ??
+            Number((status.tako_user.effective_remain_quota / 500_000).toFixed(4));
+          console.log(`Tako 账号: ${status.tako_user.username} (#${status.tako_user.user_id}) · 余额 $${usd}`);
+        }
+        if (status.active && status.lease) {
+          console.log(
+            `活跃席位: #${status.lease.id} (${status.lease.account_code ?? `account#${status.lease.account_id}`}, 槽位 #${status.lease.slot_no}, 客户端 ${status.lease.client_kind}, 过期 ${status.lease.expires_at})`,
+          );
+        } else {
+          console.log("活跃席位: 无（执行 `tako agy seat` 即可按需分配）");
+        }
+      }
+      return 0;
+    } catch (err) {
+      return outputError(flags.json, err);
+    }
+  }
+
+  if (sub === "switch") {
+    const targetCode = (flags.positional[0] ?? flags.account ?? "auto").trim() || "auto";
+    try {
+      const proof = readSwitchProof({
+        homeDir: creds.homeDir,
+        stateDir: creds.stateDir,
+        gatewayUrl: creds.gatewayUrl,
+        takoToken: creds.token,
+      });
+      const resp = await switchSeat(creds.gatewayUrl, creds.token, {
+        provider: "gemini",
+        account_code: targetCode,
+        client_kind: proof.clientKind,
+        device_fingerprint: proof.deviceFingerprint || buildDeviceFingerprint(creds.homeDir),
+        lease_token: proof.leaseToken,
+        from_account_code: proof.accountCode,
+        invite_code: flags.invite?.trim() || undefined,
+      });
+      const verified = verifySwitchReceipt(resp, {
+        provider: "gemini",
+        expectedLeaseId: proof.leaseId,
+        fromAccountCode: proof.accountCode,
+        requireActualSwitch: false,
+      });
+      const existingReceipt = readSeatReceipt(creds.homeDir);
+      if (existingReceipt) {
+        writeSeatReceipt(creds.homeDir, { ...existingReceipt, account_code: verified.accountCode });
+      }
+      if (flags.json) {
+        console.log(JSON.stringify(resp));
+      } else {
+        console.log(
+          `✓ 零重启切席成功！当前车号=${verified.accountCode} (槽位 #${resp.lease.slot_no}) — 正在运行的客户端无需重启。`,
+        );
+      }
+      return 0;
+    } catch (err) {
+      return outputError(flags.json, err);
+    }
+  }
+
+  if (sub === "release") {
+    if (flags.leaseToken) {
+      try {
+        const res = await releaseSeat(creds.gatewayUrl, creds.token, {
+          leaseToken: flags.leaseToken,
+          provider: "gemini",
+        });
+        if (res.ok && res.released) {
+          try {
+            const receipt = readSeatReceipt(creds.homeDir);
+            if (receipt && receipt.token_hash === sha256Hex(flags.leaseToken)) {
+              clearSeatReceipt(creds.homeDir);
+            }
+          } catch {
+            // ignore non-owned receipt
+          }
+        }
+        if (flags.json) {
+          console.log(JSON.stringify(res));
+        } else if (res.released) {
+          console.log("✓ 已释放指定云端席位。");
+        } else {
+          console.log("当前无匹配活跃云端席位。");
+        }
+        return 0;
+      } catch (err) {
+        return outputError(flags.json, err);
+      }
+    }
+
+    let lock: ReturnType<typeof acquireSeatLock> | null = null;
+    try {
+      lock = acquireSeatLock(creds.homeDir);
+      const owner = sha256Hex(resolve(creds.stateDir));
+      const gatewayHash = sha256Hex(creds.gatewayUrl);
+      const identityHash = creds.token ? sha256Hex(creds.token) : "";
+      const receipt = readSeatReceipt(creds.homeDir);
+      const live = readLivePlaceholderTokens(creds.homeDir);
+
+      if (live.hasMismatch) {
+        throw new ForeignSeatOwnerError();
+      }
+
+      let res: { ok: boolean; released: boolean };
+      if (receipt) {
+        if (receipt.owner !== owner) {
+          throw new ForeignSeatOwnerError();
+        }
+        if (receipt.gateway !== gatewayHash) {
+          throw new Error("坐席网关不匹配，请使用领席时的网关地址执行归还。");
+        }
+        if (receipt.identity && (!identityHash || receipt.identity !== identityHash)) {
+          throw new PendingSeatReceiptError();
+        }
+        if (live.tokens.length > 0) {
+          if (live.hashes[0] !== receipt.token_hash) {
+            throw new ForeignSeatOwnerError();
+          }
+          res = await releaseSeat(creds.gatewayUrl, creds.token, {
+            leaseToken: live.tokens[0]!,
+            provider: "gemini",
+          });
+        } else {
+          res = await releaseSeatByReceipt(creds.gatewayUrl, creds.token, {
+            provider: "gemini",
+            device_fingerprint: receipt.device_fingerprint || buildDeviceFingerprint(creds.homeDir),
+            expected_token_hash: receipt.token_hash,
+          });
+        }
+        if (!res.ok || !res.released) {
+          throw new Error(
+            "网关未确认归还原租约（可能已过期或由其他终端持有），请先运行 `tako agy seat status` 核对；若确认已无活跃席位，可执行 `tako agy seat restore-personal --forget-lease` 还原本地登录态。",
+          );
+        }
+        let restoreErr: unknown = null;
+        try {
+          restorePersonalOrClearPlaceholder(creds.homeDir, creds.stateDir);
+        } catch (err) {
+          restoreErr = err;
+        }
+        clearSeatReceipt(creds.homeDir);
+        if (restoreErr) {
+          throw new Error(`云端坐席已归还，但本地个人登录恢复失败，请执行 restore-personal: ${formatSeatError(restoreErr)}`);
+        }
+      } else if (live.tokens.length > 0) {
+        if (!isPlaceholderOwnedByStateDir(creds.homeDir, creds.stateDir)) {
+          throw new UntracedSeatPlaceholderError();
+        }
+        res = await releaseSeat(creds.gatewayUrl, creds.token, {
+          leaseToken: live.tokens[0]!,
+          provider: "gemini",
+        });
+        if (!res.ok || !res.released) {
+          throw new Error(
+            "网关未确认归还当前占位租约（可能已过期），请先运行 `tako agy seat status` 核对；若确认已无活跃席位，可执行 `tako agy seat restore-personal` 清理本地占位。",
+          );
+        }
+        restorePersonalOrClearPlaceholder(creds.homeDir, creds.stateDir);
+      } else {
+        throw new Error(
+          "此终端没有可核验的本地坐席回执或占位凭证，未归还坐席；请在原持席终端执行归还，或通过 `--lease-token` 显式指定。",
+        );
+      }
+
+      if (flags.json) {
+        console.log(JSON.stringify(res));
+      } else {
+        console.log("✓ 已释放当前云端席位并还原本地登录态。");
+      }
+      return 0;
+    } catch (err) {
+      return outputError(flags.json, err);
+    } finally {
+      lock?.release();
+    }
+  }
+
+  return runSeatSession(sub === "bridge" ? "bridge" : "start", flags, creds);
+}

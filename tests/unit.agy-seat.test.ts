@@ -1,0 +1,1062 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import http from "node:http";
+import net from "node:net";
+import tls from "node:tls";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AddressInfo } from "node:net";
+import {
+  PLACEHOLDER_REFRESH_TOKEN,
+  ForeignSeatOwnerError,
+  PendingSeatReceiptError,
+  SeatLocalCA,
+  UntracedSeatPlaceholderError,
+  acquireSeat,
+  acquireSeatLock,
+  applyCloudInstallationId,
+  buildSeatChildEnv,
+  buildSeatReceipt,
+  classifyUpstreamStatus,
+  clearSeatReceipt,
+  formatSeatError,
+  getCarpoolHall,
+  getMySeat,
+  inspectPersonalGoogleAuth,
+  isPlaceholderTokenContent,
+  prepareDesktopAppStorage,
+  readSeatReceipt,
+  readSwitchProof,
+  releaseSeat,
+  releaseSeatByReceipt,
+  resolveDesktopAppStoragePath,
+  resolveSeatCredentials,
+  restorePersonalOrClearPlaceholder,
+  SeatGatewayError,
+  startSeatLocalBridge,
+  switchSeat,
+  validateSessionContinuity,
+  verifySwitchReceipt,
+  writePlaceholderTokens,
+  writeSeatReceipt,
+  type BridgeStatusEvent,
+} from "../src/clients/agy-seat";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop()!;
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+async function httpsViaConnectProxy(opts: {
+  proxyPort: number;
+  targetHost: string;
+  path: string;
+  method?: string;
+  caPem: string;
+  headers?: Record<string, string>;
+  body?: string;
+}): Promise<{ status: number; body: string; headers: Record<string, string> }> {
+  return new Promise((resolve, reject) => {
+    const raw = net.connect(opts.proxyPort, "127.0.0.1", () => {
+      raw.write(`CONNECT ${opts.targetHost}:443 HTTP/1.1\r\nHost: ${opts.targetHost}:443\r\n\r\n`);
+    });
+    raw.on("error", reject);
+
+    let connectBuf = Buffer.alloc(0);
+    const onConnectData = (chunk: Buffer) => {
+      connectBuf = Buffer.concat([connectBuf, chunk]);
+      const idx = connectBuf.indexOf("\r\n\r\n");
+      if (idx === -1) return;
+      raw.off("data", onConnectData);
+      const head = connectBuf.subarray(0, idx).toString("utf8");
+      if (!head.includes("200")) {
+        raw.destroy();
+        reject(new Error(`CONNECT failed: ${head}`));
+        return;
+      }
+      const leftover = connectBuf.subarray(idx + 4);
+      if (leftover.length > 0) raw.unshift(leftover);
+
+      const tlsSock = tls.connect({
+        socket: raw,
+        servername: opts.targetHost,
+        ca: opts.caPem,
+        rejectUnauthorized: true,
+      });
+      tlsSock.on("error", reject);
+      tlsSock.once("secureConnect", () => {
+        const method = opts.method || "GET";
+        const bodyBuf = opts.body ? Buffer.from(opts.body, "utf8") : null;
+        const hdrLines = [`Host: ${opts.targetHost}`, "Connection: close"];
+        for (const [k, v] of Object.entries(opts.headers || {})) {
+          hdrLines.push(`${k}: ${v}`);
+        }
+        if (bodyBuf) {
+          hdrLines.push(`Content-Length: ${bodyBuf.length}`);
+        }
+        tlsSock.write(`${method} ${opts.path} HTTP/1.1\r\n${hdrLines.join("\r\n")}\r\n\r\n`);
+        if (bodyBuf) tlsSock.write(bodyBuf);
+      });
+
+      const chunks: Buffer[] = [];
+      tlsSock.on("data", (c) => chunks.push(Buffer.from(c)));
+      tlsSock.on("end", () => {
+        const respRaw = Buffer.concat(chunks).toString("utf8");
+        const sep = respRaw.indexOf("\r\n\r\n");
+        if (sep === -1) {
+          reject(new Error(`Invalid HTTP response: ${respRaw}`));
+          return;
+        }
+        const rawHdrLines = respRaw.slice(0, sep).split("\r\n");
+        const statusLine = rawHdrLines[0] || "";
+        const status = Number(statusLine.split(" ")[1] || 0);
+        const respHeaders: Record<string, string> = {};
+        for (const line of rawHdrLines.slice(1)) {
+          const colon = line.indexOf(":");
+          if (colon > 0) {
+            respHeaders[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+          }
+        }
+        let body = respRaw.slice(sep + 4);
+        if ((respHeaders["transfer-encoding"] || "").toLowerCase().includes("chunked")) {
+          let decoded = "";
+          let pos = 0;
+          while (pos < body.length) {
+            const crlf = body.indexOf("\r\n", pos);
+            if (crlf === -1) break;
+            const size = parseInt(body.slice(pos, crlf).trim(), 16);
+            if (!size) break;
+            decoded += body.slice(crlf + 2, crlf + 2 + size);
+            pos = crlf + 2 + size + 2;
+          }
+          body = decoded;
+        }
+        resolve({ status, body, headers: respHeaders });
+      });
+    };
+    raw.on("data", onConnectData);
+  });
+}
+
+describe("agy-seat Local CA + MITM Bridge", () => {
+  test("reloaded persisted CA preserves SKI/AKI match and completes strict TLS handshake through bridge", async () => {
+    const dir = makeTempDir("tako-seat-ca-reload-");
+    const caDir = join(dir, "ca");
+
+    // Run 1: create fresh CA on disk
+    const ca1 = SeatLocalCA.loadOrCreate(caDir);
+    expect(existsSync(ca1.certPath)).toBe(true);
+    expect(existsSync(ca1.keyPath)).toBe(true);
+
+    // Run 2: reload persisted CA from disk (must derive SKI from SPKI, not whole cert DER!)
+    const ca2 = SeatLocalCA.loadOrCreate(caDir);
+    expect(ca2.certPem).toBe(ca1.certPem);
+
+    const leaf = ca2.issueLeaf("daily-cloudcode-pa.googleapis.com");
+    expect(leaf.certPem).toContain("BEGIN CERTIFICATE");
+    expect(ca2.issueLeaf("daily-cloudcode-pa.googleapis.com")).toBe(leaf);
+
+    // Verify with openssl when available on host
+    const leafPath = join(dir, "leaf.crt");
+    writeFileSync(leafPath, leaf.certPem);
+    const opensslCheck = spawnSync("openssl", ["verify", "-CAfile", ca2.certPath, leafPath], {
+      encoding: "utf8",
+    });
+    if (!opensslCheck.error) {
+      expect(opensslCheck.status).toBe(0);
+      expect(`${opensslCheck.stdout}${opensslCheck.stderr}`).toContain("OK");
+    }
+
+    // End-to-end strict TLS handshake through startSeatLocalBridge using the RELOADED CA
+    const mockGateway = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ reloaded_ca_ok: true }));
+    });
+    await new Promise<void>((r) => mockGateway.listen(0, "127.0.0.1", r));
+    const gwPort = (mockGateway.address() as AddressInfo).port;
+    const bridge = await startSeatLocalBridge({
+      gatewayUrl: `http://127.0.0.1:${gwPort}`,
+      leaseToken: "ya29.tako-seat.reload-test",
+      ca: ca2,
+    });
+    try {
+      const resp = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:loadCodeAssist",
+        caPem: ca2.certPem,
+      });
+      expect(resp.status).toBe(200);
+      expect(JSON.parse(resp.body).reloaded_ca_ok).toBe(true);
+    } finally {
+      await bridge.close();
+      await new Promise<void>((r) => mockGateway.close(() => r()));
+    }
+  });
+
+  test("forwards Google hosts, strips x-goog-api-key/key=, narrows OAuth refresh to POST /token, redacts status paths, and enforces privacy/telemetry/stub hosts", async () => {
+    const dir = makeTempDir("tako-seat-bridge-");
+    const ca = SeatLocalCA.loadOrCreate(join(dir, "ca"));
+
+    const seen: Array<{ method: string; url: string; auth: string; apiKey: string | undefined; body: string }> = [];
+    const mockGateway = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        seen.push({
+          method: req.method || "GET",
+          url: req.url || "",
+          auth: String(req.headers.authorization || ""),
+          apiKey: req.headers["x-goog-api-key"] as string | undefined,
+          body,
+        });
+
+        if ((req.url || "").includes("/oauth2/v3/tokeninfo")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ email: "seat@example.com", expires_in: 3599 }));
+          return;
+        }
+        if ((req.url || "").includes("/proxy/oauth2.googleapis.com/token") && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ access_token: "ya29.tako-seat.active", seen_body: body }));
+          return;
+        }
+        if ((req.url || "").includes("/proxy/oauth2.googleapis.com/tokeninfo")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ method: req.method, body_len: body.length }));
+          return;
+        }
+        if ((req.url || "").includes("exhausted")) {
+          res.writeHead(403, {
+            "Content-Type": "application/json",
+            "X-Tako-Seat-Error-Code": "TAKO_QUOTA_EXHAUSTED",
+          });
+          res.end(JSON.stringify({ error: { code: 403, message: "TAKO_QUOTA_EXHAUSTED" } }));
+          return;
+        }
+        if ((req.url || "").includes("switch429")) {
+          res.writeHead(429, {
+            "Content-Type": "application/json",
+            "X-Tako-Seat-Account": "ultra-3",
+            "X-Tako-Seat-Switchable": "true",
+            "X-Tako-Seat-Error-Code": "UPSTREAM_QUOTA_EXHAUSTED",
+          });
+          res.end(JSON.stringify({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "quota limit" } }));
+          return;
+        }
+        if ((req.url || "").includes("migrated200")) {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "X-Tako-Seat-Account": "pro-02",
+            "X-Tako-Seat-Switched": "true",
+          });
+          res.write('data: {"response":{"text":"OK"}}\n\n');
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write('data: {"response":{"text":"OK"}}\n\n');
+        res.end();
+      });
+    });
+
+    await new Promise<void>((r) => mockGateway.listen(0, "127.0.0.1", r));
+    const gwPort = (mockGateway.address() as AddressInfo).port;
+
+    const statusEvents: BridgeStatusEvent[] = [];
+    const leaseTokenWithSpecials = "ya29.tako-seat.tok+a=b&c";
+    const bridge = await startSeatLocalBridge({
+      gatewayUrl: `http://127.0.0.1:${gwPort}`,
+      leaseToken: leaseTokenWithSpecials,
+      ca,
+      onStatus: (ev) => statusEvents.push(ev),
+    });
+
+    try {
+      // 1. Rewrites access_token with encodeURIComponent and strips x-goog-api-key + ?key=
+      const r1 = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "www.googleapis.com",
+        path: "/oauth2/v3/tokeninfo?access_token=ya29.personal&key=AIzaPersonalSecret&alt=json",
+        caPem: ca.certPem,
+        headers: {
+          Authorization: "Bearer ya29.personal",
+          "x-goog-api-key": "AIzaHeaderSecret",
+        },
+      });
+      expect(r1.status).toBe(200);
+      expect(seen[0]!.url).toContain(`access_token=${encodeURIComponent(leaseTokenWithSpecials)}`);
+      expect(seen[0]!.url).not.toContain("AIzaPersonalSecret");
+      expect(seen[0]!.url).toContain("alt=json");
+      expect(seen[0]!.apiKey).toBeUndefined();
+      expect(seen[0]!.auth).toBe(`Bearer ${leaseTokenWithSpecials}`);
+
+      // 2. oauth2 POST /token synthesizes URL-encoded refresh body; GET /tokeninfo does NOT synthesize POST body
+      const rOauthPost = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "oauth2.googleapis.com",
+        path: "/token",
+        method: "POST",
+        caPem: ca.certPem,
+        body: "grant_type=refresh_token&refresh_token=personal-rt",
+      });
+      expect(rOauthPost.status).toBe(200);
+      expect(JSON.parse(rOauthPost.body).seen_body).toBe(
+        `grant_type=refresh_token&refresh_token=${encodeURIComponent(leaseTokenWithSpecials)}`,
+      );
+
+      const rOauthGet = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "oauth2.googleapis.com",
+        path: "/tokeninfo?access_token=stale",
+        method: "GET",
+        caPem: ca.certPem,
+      });
+      expect(rOauthGet.status).toBe(200);
+      expect(JSON.parse(rOauthGet.body)).toEqual({ method: "GET", body_len: 0 });
+
+      // 3. 403 fires status hook with query string redacted (never leaks access_token)
+      const r3 = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:streamGenerateContent?exhausted=1&access_token=secret",
+        method: "POST",
+        caPem: ca.certPem,
+      });
+      expect(r3.status).toBe(403);
+      expect(statusEvents[0]!.statusCode).toBe(403);
+      expect(statusEvents[0]!.path).toBe("/v1internal:streamGenerateContent");
+      expect(statusEvents[0]!.headers["x-tako-seat-error-code"]).toBe("TAKO_QUOTA_EXHAUSTED");
+
+      // 4. 429 captures body + X-Tako-Seat-Switchable header for auto-switch
+      const r429 = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:streamGenerateContent?switch429=1",
+        method: "POST",
+        caPem: ca.certPem,
+      });
+      expect(r429.status).toBe(429);
+      const ev429 = statusEvents[1]!;
+      expect(ev429.statusCode).toBe(429);
+      expect(ev429.headers["x-tako-seat-switchable"]).toBe("true");
+      expect(ev429.body).toContain("RESOURCE_EXHAUSTED");
+      expect(classifyUpstreamStatus(ev429)).toEqual({ event: "quota_exhausted", canSwitch: true });
+
+      // 5. 200 streaming response with X-Tako-Seat-Switched emits gateway migration event without buffering
+      const rMig = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:streamGenerateContent?migrated200=1",
+        method: "POST",
+        caPem: ca.certPem,
+      });
+      expect(rMig.status).toBe(200);
+      expect(rMig.body).toContain('"text":"OK"');
+      expect(statusEvents[2]!.headers["x-tako-seat-account"]).toBe("pro-02");
+      expect(statusEvents[2]!.headers["x-tako-seat-switched"]).toBe("true");
+
+      // 6. Stub / Telemetry / Privacy / Auto-update hosts handled locally without hitting gateway
+      const gatewayCountBefore = seen.length;
+      const rStub = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "lh3.googleusercontent.com",
+        path: "/a/avatar-photo",
+        caPem: ca.certPem,
+      });
+      expect(rStub.status).toBe(204);
+
+      const rTel = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "play.googleapis.com",
+        path: "/log",
+        method: "POST",
+        caPem: ca.certPem,
+        body: "{}",
+      });
+      expect(rTel.status).toBe(200);
+      expect(rTel.body).toBe("{}");
+
+      const rPriv = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "drive.googleapis.com",
+        path: "/drive/v3/files",
+        caPem: ca.certPem,
+      });
+      expect(rPriv.status).toBe(403);
+      expect(rPriv.body).toContain("TAKO_SEAT_CLOUD_ISOLATED");
+
+      const rUpd = await httpsViaConnectProxy({
+        proxyPort: bridge.port,
+        targetHost: "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
+        path: "/manifest/latest-mac.yml",
+        caPem: ca.certPem,
+      });
+      expect(rUpd.status).toBe(403);
+      expect(rUpd.body).toContain("TAKO_SEAT_AUTO_UPDATE_DISABLED");
+      expect(seen.length).toBe(gatewayCountBefore);
+    } finally {
+      await bridge.close();
+      await new Promise<void>((r) => mockGateway.close(() => r()));
+    }
+  });
+});
+
+describe("agy-seat personal backup, fresh-machine isolation & lossless restore", () => {
+  test("backs up personal login, preserves newer personal re-login between seat runs, and restores losslessly", () => {
+    const homeDir = makeTempDir("tako-seat-home-");
+    const stateDir = join(homeDir, ".tako", "agy-seat");
+
+    const cliDir = join(homeDir, ".gemini", "antigravity-cli");
+    mkdirSync(cliDir, { recursive: true });
+    const loginA = JSON.stringify({
+      token: { access_token: "ya29.real-login-A", refresh_token: "1//04real-rt-A" },
+      id_token_email: "alice@gmail.com",
+    });
+    const loginB = JSON.stringify({
+      token: { access_token: "ya29.real-login-B", refresh_token: "1//04real-rt-B" },
+      id_token_email: "bob@gmail.com",
+    });
+
+    writeFileSync(join(cliDir, "antigravity-oauth-token"), loginA);
+    writeFileSync(join(cliDir, "installation_id"), "personal-install-id-123");
+
+    const before = inspectPersonalGoogleAuth(homeDir, stateDir);
+    expect(before.hasLivePersonalCliToken).toBe(true);
+    expect(before.hasLivePlaceholder).toBe(false);
+
+    // Seat run 1 backs up login A
+    const w1 = writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.lease1", "corp@tako");
+    expect(w1.personalBackedUp).toBe(true);
+    applyCloudInstallationId(homeDir, stateDir, "cloud-install-id-999");
+
+    // Re-writing another lease while placeholder is live MUST NOT overwrite backup A
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.lease1b", "corp@tako");
+
+    // User manually re-logs in personally as login B between seat runs!
+    writeFileSync(join(cliDir, "antigravity-oauth-token"), loginB);
+
+    // Seat run 2 sees real personal login B -> MUST snapshot B (never discard B!)
+    const w2 = writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.lease2", "corp2@tako");
+    expect(w2.personalBackedUp).toBe(true);
+    // Superseded session backup for login A should be pruned once B is safely committed
+    const manifestRaw = JSON.parse(readFileSync(join(stateDir, "backup", "gemini-session-manifest.json"), "utf8"));
+    const activeBakPath = join(stateDir, "backup", manifestRaw.files.cli_token.backupRelPath);
+    expect(readFileSync(activeBakPath, "utf8")).toBe(loginB);
+
+    const liveCli = JSON.parse(readFileSync(w2.cliTokenPath, "utf8"));
+    expect(liveCli.token.access_token).toBe("ya29.tako-seat.lease2");
+    expect(liveCli.token.refresh_token).toBe(PLACEHOLDER_REFRESH_TOKEN);
+    expect(isPlaceholderTokenContent(readFileSync(w2.hubTokenPath, "utf8"))).toBe(true);
+
+    // Restore MUST bring back newer login B (NOT stale login A!)
+    const restored = restorePersonalOrClearPlaceholder(homeDir, stateDir);
+    expect(restored.restoredCli).toBe(true);
+    expect(restored.restoredInstallationId).toBe(true);
+    expect(restored.clearedPlaceholders).toBe(1);
+    expect(readFileSync(w2.cliTokenPath, "utf8")).toBe(loginB);
+    expect(existsSync(w2.hubTokenPath)).toBe(false);
+    expect(readFileSync(join(cliDir, "installation_id"), "utf8")).toBe("personal-install-id-123");
+    // Fresh hub installation_id and fresh settings.json must be cleaned up with zero residue
+    expect(existsSync(join(homeDir, ".gemini", "antigravity", "installation_id"))).toBe(false);
+    expect(existsSync(join(cliDir, "settings.json"))).toBe(false);
+    expect(existsSync(join(homeDir, ".gemini", "antigravity", "settings.json"))).toBe(false);
+  });
+
+  test("fresh machine leaves zero cloud installation_id, settings.json, or app_storage.json residue after restore", () => {
+    const homeDir = makeTempDir("tako-seat-fresh-");
+    const stateDir = join(homeDir, ".tako", "agy-seat");
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.fresh1", "seat-u7@tako");
+    applyCloudInstallationId(homeDir, stateDir, "cloud-pool-install-id-999");
+    prepareDesktopAppStorage(homeDir, stateDir, "seat-u7@tako", true);
+
+    const storagePath = resolveDesktopAppStoragePath(homeDir);
+    expect(existsSync(storagePath)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(statSync(storagePath).mode & 0o777).toBe(0o600);
+    }
+
+    const res = restorePersonalOrClearPlaceholder(homeDir, stateDir);
+    expect(res.clearedPlaceholders).toBe(2);
+    expect(res.clearedCloudInstallationIds).toBe(2);
+    expect(res.clearedCloudSettings).toBe(2);
+    expect(res.clearedAppStorage).toBe(true);
+
+    expect(existsSync(join(homeDir, ".gemini", "antigravity-cli", "installation_id"))).toBe(false);
+    expect(existsSync(join(homeDir, ".gemini", "antigravity", "installation_id"))).toBe(false);
+    expect(existsSync(join(homeDir, ".gemini", "antigravity-cli", "settings.json"))).toBe(false);
+    expect(existsSync(join(homeDir, ".gemini", "antigravity", "settings.json"))).toBe(false);
+    expect(existsSync(storagePath)).toBe(false);
+  });
+
+  test("desktop app_storage.json restores all pre-seat keys losslessly and tracks newer personal re-login", () => {
+    const homeDir = makeTempDir("tako-seat-appstorage-");
+    const stateDir = join(homeDir, ".tako", "agy-seat");
+    const storagePath = resolveDesktopAppStoragePath(homeDir, "linux");
+    mkdirSync(join(homeDir, ".config", "Antigravity"), { recursive: true });
+
+    const personalAlice = {
+      autoCheckForUpdates: "true",
+      "agy.onboarding.welcomeModalSeen": "false",
+      "agy.onboarding.lastLoginIsGcpTos": "true",
+      "agy.onboarding.lastLoginUsername": "alice@gmail.com",
+      userTheme: "dark",
+    };
+    writeFileSync(storagePath, JSON.stringify(personalAlice, null, 2) + "\n");
+
+    // Seat run 1 mutates app_storage.json
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.s1", "seat@tako");
+    prepareDesktopAppStorage(homeDir, stateDir, "seat@tako", true, "linux");
+    const duringSeat = JSON.parse(readFileSync(storagePath, "utf8"));
+    expect(duringSeat.autoCheckForUpdates).toBe("false");
+    expect(duringSeat["agy.onboarding.welcomeModalSeen"]).toBe("true");
+    expect(duringSeat["agy.onboarding.lastLoginUsername"]).toBe("seat@tako");
+
+    // User personally switches desktop login to bob@gmail.com between seat runs
+    const personalBob = {
+      ...personalAlice,
+      "agy.onboarding.lastLoginUsername": "bob@gmail.com",
+    };
+    writeFileSync(storagePath, JSON.stringify(personalBob, null, 2) + "\n");
+
+    // Seat run 2 snapshots bob's app_storage.json
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.s2", "seat@tako");
+    prepareDesktopAppStorage(homeDir, stateDir, "seat@tako", true, "linux");
+
+    // Restore brings back bob's exact settings (autoCheckForUpdates=true, welcomeModalSeen=false, lastLoginIsGcpTos=true, bob)
+    const res = restorePersonalOrClearPlaceholder(homeDir, stateDir, { platform: "linux" });
+    expect(res.restoredAppStorage).toBe(true);
+    const afterRestore = JSON.parse(readFileSync(storagePath, "utf8"));
+    expect(afterRestore).toEqual(personalBob);
+  });
+
+  test("refuses untraced placeholder restore by default and isolates cross-TAKO_HOME receipts/locks", () => {
+    const homeDir = makeTempDir("tako-seat-own-");
+    const stateA = join(homeDir, "cfg-a", "agy-seat");
+    const stateB = join(homeDir, "cfg-b", "agy-seat");
+
+    // Config A writes placeholder + receipt
+    writePlaceholderTokens(homeDir, stateA, "ya29.tako-seat.ownedA", "a@tako");
+    writeSeatReceipt(
+      homeDir,
+      buildSeatReceipt({
+        stateDir: stateA,
+        gatewayUrl: "https://seat.shiroha.tech",
+        leaseToken: "ya29.tako-seat.ownedA",
+        takoToken: "sk-user-a",
+        clientKind: "agy-cli",
+        deviceFingerprint: "fp-a",
+        leaseId: 42,
+        accountCode: "ultra-3",
+      }),
+    );
+
+    // Config B MUST be refused by restorePersonalOrClearPlaceholder (untraced) & continuity check (foreign owner)
+    expect(() => restorePersonalOrClearPlaceholder(homeDir, stateB)).toThrow(UntracedSeatPlaceholderError);
+    expect(() =>
+      validateSessionContinuity({
+        homeDir,
+        stateDir: stateB,
+        gatewayUrl: "https://seat.shiroha.tech",
+        takoToken: "sk-user-b",
+      }),
+    ).toThrow(ForeignSeatOwnerError);
+
+    // Same config with different Tako token MUST be blocked by PendingSeatReceiptError
+    expect(() =>
+      validateSessionContinuity({
+        homeDir,
+        stateDir: stateA,
+        gatewayUrl: "https://seat.shiroha.tech",
+        takoToken: "sk-different-user",
+      }),
+    ).toThrow(PendingSeatReceiptError);
+
+    // Config A's switch proof succeeds without needing exclusive lock
+    const proof = readSwitchProof({
+      homeDir,
+      stateDir: stateA,
+      gatewayUrl: "https://seat.shiroha.tech",
+      takoToken: "sk-user-a",
+    });
+    expect(proof.leaseToken).toBe("ya29.tako-seat.ownedA");
+    expect(proof.clientKind).toBe("agy-cli");
+    expect(proof.leaseId).toBe(42);
+
+    // Exclusive lock blocks second concurrent acquisition, then releases cleanly
+    const lock = acquireSeatLock(homeDir);
+    expect(() => acquireSeatLock(homeDir)).toThrow();
+    lock.release();
+    const lock2 = acquireSeatLock(homeDir);
+    lock2.release();
+
+    // --claim-untraced clears untraced live placeholders cleanly without crashing
+    clearSeatReceipt(homeDir);
+    const claimed = restorePersonalOrClearPlaceholder(homeDir, stateB, { claimUntraced: true });
+    expect(claimed.clearedPlaceholders).toBe(2);
+    expect(readSeatReceipt(homeDir)).toBeNull();
+  });
+});
+
+describe("agy-seat classification, credentials, env stripping, and v1.0.1 gateway client", () => {
+  test("classifyUpstreamStatus distinguishes switchable 429 quota exhaustion from protective gateway throttles & 403 codes", () => {
+    expect(
+      classifyUpstreamStatus({ host: "daily-cloudcode-pa.googleapis.com", path: "/x", statusCode: 401, headers: {} }),
+    ).toEqual({ event: "reauth_required", canSwitch: false });
+
+    expect(
+      classifyUpstreamStatus({
+        host: "daily-cloudcode-pa.googleapis.com",
+        path: "/x",
+        statusCode: 403,
+        headers: { "x-tako-seat-error-code": "SEAT_ACCESS_DENIED" },
+      }),
+    ).toEqual({ event: "access_denied", canSwitch: false });
+
+    expect(
+      classifyUpstreamStatus({
+        host: "daily-cloudcode-pa.googleapis.com",
+        path: "/x",
+        statusCode: 429,
+        headers: { "x-tako-seat-switchable": "false", "x-tako-seat-error-code": "TAKO_CARPOOL_FAIR_SHARE_CAP" },
+      }),
+    ).toEqual({ event: "rate_limited", canSwitch: false });
+
+    expect(
+      classifyUpstreamStatus({
+        host: "daily-cloudcode-pa.googleapis.com",
+        path: "/x",
+        statusCode: 429,
+        headers: { "x-tako-seat-switched": "true" },
+      }),
+    ).toEqual({ event: "quota_exhausted", canSwitch: false });
+
+    expect(
+      classifyUpstreamStatus({
+        host: "daily-cloudcode-pa.googleapis.com",
+        path: "/x",
+        statusCode: 429,
+        headers: {},
+        body: JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "Quota exceeded" } }),
+      }),
+    ).toEqual({ event: "quota_exhausted", canSwitch: true });
+
+    expect(
+      classifyUpstreamStatus({
+        host: "daily-cloudcode-pa.googleapis.com",
+        path: "/x",
+        statusCode: 429,
+        headers: {},
+        body: JSON.stringify({ error: { type: "tako_seat_error", message: "TAKO_EMPLOYEE_LOOP_COOLDOWN" } }),
+      }),
+    ).toEqual({ event: "rate_limited", canSwitch: false });
+  });
+
+  test("resolves Tako credentials, strips conflicting & raw Tako keys from child env, and formats v1.0.1 errors", () => {
+    const dir = makeTempDir("tako-seat-cfg-");
+    const takoHome = join(dir, ".tako");
+    mkdirSync(takoHome, { recursive: true });
+    writeFileSync(
+      join(takoHome, "config.json"),
+      JSON.stringify({
+        apiKey: "sk-main-key",
+        agySeatGatewayUrl: "https://custom-seat.example.com/",
+      }),
+    );
+
+    const c1 = resolveSeatCredentials({ env: { HOME: dir, TAKO_HOME: takoHome } });
+    expect(c1.token).toBe("sk-main-key");
+    expect(c1.gatewayUrl).toBe("https://custom-seat.example.com");
+
+    const { env } = buildSeatChildEnv(
+      {
+        PATH: "/usr/bin",
+        AGY_LLM_GATEWAY_URL: "http://127.0.0.1:18419",
+        GOOGLE_GEMINI_BASE_URL: "https://tako.shiroha.tech",
+        GEMINI_API_KEY: "old-key",
+        TAKO_API_KEY: "sk-should-not-leak",
+        TAKO_SEAT_API_KEY: "sk-seat-should-not-leak",
+      },
+      "http://127.0.0.1:54321",
+      "/tmp/ca.crt",
+    );
+    expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:54321");
+    expect(env.AGY_LLM_GATEWAY_URL).toBeUndefined();
+    expect(env.TAKO_API_KEY).toBeUndefined();
+    expect(env.TAKO_SEAT_API_KEY).toBeUndefined();
+
+    expect(formatSeatError(new SeatGatewayError(403, "SEAT_ACCESS_DENIED", "denied"))).toContain("白名单");
+    expect(formatSeatError(new SeatGatewayError(409, "SEAT_IN_USE", "busy"))).toContain("另一终端");
+  });
+
+  test("gateway client covers acquire, carpool hall, status, verified switch, release, and release-receipt", async () => {
+    let lastReleaseBody = "";
+    let lastReceiptBody = "";
+    const mockSrv = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        if (req.url === "/api/v1/carpool/hall") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ access_policy: "hybrid", authenticated: false, plans: [], vehicles: [] }));
+          return;
+        }
+        if (req.url === "/api/v1/leases/acquire") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              lease_id: 9,
+              provider: "gemini",
+              lease_token: "ya29.tako-seat.abc",
+              account_code: "ultra-3",
+              account_email: "seat-u7@tako.local",
+              max_seats: 3,
+              auto_switch: true,
+              slot_no: 1,
+              expires_at: "2026-12-22T20:00:00Z",
+              remain_quota: 500000,
+              remain_cny: 1.0,
+              reused_existing: false,
+            }),
+          );
+          return;
+        }
+        if (req.url?.startsWith("/api/v1/leases/me")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ active: true, lease: { id: 9, slot_no: 1, account_code: "ultra-3" } }));
+          return;
+        }
+        if (req.url === "/api/v1/leases/switch") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              switched: true,
+              already_switched: false,
+              account_code: "pro-02",
+              remaining_pct: 95,
+              lease: { id: 9, provider: "gemini", account_code: "pro-02", slot_no: 2 },
+              switch_event: { lease_id: 9, from_account_code: "ultra-3", to_account_code: "pro-02", to_slot_no: 2 },
+            }),
+          );
+          return;
+        }
+        if (req.url === "/api/v1/leases/release") {
+          lastReleaseBody = body;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, released: true }));
+          return;
+        }
+        if (req.url === "/api/v1/leases/release-receipt") {
+          lastReceiptBody = body;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, released: true }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const port = (mockSrv.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const hall = await getCarpoolHall(base);
+      expect(hall.access_policy).toBe("hybrid");
+
+      const acq = await acquireSeat(base, "sk-test", {
+        client_kind: "agy-cli",
+        client_os: "darwin",
+        device_fingerprint: "fp-1",
+      });
+      expect(acq.lease_id).toBe(9);
+
+      const st = await getMySeat(base, "sk-test", "gemini");
+      expect(st.active).toBe(true);
+
+      const sw = await switchSeat(base, "sk-test", {
+        provider: "gemini",
+        account_code: "auto",
+        client_kind: "agy-cli",
+        device_fingerprint: "fp-1",
+        lease_token: acq.lease_token,
+        from_account_code: "ultra-3",
+      });
+      const verified = verifySwitchReceipt(sw, {
+        provider: "gemini",
+        expectedLeaseId: 9,
+        fromAccountCode: "ultra-3",
+        requireActualSwitch: true,
+      });
+      expect(verified).toEqual({ accountCode: "pro-02", switched: true, alreadySwitched: false });
+
+      const rel = await releaseSeat(base, "sk-test", acq.lease_token);
+      expect(rel.released).toBe(true);
+      expect(JSON.parse(lastReleaseBody).lease_token).toBe("ya29.tako-seat.abc");
+
+      const relReceipt = await releaseSeatByReceipt(base, "sk-test", {
+        provider: "gemini",
+        device_fingerprint: "fp-1",
+        expected_token_hash: "a".repeat(64),
+      });
+      expect(relReceipt.released).toBe(true);
+      expect(JSON.parse(lastReceiptBody).expected_token_hash).toBe("a".repeat(64));
+    } finally {
+      await new Promise<void>((r) => mockSrv.close(() => r()));
+    }
+  });
+
+  test("blackbox CLI E2E: bridge auto-switches on 429, manual switch works concurrently, release-receipt recovers failed exit release", async () => {
+    const homeDir = makeTempDir("tako-seat-e2e-home-");
+    const takoHome = join(homeDir, ".tako");
+    const cliDir = join(homeDir, ".gemini", "antigravity-cli");
+    mkdirSync(takoHome, { recursive: true });
+    mkdirSync(cliDir, { recursive: true });
+
+    const personalTok = JSON.stringify({
+      token: { access_token: "ya29.personal-e2e", refresh_token: "1//04personal-e2e" },
+      id_token_email: "owner@gmail.com",
+    });
+    writeFileSync(join(cliDir, "antigravity-oauth-token"), personalTok);
+    writeFileSync(join(cliDir, "installation_id"), "personal-e2e-iid");
+
+    let currentAcc = "ultra-3";
+    let failNextRelease = true;
+    let releasedByReceipt = false;
+    let switchCount = 0;
+
+    const mockGw = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        if (req.url === "/api/v1/leases/acquire") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              lease_id: 77,
+              provider: "gemini",
+              lease_token: "ya29.tako-seat.e2e-lease-77",
+              account_code: currentAcc,
+              account_email: "seat-u7@tako.local",
+              installation_id: "cloud-e2e-iid",
+              max_seats: 3,
+              auto_switch: true,
+              slot_no: 1,
+              expires_at: "2026-12-23T00:00:00Z",
+              remain_quota: 1_500_000,
+              remain_cny: 1.0,
+              reused_existing: false,
+            }),
+          );
+          return;
+        }
+        if (req.url === "/api/v1/leases/switch") {
+          const parsed = JSON.parse(body || "{}");
+          const prevAcc = currentAcc;
+          currentAcc = parsed.account_code && parsed.account_code !== "auto" ? parsed.account_code : "pro-backup-01";
+          switchCount++;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              switched: true,
+              already_switched: false,
+              account_code: currentAcc,
+              remaining_pct: 92,
+              lease: { id: 77, provider: "gemini", account_code: currentAcc, slot_no: 2 },
+              switch_event: { lease_id: 77, from_account_code: prevAcc, to_account_code: currentAcc, to_slot_no: 2 },
+            }),
+          );
+          return;
+        }
+        if (req.url?.startsWith("/proxy/daily-cloudcode-pa.googleapis.com/")) {
+          if (req.url.includes("trigger429")) {
+            res.writeHead(429, {
+              "Content-Type": "application/json",
+              "X-Tako-Seat-Account": currentAcc,
+              "X-Tako-Seat-Switchable": "true",
+              "X-Tako-Seat-Error-Code": "UPSTREAM_QUOTA_EXHAUSTED",
+            });
+            res.end(JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: "quota reached" } }));
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "X-Tako-Seat-Account": currentAcc,
+          });
+          res.end(JSON.stringify({ ok: true, account: currentAcc }));
+          return;
+        }
+        if (req.url === "/api/v1/leases/release") {
+          if (failNextRelease) {
+            failNextRelease = false;
+            res.writeHead(502, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "transient gateway timeout" }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, released: true }));
+          return;
+        }
+        if (req.url === "/api/v1/leases/release-receipt") {
+          const parsed = JSON.parse(body || "{}");
+          if (parsed.provider === "gemini" && typeof parsed.expected_token_hash === "string" && parsed.expected_token_hash.length === 64) {
+            releasedByReceipt = true;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, released: true }));
+            return;
+          }
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "bad receipt" }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((r) => mockGw.listen(0, "127.0.0.1", r));
+    const gwPort = (mockGw.address() as AddressInfo).port;
+    const gwUrl = `http://127.0.0.1:${gwPort}`;
+    const entryPath = join(import.meta.dir, "..", "src", "index.ts");
+    const childEnv = {
+      ...process.env,
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      TAKO_HOME: takoHome,
+      TAKO_API_KEY: "sk-e2e-admin",
+      TAKO_SEAT_GATEWAY_URL: gwUrl,
+      TAKO_DEV: "1",
+    };
+
+    try {
+      const bridgeProc = Bun.spawn(
+        [process.execPath, entryPath, "agy", "seat", "bridge", "--client", "cli", "--json", "--release-on-exit", "--restore-on-exit"],
+        {
+          env: childEnv,
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+
+      const reader = bridgeProc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      const readNextEvent = async (): Promise<Record<string, unknown>> => {
+        while (true) {
+          const nl = buf.indexOf("\n");
+          if (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line.startsWith("{")) return JSON.parse(line);
+            continue;
+          }
+          const { value, done } = await reader.read();
+          if (done) throw new Error("bridge stdout closed early");
+          buf += decoder.decode(value, { stream: true });
+        }
+      };
+
+      const ready = await readNextEvent();
+      expect(ready.event).toBe("ready");
+      expect(ready.account_code).toBe("ultra-3");
+      expect(ready.auto_switch).toBe(true);
+      const proxyPort = Number(new URL(String(ready.proxy_url)).port);
+      const caPem = readFileSync(String(ready.ca_cert_path), "utf8");
+
+      // 1. Trigger switchable 429 through local bridge -> automatic zero-restart switch fires!
+      const r429 = await httpsViaConnectProxy({
+        proxyPort,
+        targetHost: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:streamGenerateContent?trigger429=1",
+        method: "POST",
+        caPem,
+      });
+      expect(r429.status).toBe(429);
+
+      const switchedEv = await readNextEvent();
+      expect(switchedEv.event).toBe("seat_switched");
+      expect(switchedEv.source).toBe("client");
+      expect(switchedEv.from_account_code).toBe("ultra-3");
+      expect(switchedEv.to_account_code).toBe("pro-backup-01");
+      expect(switchCount).toBe(1);
+
+      // 2. Manual `tako agy seat switch pro-manual-02 --json` works concurrently while bridge holds lock
+      const manualSwProc = Bun.spawn(
+        [process.execPath, entryPath, "agy", "seat", "switch", "pro-manual-02", "--json"],
+        { env: childEnv, stdout: "pipe", stderr: "pipe" },
+      );
+      const manualSwExit = await manualSwProc.exited;
+      const manualSwStdout = await new Response(manualSwProc.stdout).text();
+      expect(manualSwExit).toBe(0);
+      expect(JSON.parse(manualSwStdout).account_code).toBe("pro-manual-02");
+
+      // 3. Subsequent request through bridge sees the switched account without restarting bridge
+      const rAfter = await httpsViaConnectProxy({
+        proxyPort,
+        targetHost: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:loadCodeAssist",
+        caPem,
+      });
+      expect(rAfter.status).toBe(200);
+      expect(JSON.parse(rAfter.body).account).toBe("pro-manual-02");
+
+      // 4. Close bridge stdin -> release fails transiently (502), personal files STILL restored, receipt kept!
+      bridgeProc.stdin.end();
+      await bridgeProc.exited;
+      const stderrText = await new Response(bridgeProc.stderr).text();
+      expect(stderrText).toContain("自动归还席位失败");
+      expect(readFileSync(join(cliDir, "antigravity-oauth-token"), "utf8")).toBe(personalTok);
+      expect(readFileSync(join(cliDir, "installation_id"), "utf8")).toBe("personal-e2e-iid");
+      expect(readSeatReceipt(homeDir)).not.toBeNull();
+
+      // 5. Retry `tako agy seat release --json` -> uses /api/v1/leases/release-receipt and clears receipt!
+      const retryRelProc = Bun.spawn(
+        [process.execPath, entryPath, "agy", "seat", "release", "--json"],
+        { env: childEnv, stdout: "pipe", stderr: "pipe" },
+      );
+      const retryRelExit = await retryRelProc.exited;
+      const retryRelStdout = await new Response(retryRelProc.stdout).text();
+      expect(retryRelExit).toBe(0);
+      expect(JSON.parse(retryRelStdout)).toEqual({ ok: true, released: true });
+      expect(releasedByReceipt).toBe(true);
+      expect(readSeatReceipt(homeDir)).toBeNull();
+
+      // 6. Calling `tako agy seat release --json` again with no local receipt/placeholder refuses blind release
+      const blindRelProc = Bun.spawn(
+        [process.execPath, entryPath, "agy", "seat", "release", "--json"],
+        { env: childEnv, stdout: "pipe", stderr: "pipe" },
+      );
+      const blindRelExit = await blindRelProc.exited;
+      const blindRelStdout = await new Response(blindRelProc.stdout).text();
+      expect(blindRelExit).toBe(1);
+      expect(JSON.parse(blindRelStdout).ok).toBe(false);
+    } finally {
+      await new Promise<void>((r) => mockGw.close(() => r()));
+    }
+  });
+});
