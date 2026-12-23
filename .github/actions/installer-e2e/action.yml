@@ -1,22 +1,39 @@
 name: Installer e2e
-description: Set up bun, install deps, and run the installer e2e driver for one client.
+description: Set up bun, install deps (unless skipped), and run the installer e2e driver for one client.
 
 inputs:
   client:
     description: Client id to install (codex, pi, pi-web)
     required: false
     default: codex
+  skip-setup:
+    description: Skip setup-cli when the caller already installed bun and CLI deps on the same runner
+    required: false
+    default: "false"
 
 runs:
   using: composite
   steps:
-    - uses: ./.github/actions/setup-cli
-      with:
-        tako-home: ${{ runner.temp }}/tako-e2e
+    - if: ${{ inputs.skip-setup != 'true' }}
+      uses: ./.github/actions/setup-cli
 
-    - name: Run installer e2e
+    - name: Prepare isolated TAKO_HOME (${{ inputs.client }})
       shell: bash
       env:
-        TAKO_HOME: ${{ runner.temp }}/tako-e2e
+        TAKO_HOME: ${{ runner.temp }}/tako-e2e-${{ inputs.client }}
+      run: |
+        rm -rf "$TAKO_HOME"
+        mkdir -p "$TAKO_HOME/bun/bin"
+        BUN_PATH="$(which bun)"
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          cp "$BUN_PATH" "$TAKO_HOME/bun/bin/bun.exe"
+        else
+          ln -sf "$BUN_PATH" "$TAKO_HOME/bun/bin/bun"
+        fi
+
+    - name: Run installer e2e (${{ inputs.client }})
+      shell: bash
+      env:
+        TAKO_HOME: ${{ runner.temp }}/tako-e2e-${{ inputs.client }}
         TAKO_E2E_CLIENT: ${{ inputs.client }}
       run: bun tests/e2e/installer-driver.ts
