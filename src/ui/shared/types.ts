@@ -38,11 +38,20 @@ export type LauncherResult =
   | { type: "providers"; clientId?: string; rekeyProviderId?: string }
   | { type: "client-versions"; clientId?: string }
   | { type: "provider-login"; tool: "claude" | "codex" }
+  | { type: "seats"; projectPath?: string }
+  | {
+      type: "seat-launch";
+      client: "cli" | "hub";
+      accountCode?: string;
+      projectPath?: string;
+      restoreOnExit: boolean;
+    }
   | { type: "exit" };
 
 export type OptionRow =
   | { kind: "flag"; opt: LaunchOption }
   | { kind: "group"; group: string; title: string }
+  | { kind: "seat-mode"; title: string }
   | { kind: "provider"; title: string };
 
 export interface LauncherLoadResult {
