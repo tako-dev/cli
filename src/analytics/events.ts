@@ -1,7 +1,7 @@
 /**
  * Analytics Event Definitions
  *
- * Type-safe event definitions for PostHog tracking.
+ * Type-safe event definitions for Tako Telemetry (https://telemetry.lven.asia).
  */
 
 /**
@@ -11,6 +11,9 @@ export type TakoEvent =
   // Lifecycle
   | "cli_started"
   | "cli_updated"
+  | "cli_update_verify_failed"
+  | "cli_update_loop_blocked"
+  | "cli_update_failed"
 
   // Authentication
   | "api_key_validated"
@@ -20,6 +23,11 @@ export type TakoEvent =
   | "client_installed"
   | "client_updated"
   | "client_launched"
+
+  // Cloud seats
+  | "seat_claimed"
+  | "seat_released"
+  | "seat_switched"
 
   // Remote mode
   | "remote_mode_enabled"
@@ -42,6 +50,23 @@ export interface EventProperties {
   cli_updated: {
     from_version: string;
     to_version: string;
+  };
+
+  cli_update_verify_failed: {
+    from_version: string;
+    to_version: string;
+    actual_version?: string;
+  };
+
+  cli_update_loop_blocked: {
+    from_version: string;
+    to_version: string;
+  };
+
+  cli_update_failed: {
+    from_version: string;
+    to_version: string;
+    reason?: string;
   };
 
   api_key_validated: {
@@ -70,6 +95,19 @@ export interface EventProperties {
     client_version?: string;
     project_hash?: string;
     is_recent_project: boolean;
+  };
+
+  seat_claimed: {
+    mode?: string;
+    vehicle_id?: string;
+  };
+
+  seat_released: {
+    mode?: string;
+  };
+
+  seat_switched: {
+    mode?: string;
   };
 
   remote_mode_enabled: {

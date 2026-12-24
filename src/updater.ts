@@ -3,7 +3,7 @@ import { log, createSpinner } from "./logger";
 import { getNpmRegistry, MIRRORS } from "./region";
 import { TAKO_BUN_BIN, TAKO_BUN_CACHE_DIR, TAKO_CLI_DIR, TAKO_DIR } from "./config";
 import { t } from "./i18n";
-import { track } from "./analytics";
+import { track, shutdown as shutdownAnalytics, reportCliUpdateFailure } from "./analytics";
 import { streamBunInstall } from "./bun-progress";
 import {
   buildWindowsCmdWrapper,
@@ -320,8 +320,10 @@ export async function performUpdate(
     }
 
     if (result.exitCode !== 0) {
+      const reason = summarizeInstallError(result.output);
+      reportCliUpdateFailure("failed", { fromVersion: currentVersion, toVersion: latestVersion, reason });
       s.stop();
-      log.warn(`更新失败: ${summarizeInstallError(result.output)}`);
+      log.warn(`更新失败: ${reason}`);
       return false;
     }
 
@@ -337,13 +339,10 @@ export async function performUpdate(
     });
 
     if (!verification.ok) {
+      const actual = verification.binaryVersion ?? verification.diskVersion ?? currentVersion;
+      reportCliUpdateFailure("verify_failed", { fromVersion: currentVersion, toVersion: latestVersion, actualVersion: actual });
       s.stop();
-      log.warn(
-        t("updater.updateVerifyFailed", {
-          expected: latestVersion,
-          actual: verification.binaryVersion ?? verification.diskVersion ?? currentVersion,
-        }),
-      );
+      log.warn(t("updater.updateVerifyFailed", { expected: latestVersion, actual }));
       return false;
     }
 
@@ -475,6 +474,7 @@ export async function checkAndUpdate(opts?: CheckAndUpdateOptions): Promise<void
           lastFailedVersion: targetVersion,
           lastFailedAt: now,
         });
+        reportCliUpdateFailure("loop_blocked", { fromVersion: currentVersion, toVersion: targetVersion });
         log.warn(t("updater.updateLoopBreaker", { version: targetVersion, current: currentVersion }));
         return;
       }
@@ -510,6 +510,7 @@ export async function checkAndUpdate(opts?: CheckAndUpdateOptions): Promise<void
           lastAttemptedAt: doneAt,
         });
         log.info(t("updater.pleaseRestart"));
+        await shutdownAnalytics();
         (opts?.exitImpl ?? process.exit)(0);
       } else {
         writeUpdateCheckCache({
@@ -576,6 +577,7 @@ export async function runUpdateCommand(): Promise<void> {
     console.error(
       `  cd ~/.tako/cli && ~/.tako/bun/bin/bun add tako-cli@${result.latestVersion} --exact --no-cache --registry=https://registry.npmjs.org`,
     );
+    await shutdownAnalytics();
     process.exit(1);
   }
 }
