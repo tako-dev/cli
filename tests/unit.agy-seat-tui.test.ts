@@ -69,15 +69,15 @@ describe("agy-seat TUI minimal mode switch & whitelist access", () => {
       vehicles: [],
       my_summary: {
         gemini: {
-          provider: "gemini",
           total_seats: 12,
-          monthly_device_limit: 5,
+          active_subscriptions: 1,
+          monthly_devices_limit: 5,
           monthly_devices_used: 2,
           has_active_lease: true,
-          auto_switch: true,
-          window_5h_pct: 90,
-          window_7d_pct: 82,
-          quota_known: true,
+          auto_switch_enabled: true,
+          usable_5h_pct: 90,
+          usable_7d_pct: 82,
+          has_bound_pool: false,
         },
       },
     };
@@ -113,15 +113,15 @@ describe("agy-seat TUI minimal mode switch & whitelist access", () => {
       vehicles: [],
       my_summary: {
         gemini: {
-          provider: "gemini",
           total_seats: 0,
-          monthly_device_limit: 0,
+          active_subscriptions: 0,
+          monthly_devices_limit: 0,
           monthly_devices_used: 0,
           has_active_lease: false,
-          auto_switch: true,
-          window_5h_pct: 0,
-          window_7d_pct: 0,
-          quota_known: false,
+          auto_switch_enabled: true,
+          usable_5h_pct: -1,
+          usable_7d_pct: -1,
+          has_bound_pool: false,
         },
       },
     };

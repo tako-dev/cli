@@ -153,26 +153,25 @@ export interface SeatAccessResponse {
 
 export interface PoolSummary {
   provider: string;
-  available_seats: number;
-  total_public_seats: number;
-  min_purchase_seats: number;
-  max_purchasable_seats: number;
   unit_price_cny: number;
-  max_devices_per_account: number;
-  rolling_window_days: number;
+  min_purchase_seats: number;
+  seats_per_account: number;
+  max_devices_per_account_30d: number;
+  purchasable: boolean;
+  max_purchasable_seats: number;
+  terms?: string[];
 }
 
 export interface MySeatSummary {
-  provider: string;
   total_seats: number;
-  monthly_device_limit: number;
+  active_subscriptions: number;
   monthly_devices_used: number;
+  monthly_devices_limit: number;
+  usable_5h_pct: number;
+  usable_7d_pct: number;
   has_active_lease: boolean;
-  auto_switch: boolean;
-  window_5h_pct: number;
-  window_7d_pct: number;
-  quota_known: boolean;
-  next_expires_at?: string;
+  auto_switch_enabled: boolean;
+  has_bound_pool: boolean;
 }
 
 export interface CarpoolHallResponse {
