@@ -634,8 +634,23 @@ describe("6. OPSEC hygiene, MCP JSON-RPC error handling, MeshBus cycles/paginati
     expect(chainLoop.ok).toBe(false);
     expect(chainLoop.error).toContain("Circular mesh call chain");
 
-    // Incremental pagination: limit=2 must walk turns 0..4 with zero skipped turns
-    const p1 = await bus.readSession({ sessionId: uuid, sinceTurn: 0, limit: 2 });
+    // Default initial read (sinceTurn=0) returns ONLY the latest tail window to avoid replaying ancient history
+    const tail = await bus.readSession({ sessionId: uuid, sinceTurn: 0, limit: 2 });
+    expect(tail.ok).toBe(true);
+    expect(tail.turns.map((t) => t.turn)).toEqual([3, 4]);
+    expect(tail.nextTurn).toBe(5);
+    expect(tail.hasMore).toBe(false);
+    expect(tail.hasOlder).toBe(true);
+
+    // Subsequent incremental poll after tail read returns 0 turns with zero replay storm
+    const idlePoll = await bus.readSession({ sessionId: uuid, sinceTurn: tail.nextTurn, limit: 2 });
+    expect(idlePoll.ok).toBe(true);
+    expect(idlePoll.turns).toEqual([]);
+    expect(idlePoll.nextTurn).toBe(5);
+    expect(idlePoll.hasMore).toBe(false);
+
+    // Explicit fromStart=true + incremental pagination walks turns 0..4 with zero skipped turns
+    const p1 = await bus.readSession({ sessionId: uuid, sinceTurn: 0, limit: 2, fromStart: true });
     expect(p1.ok).toBe(true);
     expect(p1.turns.map((t) => t.turn)).toEqual([0, 1]);
     expect(p1.nextTurn).toBe(2);
@@ -650,6 +665,136 @@ describe("6. OPSEC hygiene, MCP JSON-RPC error handling, MeshBus cycles/paginati
     expect(p3.turns.map((t) => t.turn)).toEqual([4]);
     expect(p3.nextTurn).toBe(5);
     expect(p3.hasMore).toBe(false);
+  });
+
+  it("keeps ordinals strictly stable and non-drifting on >2.5MB oversized AGY transcripts as new turns append", async () => {
+    const dir = makeTmpDir("mesh-bus-large-agy-");
+    const dbFile = join(dir, "sessions.db");
+    const convId = "cccccccc-2222-4333-8444-dddddddddddd";
+    const logsDir = join(dir, "brain", convId, ".system_generated", "logs");
+    mkdirSync(logsDir, { recursive: true });
+    const transcriptPath = join(logsDir, "transcript.jsonl");
+
+    // Generate >2.7MB AGY transcript (> MAX_SOURCE_TEXT 2.5MB) with monotonically increasing step_index
+    const pad = "x".repeat(4000);
+    const records: string[] = [];
+    let step = 0;
+    records.push(
+      JSON.stringify({
+        step_index: step++,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-12-22T00:00:00Z",
+        content: `Active Workspaces:\n- ${dir}\n<USER_REQUEST>Ancient first turn from 2 days ago</USER_REQUEST>`,
+      }),
+    );
+    for (let i = 0; i < 680; i++) {
+      records.push(
+        JSON.stringify({
+          step_index: step++,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          created_at: new Date(1700000000000 + i * 1000).toISOString(),
+          content: `Historical step ${i} ${pad}`,
+        }),
+      );
+    }
+    const baseText = `${records.join("\n")}\n`;
+    expect(Buffer.byteLength(baseText)).toBeGreaterThan(2_600_000);
+    writeFileSync(transcriptPath, baseText, "utf8");
+
+    const db = new SessionDatabase(dbFile);
+    await indexSessionCandidates(
+      db,
+      [{ source: "agy", path: transcriptPath, size: Buffer.byteLength(baseText), mtimeMs: Date.now() }],
+      SESSION_PARSERS,
+    );
+    db.close();
+
+    const bus = new MeshBus({
+      dbPath: dbFile,
+      takoHome: dir,
+      agyRpc: { getConversationState: async () => null },
+    });
+    (bus as any).lastRefreshAt = Date.now();
+
+    // 1. Initial read returns ONLY the newest tail turns (NEVER the ancient 2-days-ago turn 0)
+    const firstRead = await bus.readSession({ sessionId: `agy:${convId}`, sinceTurn: 0, limit: 5 });
+    expect(firstRead.ok).toBe(true);
+    expect(firstRead.hasMore).toBe(false);
+    expect(firstRead.hasOlder).toBe(true);
+    expect(firstRead.turns.length).toBe(5);
+    expect(firstRead.turns.some((t) => t.text.includes("Ancient first turn"))).toBe(false);
+    expect(firstRead.turns[firstRead.turns.length - 1].text).toContain("Historical step 679");
+    const lastBeforeAppend = firstRead.turns[firstRead.turns.length - 1];
+
+    // 2. Append 50KB of new records so the 1MB tail window slides forward
+    const appendedLines = [
+      JSON.stringify({
+        step_index: step++,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        created_at: "2026-12-24T12:00:00Z",
+        content: `<USER_REQUEST>Fresh question after sliding ${"y".repeat(25_000)}</USER_REQUEST>`,
+      }),
+      JSON.stringify({
+        step_index: step++,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-24T12:00:05Z",
+        content: `Brand new live answer ${"z".repeat(25_000)}`,
+      }),
+    ].join("\n");
+    writeFileSync(transcriptPath, `${baseText}${appendedLines}\n`, "utf8");
+
+    // 3. Incremental read with previous nextTurn returns ONLY the 2 new turns, with ZERO ordinal drift!
+    const delta = await bus.readSession({
+      sessionId: `agy:${convId}`,
+      sinceTurn: firstRead.nextTurn,
+      limit: 30,
+    });
+    expect(delta.ok).toBe(true);
+    expect(delta.turns.length).toBe(2);
+    expect(delta.turns[0].role).toBe("user");
+    expect(delta.turns[0].text).toContain("Fresh question after sliding");
+    expect(delta.turns[1].role).toBe("assistant");
+    expect(delta.turns[1].text).toContain("Brand new live answer");
+    expect(delta.turns[0].turn).toBeGreaterThan(lastBeforeAppend.turn);
+
+    // 4. Re-reading from lastBeforeAppend.turn still resolves the exact same turn number & content!
+    const overlap = await bus.readSession({
+      sessionId: `agy:${convId}`,
+      sinceTurn: lastBeforeAppend.turn,
+      limit: 10,
+    });
+    expect(overlap.turns[0].turn).toBe(lastBeforeAppend.turn);
+    expect(overlap.turns[0].text).toBe(lastBeforeAppend.text);
+
+    // 5. Cursor crossing from pre-2.5MB small coordinates (e.g. sinceTurn=200) resets cleanly to tail window with zero historical replay!
+    const crossed = await bus.readSession({
+      sessionId: `agy:${convId}`,
+      sinceTurn: 200,
+      limit: 5,
+    });
+    expect(crossed.ok).toBe(true);
+    expect(crossed.cursorReset).toBe(true);
+    expect(crossed.hasMore).toBe(false);
+    expect(crossed.hasOlder).toBe(true);
+    expect(crossed.turns.length).toBe(5);
+    expect(crossed.turns[crossed.turns.length - 1].text).toContain("Brand new live answer");
+
+    // 6. Cursor ahead of file end (e.g. after transcript compaction/recreation) resets cleanly instead of deadlocking
+    const ahead = await bus.readSession({
+      sessionId: `agy:${convId}`,
+      sinceTurn: 99_999_999,
+      limit: 3,
+    });
+    expect(ahead.ok).toBe(true);
+    expect(ahead.cursorReset).toBe(true);
+    expect(ahead.hasMore).toBe(false);
+    expect(ahead.turns.length).toBe(3);
+    expect(ahead.nextTurn).toBeLessThan(99_999_999);
+    expect(ahead.turns[ahead.turns.length - 1].text).toContain("Brand new live answer");
   });
 
   it("isolates corrupt .jsonl.zstd files during global indexing and enforces zstd decompression size caps", async () => {

@@ -83,9 +83,14 @@ function releaseSync(databasePath: string, token: string): void {
   if (readOwnerSync(databasePath)?.token === token) rmSync(lockPath(databasePath), { recursive: true, force: true });
 }
 
-export async function withSessionIndexLock<T>(databasePath: string, task: () => Promise<T> | T): Promise<T> {
+export async function withSessionIndexLock<T>(
+  databasePath: string,
+  task: () => Promise<T> | T,
+  opts?: { waitMs?: number },
+): Promise<T> {
   const token = crypto.randomUUID();
-  const deadline = Date.now() + 5_000;
+  const waitMs = Math.max(0, opts?.waitMs ?? 5_000);
+  const deadline = Date.now() + waitMs;
   while (true) {
     try {
       await mkdir(lockPath(databasePath), { mode: 0o700 });
@@ -95,7 +100,7 @@ export async function withSessionIndexLock<T>(databasePath: string, task: () => 
       if (error?.code !== "EEXIST") throw error;
       if (await recoverStaleLock(databasePath)) continue;
       if (Date.now() >= deadline) throw new Error("Session index is busy in another process");
-      await Bun.sleep(100);
+      await Bun.sleep(Math.min(100, Math.max(10, deadline - Date.now())));
     }
   }
   try { return await task(); }

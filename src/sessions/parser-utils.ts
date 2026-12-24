@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import type { ParsedSessionMessage, SessionMessageRole } from "./types";
+import type { ParsedSessionMessage, SessionMessageRole, ToolStepMeta } from "./types";
 
 export function parseJsonLines(text: string): unknown[] {
   const records: unknown[] = [];
@@ -12,6 +12,27 @@ export function parseJsonLines(text: string): unknown[] {
     }
   }
   return records;
+}
+
+export interface IndexedJsonLine {
+  record: unknown;
+  /** 0-based physical newline line index within `text`. */
+  lineIndex: number;
+}
+
+export function parseJsonLinesIndexed(text: string): IndexedJsonLine[] {
+  const entries: IndexedJsonLine[] = [];
+  const lines = text.split("\n");
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex];
+    if (!line.trim()) continue;
+    try {
+      entries.push({ record: JSON.parse(line), lineIndex });
+    } catch {
+      // Native clients may be appending the final line while Tako indexes it.
+    }
+  }
+  return entries;
 }
 
 export function timestampMs(value: unknown): number | undefined {
@@ -49,6 +70,7 @@ export function makeMessage(
   role: SessionMessageRole,
   text: string,
   timestamp?: number,
+  tool?: ToolStepMeta,
 ): ParsedSessionMessage {
   const defaultSearchable = role === "user" || role === "assistant";
   return {
@@ -56,6 +78,7 @@ export function makeMessage(
     role,
     timestamp,
     text,
+    ...(tool ? { tool } : {}),
     defaultSearchable,
     deepSearchable: role !== "system" && role !== "other",
   };
