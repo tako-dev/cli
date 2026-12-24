@@ -30,7 +30,7 @@ describe("agy-seat TUI & whitelist access", () => {
     });
   });
 
-  test("formatSeatVehicleRow displays Pro-unit 20 seats, 3 carpoolers, 8 devices, ¥75/seat", () => {
+  test("formatSeatVehicleRow displays plain Chinese CLI quota and status without carpool sales clutter", () => {
     const card: CarpoolVehicleCard = {
       account_code: "ultra-own-s2",
       provider: "gemini",
@@ -40,39 +40,35 @@ describe("agy-seat TUI & whitelist access", () => {
       package_price_cny: 1500,
       seat_price_cny: 75,
       status: "active",
-      visibility: "public",
+      visibility: "invite_only",
       is_exclusive_locked: false,
       is_pinned_by_me: true,
       is_current_lease: true,
       max_seats: 3,
       max_devices: 8,
       total_units: 20,
-      sold_units: 10,
-      available_units: 10,
+      sold_units: 0,
+      available_units: 20,
       unit_seat_price_cny: 75,
       max_carpoolers: 3,
-      active_carpoolers: 2,
-      active_seats: 2,
+      active_carpoolers: 1,
+      active_seats: 1,
       reserved_seats: 0,
-      available_seats: 1,
+      available_seats: 2,
       remaining_quota_pct: 94,
       quota_known: true,
       window_5h_pct: 94,
       window_7d_pct: 87,
-      my_usable_5h_pct: 23.5,
+      my_usable_5h_pct: 94,
     };
-    const row = formatSeatVehicleRow(card);
+    const row = formatSeatVehicleRow(card, true);
     expect(row.badge).toBe("★当前");
-    expect(row.quota).toContain("5h 94%");
-    expect(row.quota).toContain("周 87%");
-    expect(row.quota).toContain("我的5h 24%");
-    expect(row.capacity).toContain("剩 10/20席");
-    expect(row.capacity).toContain("拼 2/3人");
-    expect(row.capacity).toContain("限8台");
-    expect(row.capacity).toContain("¥75/席");
+    expect(row.quota).toBe("5h 94% / 周 87%");
+    expect(row.statusText).toContain("私有");
+    expect(row.statusText).toContain("1 台在线");
   });
 
-  test("buildSeatMenuItems includes release action only when seated and filters gemini vehicles", () => {
+  test("buildSeatMenuItems is strictly CLI-only (no desktop hub actions) and hides switch/release when idle", () => {
     const activeStatus: SeatStatusResponse = {
       active: true,
       lease: {
@@ -101,9 +97,9 @@ describe("agy-seat TUI & whitelist access", () => {
           package_price_cny: 1500,
           seat_price_cny: 75,
           status: "active",
-          visibility: "public",
+          visibility: "invite_only",
           is_exclusive_locked: false,
-          is_pinned_by_me: true,
+          is_pinned_by_me: false,
           is_current_lease: true,
           max_seats: 3,
           active_seats: 1,
@@ -142,7 +138,6 @@ describe("agy-seat TUI & whitelist access", () => {
     const seatedItems = buildSeatMenuItems(activeStatus, hall, true);
     expect(seatedItems.filter((i) => i.kind === "action").map((i) => i.id)).toEqual([
       "start-cli",
-      "start-hub",
       "switch-auto",
       "release",
     ]);
@@ -151,8 +146,6 @@ describe("agy-seat TUI & whitelist access", () => {
     const idleItems = buildSeatMenuItems({ active: false }, hall, true);
     expect(idleItems.filter((i) => i.kind === "action").map((i) => i.id)).toEqual([
       "start-cli",
-      "start-hub",
-      "switch-auto",
     ]);
   });
 });
