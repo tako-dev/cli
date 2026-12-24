@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { saveMeshConfig } from "../src/mesh/config";
 import {
   buildHeadlessLaunchCommand,
@@ -42,6 +42,22 @@ afterEach(() => {
     rmSync(d, { recursive: true, force: true });
   }
 });
+
+function writeFakeCli(binDir: string, name: string, jsBody: string): void {
+  const scriptPath = join(binDir, `${name}-mock.js`);
+  writeFileSync(scriptPath, jsBody, "utf8");
+  if (process.platform === "win32") {
+    writeFileSync(
+      join(binDir, `${name}.cmd`),
+      `@echo off\r\n"${process.execPath}" "%~dp0\\${name}-mock.js" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    const binPath = join(binDir, name);
+    writeFileSync(binPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, "utf8");
+    chmodSync(binPath, 0o755);
+  }
+}
 
 describe("1. Codex headless launch & resume command flags (with -- option terminator)", () => {
   it("builds codex exec with --skip-git-repo-check, opt-in bypass flag, and -- before prompt", () => {
@@ -289,22 +305,26 @@ describe("2. Codex rollout snapshot diff, cross-platform path normalization & CO
     );
 
     const argsCapturePath = join(fakeBinDir, "captured-args.txt");
-    const fakeCodexPath = join(fakeBinDir, "codex");
-    writeFileSync(
-      fakeCodexPath,
-      `#!/bin/sh
-printf '%s\\n' "$@" > "${argsCapturePath}"
-mkdir -p "$CODEX_HOME/sessions/2026/12/24"
-printf '%s\\n' '{"type":"session_meta","payload":{"id":"${expectedId}","cwd":"'"$(pwd -P)"'","source":"exec"}}' > "$CODEX_HOME/sessions/2026/12/24/rollout-2026-12-24T06-00-00-${expectedId}.jsonl"
-printf 'CODEX_OK\\n'
+    writeFakeCli(
+      fakeBinDir,
+      "codex",
+      `import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+writeFileSync(${JSON.stringify(argsCapturePath)}, process.argv.slice(2).join("\\n") + "\\n", "utf8");
+const sessDir = join(process.env.CODEX_HOME || "", "sessions", "2026", "12", "24");
+mkdirSync(sessDir, { recursive: true });
+writeFileSync(
+  join(sessDir, "rollout-2026-12-24T06-00-00-${expectedId}.jsonl"),
+  JSON.stringify({ type: "session_meta", payload: { id: ${JSON.stringify(expectedId)}, cwd: realpathSync(process.cwd()), source: "exec" } }) + "\\n",
+  "utf8",
+);
+console.log("CODEX_OK");
 `,
-      "utf8",
     );
-    chmodSync(fakeCodexPath, 0o755);
 
     const prevPath = process.env.PATH;
     const prevCodexHome = process.env.CODEX_HOME;
-    process.env.PATH = `${fakeBinDir}:${prevPath ?? ""}`;
+    process.env.PATH = `${fakeBinDir}${delimiter}${prevPath ?? ""}`;
     process.env.CODEX_HOME = fakeCodexHome;
     try {
       const res = await launchMeshSession({
@@ -625,15 +645,13 @@ describe("4. Deleted worktree resume cwd fallback & Claude Code JSONL migration"
     const fakeClaudeConfigDir2 = makeTmpDir("claude-config-dir-e2e-");
     const fakeBinDir = makeTmpDir("fake-claude-bin-");
     const fakeTakoHome = makeTmpDir("fake-tako-home-");
-    const fakeClaudePath = join(fakeBinDir, "claude");
-    writeFileSync(
-      fakeClaudePath,
-      `#!/bin/sh
-printf 'RESUMED_IN=%s\\n' "$(pwd -P)"
+    writeFakeCli(
+      fakeBinDir,
+      "claude",
+      `import { realpathSync } from "node:fs";
+console.log("RESUMED_IN=" + realpathSync(process.cwd()));
 `,
-      "utf8",
     );
-    chmodSync(fakeClaudePath, 0o755);
 
     const session: UnifiedSession = {
       key: `claude:${sid}`,
@@ -650,7 +668,7 @@ printf 'RESUMED_IN=%s\\n' "$(pwd -P)"
 
     const prevPath = process.env.PATH;
     const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
-    process.env.PATH = `${fakeBinDir}:${prevPath ?? ""}`;
+    process.env.PATH = `${fakeBinDir}${delimiter}${prevPath ?? ""}`;
     process.env.CLAUDE_CONFIG_DIR = fakeClaudeConfigDir2;
     try {
       const delivery = await deliverMessageToSession({

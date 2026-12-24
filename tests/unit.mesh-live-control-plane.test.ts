@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   createAgyConversation,
   fetchAgyLiveStates,
@@ -1412,9 +1412,9 @@ describe("7. Review hardening regressions (P0-1/2, P1-1..6, P2)", () => {
 
     // Filename sanitization: empty throws, leading dots stripped, overlong truncated with hash
     expect(() => getInteractionFilePath("   ", dir)).toThrow();
-    expect(getInteractionFilePath("...hidden", dir)).not.toContain("/...hidden");
+    expect(basename(getInteractionFilePath("...hidden", dir))).not.toStartWith(".");
     const longPath = getInteractionFilePath(`claude:${"a".repeat(200)}`, dir);
-    expect(longPath.split("/").pop()!.length).toBeLessThanOrEqual(90);
+    expect(basename(longPath).length).toBeLessThanOrEqual(90);
   });
 
   it("[P1-2] keeps adapter PARSER_VERSION strictly aligned with SESSION_PARSERS registry", () => {

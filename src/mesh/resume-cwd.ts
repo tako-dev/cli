@@ -109,7 +109,11 @@ export function resolveMainRepoFromMeshWorktree(rawCwd: string): string | undefi
 export function resolveEffectiveResumeCwd(rawCwd?: string, fallbackHome?: string): string {
   const trimmed = rawCwd?.trim();
   if (trimmed && isExistingDirectory(trimmed)) {
-    return trimmed;
+    const hasDotSegments = /(?:^|[\\/])\.\.?(?:[\\/]|$)/.test(trimmed);
+    const candidate = hasDotSegments ? resolve(trimmed) : trimmed;
+    if (!/[\\/]\.mesh-worktrees$/i.test(candidate)) {
+      return candidate;
+    }
   }
 
   if (trimmed) {

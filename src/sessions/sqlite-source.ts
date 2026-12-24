@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import type { NativeSessionSource } from "./types";
 import { readSingleCursorSqliteEntry } from "./adapters/cursor";
@@ -136,20 +136,60 @@ export function buildSqliteImmutableReadonlyUri(dbPath: string): string {
   return `file://${prefixed}?mode=ro&immutable=1`;
 }
 
+const MAX_IN_MEMORY_FALLBACK_BYTES = 64 * 1024 * 1024;
+
 function isSqliteCantOpenError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const obj = err as { code?: unknown; errno?: unknown; message?: unknown };
-  if (obj.code === "SQLITE_CANTOPEN" || obj.errno === 14) return true;
+  const code = typeof obj.code === "string" ? obj.code : "";
+  const errno = typeof obj.errno === "number" ? obj.errno : -1;
+  const baseErrno = errno >= 0 ? errno & 0xff : -1;
+  if (
+    code === "SQLITE_CANTOPEN" ||
+    code.startsWith("SQLITE_CANTOPEN_") ||
+    code === "SQLITE_READONLY" ||
+    code.startsWith("SQLITE_READONLY_") ||
+    code === "SQLITE_IOERR_SHMOPEN" ||
+    baseErrno === 14 ||
+    baseErrno === 8
+  ) {
+    return true;
+  }
   const msg = typeof obj.message === "string" ? obj.message : String(err);
-  return /SQLITE_CANTOPEN|unable to open database file/i.test(msg);
+  return /SQLITE_CANTOPEN|SQLITE_READONLY|unable to open database file|readonly database/i.test(msg);
+}
+
+function openCleanWalInMemoryReadonly(dbPath: string): Database | null {
+  let memDb: Database | null = null;
+  try {
+    const info = statSync(dbPath);
+    if (info.size <= 0 || info.size > MAX_IN_MEMORY_FALLBACK_BYTES) return null;
+    const bytes = new Uint8Array(readFileSync(dbPath));
+    // Clear WAL format version bytes (2,2 -> 1,1) ONLY on the in-memory copy so SQLite
+    // can query a cleanly-closed WAL database without needing a -shm file on disk.
+    if (bytes.length >= 100 && bytes[18] === 2 && bytes[19] === 2) {
+      bytes[18] = 1;
+      bytes[19] = 1;
+    }
+    memDb = Database.deserialize(bytes, { readonly: true });
+    try {
+      memDb.exec("PRAGMA query_only = ON;");
+    } catch {}
+    memDb.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
+    return memDb;
+  } catch {
+    closeSqliteQuietly(memDb);
+    return null;
+  }
 }
 
 /**
  * Opens an existing SQLite database strictly in read-only mode (`PRAGMA query_only = ON`).
  * Immediately probes `sqlite_master`: if a cleanly closed WAL-mode database lacks its
- * `-shm` file in a read-only context and raises `SQLITE_CANTOPEN` while NO `-wal` file
- * exists, safely retries using `file://...?mode=ro&immutable=1`.
- * Never uses `immutable=1` when a `-wal` file is present (which would miss uncommitted WAL frames).
+ * `-shm` file in a read-only context and raises `SQLITE_CANTOPEN`/`SQLITE_READONLY`
+ * while NO `-wal` file exists, safely retries using `file://...?mode=ro&immutable=1`
+ * and falls back to strictly read-only in-memory deserialization if URI mode is unavailable.
+ * Never uses fallback when a `-wal` file is present (which would miss uncommitted WAL frames).
  */
 export function openSqliteReadonly(dbPath: string): Database | null {
   if (!dbPath || !existsSync(dbPath)) return null;
@@ -169,7 +209,8 @@ export function openSqliteReadonly(dbPath: string): Database | null {
     closeSqliteQuietly(db);
     db = null;
 
-    // Fallback to immutable=1 ONLY on SQLITE_CANTOPEN when no -wal sidecar exists
+    // Fallback to immutable=1 (or read-only in-memory copy if SQLITE_USE_URI is disabled)
+    // ONLY on readonly/cantopen error when no -wal sidecar exists.
     if (isSqliteCantOpenError(err) && !existsSync(`${dbPath}-wal`)) {
       let immutableDb: Database | null = null;
       try {
@@ -182,7 +223,7 @@ export function openSqliteReadonly(dbPath: string): Database | null {
         return immutableDb;
       } catch {
         closeSqliteQuietly(immutableDb);
-        return null;
+        return openCleanWalInMemoryReadonly(dbPath);
       }
     }
     return null;

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   parseMeshChatArgs,
@@ -60,6 +60,22 @@ afterEach(() => {
   }
 });
 
+function writeFakeCli(binDir: string, name: string, jsBody: string): void {
+  const scriptPath = join(binDir, `${name}-mock.js`);
+  writeFileSync(scriptPath, jsBody, "utf8");
+  if (process.platform === "win32") {
+    writeFileSync(
+      join(binDir, `${name}.cmd`),
+      `@echo off\r\n"${process.execPath}" "%~dp0\\${name}-mock.js" %*\r\n`,
+      "utf8",
+    );
+  } else {
+    const binPath = join(binDir, name);
+    writeFileSync(binPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, "utf8");
+    chmodSync(binPath, 0o755);
+  }
+}
+
 describe("tako mesh client normalization & worktree metadata", () => {
   it("normalizes antigravity -> agy and claude-code -> claude", () => {
     expect(normalizeMeshClient("antigravity")).toBe("agy");
@@ -101,16 +117,14 @@ describe("tako mesh client normalization & worktree metadata", () => {
     // Mock `agy` binary on PATH to verify full non-git graceful degradation + agy JSON sessionId extraction
     const fakeBinDir = makeTmpDir("fake-agy-bin-");
     const fakeConvId = "5b730a6a-d94f-4cf4-9b7f-892424970f5b";
-    const fakeAgyPath = join(fakeBinDir, "agy");
-    writeFileSync(
-      fakeAgyPath,
-      `#!/bin/sh\nprintf '%s\\n' '{"conversation_id":"${fakeConvId}","status":"SUCCESS","response":"OK\\n"}'\n`,
-      "utf8",
+    writeFakeCli(
+      fakeBinDir,
+      "agy",
+      `console.log(JSON.stringify({ conversation_id: ${JSON.stringify(fakeConvId)}, status: "SUCCESS", response: "OK\\n" }));\n`,
     );
-    chmodSync(fakeAgyPath, 0o755);
 
     const prevPath = process.env.PATH;
-    process.env.PATH = `${fakeBinDir}:${prevPath ?? ""}`;
+    process.env.PATH = `${fakeBinDir}${delimiter}${prevPath ?? ""}`;
     try {
       const res = await launchMeshSession({
         client: "antigravity",
@@ -298,16 +312,14 @@ describe("tako mesh client normalization & worktree metadata", () => {
   it("[P1-2 & P2] fails launchMeshSession when agy exits 0 with error envelope and supports knownRepoRoot in createIsolatedWorktree", async () => {
     const plainDir = makeTmpDir("agy-env-err-");
     const fakeBinDir = makeTmpDir("fake-agy-err-bin-");
-    const fakeAgyPath = join(fakeBinDir, "agy");
-    writeFileSync(
-      fakeAgyPath,
-      `#!/bin/sh\nprintf '%s\\n' '{"conversation_id":"55555555-6666-4777-8888-999999999999","status":"ERROR","error":{"message":"Upstream quota exceeded"}}'\n`,
-      "utf8",
+    writeFakeCli(
+      fakeBinDir,
+      "agy",
+      `console.log(JSON.stringify({ conversation_id: "55555555-6666-4777-8888-999999999999", status: "ERROR", error: { message: "Upstream quota exceeded" } }));\n`,
     );
-    chmodSync(fakeAgyPath, 0o755);
 
     const prevPath = process.env.PATH;
-    process.env.PATH = `${fakeBinDir}:${prevPath ?? ""}`;
+    process.env.PATH = `${fakeBinDir}${delimiter}${prevPath ?? ""}`;
     try {
       const res = await launchMeshSession({
         client: "agy",
