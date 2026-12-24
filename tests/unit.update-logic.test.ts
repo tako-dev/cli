@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getTakoDir, getTakoCliDir, getBunBin, isWindows } from "./_helpers/paths";
 import { expectInTakoDir } from "./_helpers/assertions";
-import { isOfficialCliEntry, shouldRunStartupUpdate } from "../src/app";
+import {
+  extractNoUpdateFlag,
+  isOfficialCliEntry,
+  resolveQuickLaunchClient,
+  shouldRunStartupUpdate,
+} from "../src/app";
 import {
   _setUpdateCachePathForTest,
   buildCliUpdateCommand,
@@ -94,6 +99,25 @@ describe("Update Logic - path configuration", () => {
   it("does not treat sidecar tako2 or source trees as official", () => {
     expect(isOfficialCliEntry("/home/u/.tako/tako2/dist/index.js")).toBe(false);
     expect(isOfficialCliEntry("/home/u/develop/tako-cli/dist/index.js")).toBe(false);
+  });
+
+  it("extractNoUpdateFlag honors and strips --no-update across bare and quick-launch invocations", () => {
+    expect(extractNoUpdateFlag(["--no-update"])).toEqual({ skipUpdate: true, args: [] });
+
+    const beforeSubcmd = extractNoUpdateFlag(["--no-update", "claude", "--model", "opus"]);
+    expect(beforeSubcmd).toEqual({ skipUpdate: true, args: ["claude", "--model", "opus"] });
+    expect(resolveQuickLaunchClient(beforeSubcmd.args)?.clientId).toBe("claude-code");
+
+    const afterSubcmd = extractNoUpdateFlag(["claude", "--no-update", "--model", "opus"]);
+    expect(afterSubcmd).toEqual({ skipUpdate: true, args: ["claude", "--model", "opus"] });
+    expect(resolveQuickLaunchClient(afterSubcmd.args)?.clientId).toBe("claude-code");
+
+    const withFlagClient = extractNoUpdateFlag(["--claude", "--no-update"]);
+    expect(withFlagClient).toEqual({ skipUpdate: true, args: ["--claude"] });
+    expect(resolveQuickLaunchClient(withFlagClient.args)?.clientId).toBe("claude-code");
+
+    const afterSeparator = extractNoUpdateFlag(["claude", "--", "--no-update"]);
+    expect(afterSeparator).toEqual({ skipUpdate: false, args: ["claude", "--", "--no-update"] });
   });
 
   it("compareVersions and parseCliVersionOutput handle standard and noisy outputs", () => {
@@ -453,7 +477,78 @@ describe("Update Logic - local TTL cache and 0ms startup check", () => {
     expect(readUpdateCheckCache()?.lastFailedVersion).toBe("0.3.82");
   });
 
-  it("performUpdate installs exact version bypassing bunfig minimumReleaseAge and rejects stale binaries", async () => {
+  it("checkAndUpdate refreshes expired failed pinned version so hotfix releases are discovered", async () => {
+    makeTempCachePath();
+    process.env.TAKO_REGION = "global";
+    const root = makeTempDir("tako-starve-");
+    const cliDir = join(root, "cli");
+    const entryPath = writeFakeInstalledCli(cliDir, "0.3.81", "0.3.81");
+    const t0 = 1_800_000_000_000;
+
+    writeUpdateCheckCache({ checkedAt: t0 - 1000, latestVersion: "0.3.82" });
+
+    const attemptedTargets: string[] = [];
+    const exitCodes: number[] = [];
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return new Response(JSON.stringify({ version: "0.3.83" }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    // T0: 0.3.82 fails verification -> records lastFailedVersion while preserving checkedAt
+    await checkAndUpdate({
+      currentVersion: "0.3.81",
+      cliDir,
+      entryPath,
+      now: t0,
+      performUpdateImpl: async (v) => {
+        attemptedTargets.push(v);
+        return false;
+      },
+      exitImpl: (c) => exitCodes.push(c),
+    });
+    expect(attemptedTargets).toEqual(["0.3.82"]);
+    expect(exitCodes).toEqual([]);
+    expect(readUpdateCheckCache()?.checkedAt).toBe(t0 - 1000);
+    expect(readUpdateCheckCache()?.lastFailedVersion).toBe("0.3.82");
+
+    // T0 + 7h: backoff & cache TTL both expired -> MUST NOT blindly retry 0.3.82; triggers background refresh
+    await checkAndUpdate({
+      currentVersion: "0.3.81",
+      cliDir,
+      entryPath,
+      now: t0 + UPDATE_CHECK_TTL_MS + 60_000,
+      performUpdateImpl: async (v) => {
+        attemptedTargets.push(v);
+        return false;
+      },
+      exitImpl: (c) => exitCodes.push(c),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(attemptedTargets).toEqual(["0.3.82"]);
+    expect(fetchCalls).toBe(1);
+    const refreshed = readUpdateCheckCache();
+    expect(refreshed?.latestVersion).toBe("0.3.83");
+    expect(refreshed?.lastFailedVersion).toBeUndefined();
+
+    // Next launch immediately upgrades to hotfix 0.3.83
+    await checkAndUpdate({
+      spawnBackgroundRefresh: false,
+      currentVersion: "0.3.81",
+      cliDir,
+      entryPath,
+      now: (refreshed?.checkedAt ?? Date.now()) + 1000,
+      performUpdateImpl: async (v) => {
+        attemptedTargets.push(v);
+        return true;
+      },
+      exitImpl: (c) => exitCodes.push(c),
+    });
+    expect(attemptedTargets).toEqual(["0.3.82", "0.3.83"]);
+    expect(exitCodes).toEqual([0]);
+  });
+
+  it("performUpdate installs exact version bypassing global bunfig install guards and rejects stale binaries", async () => {
     const root = makeTempDir("tako-e2e-update-");
     const cliDir = join(root, "cli");
     const cacheDir = join(root, "bun-cache");
@@ -462,8 +557,11 @@ describe("Update Logic - local TTL cache and 0ms startup check", () => {
     mkdirSync(cacheDir, { recursive: true });
     mkdirSync(fakeHome, { recursive: true });
 
-    // Simulate user having global minimumReleaseAge = 7 days in ~/.bunfig.toml
-    writeFileSync(join(fakeHome, ".bunfig.toml"), `[install]\nminimumReleaseAge = 604800\n`);
+    // Simulate user having restrictive global ~/.bunfig.toml install flags
+    writeFileSync(
+      join(fakeHome, ".bunfig.toml"),
+      `[install]\nminimumReleaseAge = 604800\ndryRun = true\nfrozenLockfile = true\n`,
+    );
 
     const makeTarball = (pkgVersion: string, printedVersion: string): Uint8Array => {
       const stage = join(root, `stage-${pkgVersion}-${printedVersion}`);

@@ -182,7 +182,7 @@ export async function verifyInstalledCliVersion(opts: {
   try {
     const proc = Bun.spawn([bunBin, entryPath, "--version"], {
       stdout: "pipe",
-      stderr: "pipe",
+      stderr: "ignore",
       env: { ...process.env, TAKO_NO_UPDATE: "1" },
     });
 

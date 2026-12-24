@@ -69,6 +69,21 @@ const FLAG_CLIENTS: ReadonlyArray<{ flag: string; clientId: string; clientName: 
   { flag: "--agy", clientId: "agy", clientName: "Antigravity (agy)" },
 ];
 
+export function extractNoUpdateFlag(args: string[]): { skipUpdate: boolean; args: string[] } {
+  const sepIndex = args.indexOf("--");
+  const limit = sepIndex === -1 ? args.length : sepIndex;
+  let skipUpdate = false;
+  const filtered: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (i < limit && args[i] === "--no-update") {
+      skipUpdate = true;
+      continue;
+    }
+    filtered.push(args[i]);
+  }
+  return { skipUpdate, args: filtered };
+}
+
 export function resolveQuickLaunchClient(args: string[]): {
   clientId: string;
   clientName: string;
@@ -371,19 +386,20 @@ export async function runCli(main: UiMain): Promise<void> {
     return;
   }
 
-  const quick = resolveQuickLaunchClient(args);
+  const { skipUpdate, args: effectiveArgs } = extractNoUpdateFlag(args);
+  const quick = resolveQuickLaunchClient(effectiveArgs);
 
-  if (!quick?.isSubcommand && (args[0] === "gemini" || args.includes("--gemini"))) {
+  if (!quick?.isSubcommand && (effectiveArgs[0] === "gemini" || effectiveArgs.includes("--gemini"))) {
     console.error(getGeminiRetiredMessage());
     process.exit(1);
   }
 
-  if (!quick && (args.includes("-v") || args.includes("--version"))) {
+  if (!quick && (effectiveArgs.includes("-v") || effectiveArgs.includes("--version"))) {
     console.log(`Tako CLI v${VERSION}`);
     return;
   }
 
-  if (!quick && (args.includes("-h") || args.includes("--help"))) {
+  if (!quick && (effectiveArgs.includes("-h") || effectiveArgs.includes("--help"))) {
     showHelp();
     return;
   }
@@ -403,17 +419,17 @@ export async function runCli(main: UiMain): Promise<void> {
 
   // 快捷启动命令（支持 `tako <client> [args...]` 与 `tako --<client> [args...]`）
   if (quick) {
-    await maybeStartupUpdate(isDev, { spawnBackgroundRefresh: false });
+    await maybeStartupUpdate(isDev, { spawnBackgroundRefresh: false, skipUpdate });
     loadCatalog();
     await quickLaunch(
       quick.clientId,
       quick.clientName,
-      await buildPassthroughArgs(quick.clientId, args, quick.triggerArg),
+      await buildPassthroughArgs(quick.clientId, effectiveArgs, quick.triggerArg),
     );
     return;
   }
 
-  await maybeStartupUpdate(isDev, { skipUpdate: args.includes("--no-update") });
+  await maybeStartupUpdate(isDev, { skipUpdate });
 
   // 注入 statusline 配置到 Claude Code，并同步 agy MCP 与默认进度提示词
   injectStatusLineConfig().catch(() => {});

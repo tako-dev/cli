@@ -213,7 +213,13 @@ async function ensureCliPackageJson(cliDir: string): Promise<void> {
 async function ensureUpdaterBunfig(cliDir: string): Promise<string> {
   const fs = await import("fs/promises");
   const configPath = join(cliDir, "bunfig.toml");
-  const content = `[install]\nminimumReleaseAgeExcludes = ["${PACKAGE_NAME}"]\n`;
+  const content = [
+    "[install]",
+    "dryRun = false",
+    "frozenLockfile = false",
+    `minimumReleaseAgeExcludes = ["${PACKAGE_NAME}"]`,
+    "",
+  ].join("\n");
   await fs.writeFile(configPath, content, "utf8");
   return configPath;
 }
@@ -451,13 +457,20 @@ export async function checkAndUpdate(opts?: CheckAndUpdateOptions): Promise<void
       now - cache.lastFailedAt < UPDATE_CHECK_TTL_MS,
     );
 
-    if (hasCachedUpdate && !inFailureBackoff) {
+    const isCacheExpired = !cache || now - cache.checkedAt >= UPDATE_CHECK_TTL_MS;
+    const failedTargetNeedsRefresh = Boolean(
+      cache?.latestVersion &&
+      cache.lastFailedVersion === cache.latestVersion &&
+      isCacheExpired,
+    );
+
+    if (hasCachedUpdate && !inFailureBackoff && !failedTargetNeedsRefresh) {
       const targetVersion = cache!.latestVersion!;
 
       if (isRepeatedSameVersionUpdate(cache, targetVersion, currentVersion, now)) {
         writeUpdateCheckCache({
           ...cache!,
-          checkedAt: now,
+          checkedAt: cache!.checkedAt,
           latestVersion: targetVersion,
           lastFailedVersion: targetVersion,
           lastFailedAt: now,
@@ -469,7 +482,7 @@ export async function checkAndUpdate(opts?: CheckAndUpdateOptions): Promise<void
       if (entryPath && isOfficialEntryPath(entryPath) && !isEntryInsideCliDir(entryPath, cliDir)) {
         writeUpdateCheckCache({
           ...cache!,
-          checkedAt: now,
+          checkedAt: cache!.checkedAt,
           latestVersion: targetVersion,
           lastFailedVersion: targetVersion,
           lastFailedAt: now,
@@ -500,7 +513,8 @@ export async function checkAndUpdate(opts?: CheckAndUpdateOptions): Promise<void
         (opts?.exitImpl ?? process.exit)(0);
       } else {
         writeUpdateCheckCache({
-          checkedAt: doneAt,
+          ...cache!,
+          checkedAt: cache!.checkedAt,
           latestVersion: targetVersion,
           lastFailedVersion: targetVersion,
           lastFailedAt: doneAt,
@@ -509,7 +523,7 @@ export async function checkAndUpdate(opts?: CheckAndUpdateOptions): Promise<void
       return;
     }
 
-    if ((!cache || now - cache.checkedAt >= UPDATE_CHECK_TTL_MS) && opts?.spawnBackgroundRefresh !== false) {
+    if (isCacheExpired && opts?.spawnBackgroundRefresh !== false) {
       void refreshUpdateCheckInBackground().catch(() => {});
     }
   } catch {
