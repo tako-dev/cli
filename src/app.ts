@@ -22,8 +22,17 @@ const STARTUP_AUTO_UPDATE_ENABLED = true;
 
 type UiMain = () => Promise<void>;
 
-export function shouldRunStartupUpdate(isDev: boolean): boolean {
-  return STARTUP_AUTO_UPDATE_ENABLED && !isDev;
+function isEnvTruthy(value: string | undefined): boolean {
+  return value === "1" || value === "true";
+}
+
+export function shouldRunStartupUpdate(
+  isDev: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!STARTUP_AUTO_UPDATE_ENABLED || isDev) return false;
+  if (isEnvTruthy(env.TAKO_NO_UPDATE) || isEnvTruthy(env.TAKO_SKIP_UPDATE)) return false;
+  return true;
 }
 
 /** Official install lives at ~/.tako/cli/node_modules/tako-cli/. Sidecars like tako2 must not self-update. */
@@ -33,8 +42,9 @@ export function isOfficialCliEntry(entryPath: string): boolean {
 
 async function maybeStartupUpdate(
   isDev: boolean,
-  opts?: { spawnBackgroundRefresh?: boolean },
+  opts?: { spawnBackgroundRefresh?: boolean; skipUpdate?: boolean },
 ): Promise<void> {
+  if (opts?.skipUpdate) return;
   if (!shouldRunStartupUpdate(isDev)) return;
   if (!isOfficialCliEntry(process.argv[1] ?? "")) return;
   await checkAndUpdate(opts);
@@ -403,7 +413,7 @@ export async function runCli(main: UiMain): Promise<void> {
     return;
   }
 
-  await maybeStartupUpdate(isDev);
+  await maybeStartupUpdate(isDev, { skipUpdate: args.includes("--no-update") });
 
   // 注入 statusline 配置到 Claude Code，并同步 agy MCP 与默认进度提示词
   injectStatusLineConfig().catch(() => {});

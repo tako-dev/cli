@@ -382,6 +382,18 @@ const translations = {
       en: "Please restart Tako CLI to use the new version",
       zh: "请重新启动 Tako CLI 以使用新版本",
     },
+    updateVerifyFailed: {
+      en: "Update verification failed (expected v{expected}, got v{actual}). Continuing with current version.",
+      zh: "更新后版本校验未通过（期望 v{expected}，实际为 v{actual}），已自动降级继续启动当前版本",
+    },
+    updateLoopBreaker: {
+      en: "Detected repeated update to v{version} while still running v{current}. Auto-update paused to prevent a loop; run 'which -a tako' or 'tako update' to repair.",
+      zh: "检测到更新到 v{version} 后重启仍为 v{current}，已触发防死循环熔断并继续启动当前版本；请执行 which -a tako 检查多版本冲突或运行 tako update 修复",
+    },
+    updatePathMismatch: {
+      en: "Skipped auto-update because running entry ({running}) does not match install directory ({target}).",
+      zh: "当前运行入口（{running}）与更新目标目录（{target}）不一致，已跳过自动更新并继续启动当前版本",
+    },
   },
 
   // Region

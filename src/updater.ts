@@ -1,8 +1,7 @@
-import { mkdirSync, readFileSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { join } from "path";
 import { log, createSpinner } from "./logger";
-import { getNpmRegistry } from "./region";
-import { TAKO_BUN_BIN, TAKO_CLI_DIR, TAKO_DIR } from "./config";
+import { getNpmRegistry, MIRRORS } from "./region";
+import { TAKO_BUN_BIN, TAKO_BUN_CACHE_DIR, TAKO_CLI_DIR, TAKO_DIR } from "./config";
 import { t } from "./i18n";
 import { track } from "./analytics";
 import { streamBunInstall } from "./bun-progress";
@@ -12,64 +11,51 @@ import {
   windowsWrapperNeedsRepair,
 } from "./windows-wrapper";
 import { summarizeInstallError } from "./error-format";
+import {
+  _setUpdateCachePathForTest,
+  CLI_PACKAGE_NAME,
+  compareVersions,
+  isEntryInsideCliDir,
+  isOfficialEntryPath,
+  isRepeatedSameVersionUpdate,
+  parseCliVersionOutput,
+  readInstalledCliVersion,
+  readUpdateCheckCache,
+  UPDATE_CHECK_TTL_MS,
+  verifyInstalledCliVersion,
+  writeUpdateCheckCache,
+  type UpdateCheckCache,
+  type UpdateVerificationResult,
+} from "./updater-verify";
 
-// Tako CLI 包名
-const PACKAGE_NAME = "tako-cli";
+export {
+  _setUpdateCachePathForTest,
+  compareVersions,
+  isEntryInsideCliDir,
+  isRepeatedSameVersionUpdate,
+  parseCliVersionOutput,
+  readInstalledCliVersion,
+  readUpdateCheckCache,
+  UPDATE_CHECK_TTL_MS,
+  verifyInstalledCliVersion,
+  writeUpdateCheckCache,
+  type UpdateCheckCache,
+  type UpdateVerificationResult,
+};
+
+const PACKAGE_NAME = CLI_PACKAGE_NAME;
 
 // 当前版本（构建时自动从 package.json 注入）
 export const CURRENT_VERSION = process.env.VERSION || "0.0.0";
 
-// 启动更新检查本地缓存 TTL（6 小时）
-export const UPDATE_CHECK_TTL_MS = 6 * 60 * 60 * 1000;
-
-export interface UpdateCheckCache {
-  checkedAt: number;
-  latestVersion: string | null;
-  lastFailedVersion?: string;
-  lastFailedAt?: number;
-}
-
-let updateCachePathOverride: string | null = null;
-
-export function _setUpdateCachePathForTest(path: string | null): void {
-  updateCachePathOverride = path;
-}
-
-function getUpdateCachePath(): string {
-  return updateCachePathOverride ?? join(TAKO_DIR, "update-check.json");
-}
-
-export function readUpdateCheckCache(): UpdateCheckCache | null {
-  try {
-    const raw = readFileSync(getUpdateCachePath(), "utf8");
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return null;
-    if (typeof parsed.checkedAt !== "number" || !Number.isFinite(parsed.checkedAt)) return null;
-    if (parsed.latestVersion !== null && typeof parsed.latestVersion !== "string") return null;
-    const cache: UpdateCheckCache = {
-      checkedAt: parsed.checkedAt,
-      latestVersion: parsed.latestVersion,
-    };
-    if (typeof parsed.lastFailedVersion === "string") {
-      cache.lastFailedVersion = parsed.lastFailedVersion;
-    }
-    if (typeof parsed.lastFailedAt === "number" && Number.isFinite(parsed.lastFailedAt)) {
-      cache.lastFailedAt = parsed.lastFailedAt;
-    }
-    return cache;
-  } catch {
-    return null;
-  }
-}
-
-export function writeUpdateCheckCache(cache: UpdateCheckCache): void {
-  try {
-    const p = getUpdateCachePath();
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify(cache, null, 2), "utf8");
-  } catch {
-    // 静默忽略写入异常
-  }
+export interface CheckAndUpdateOptions {
+  spawnBackgroundRefresh?: boolean;
+  currentVersion?: string;
+  cliDir?: string;
+  entryPath?: string;
+  now?: number;
+  performUpdateImpl?: (targetVersion: string) => Promise<boolean>;
+  exitImpl?: (code: number) => void;
 }
 
 export async function refreshUpdateCheckInBackground(): Promise<UpdateCheckCache | null> {
@@ -91,11 +77,25 @@ export async function refreshUpdateCheckInBackground(): Promise<UpdateCheckCache
       existing?.lastFailedVersion &&
       existing.lastFailedVersion === latestVersion,
     );
+    const keepAttempted = Boolean(
+      latestVersion &&
+      existing?.lastAttemptedVersion &&
+      existing.lastAttemptedVersion === latestVersion,
+    );
     const next: UpdateCheckCache = {
       ...(keepFailed
         ? {
             lastFailedVersion: existing!.lastFailedVersion,
             ...(existing!.lastFailedAt !== undefined ? { lastFailedAt: existing!.lastFailedAt } : {}),
+          }
+        : {}),
+      ...(keepAttempted
+        ? {
+            lastAttemptedVersion: existing!.lastAttemptedVersion,
+            ...(existing!.lastAttemptedFromVersion !== undefined
+              ? { lastAttemptedFromVersion: existing!.lastAttemptedFromVersion }
+              : {}),
+            ...(existing!.lastAttemptedAt !== undefined ? { lastAttemptedAt: existing!.lastAttemptedAt } : {}),
           }
         : {}),
       checkedAt: Date.now(),
@@ -108,39 +108,33 @@ export async function refreshUpdateCheckInBackground(): Promise<UpdateCheckCache
   }
 }
 
-export function buildCliUpdateCommand(): string[] {
-  return [TAKO_BUN_BIN, "update", PACKAGE_NAME, "--latest"];
+export function buildCliUpdateCommand(
+  targetVersion?: string,
+  opts?: {
+    registry?: string;
+    configPath?: string;
+    cacheDir?: string;
+    bunBin?: string;
+  },
+): string[] {
+  const bunBin = opts?.bunBin ?? TAKO_BUN_BIN;
+  const spec = targetVersion ? `${PACKAGE_NAME}@${targetVersion}` : `${PACKAGE_NAME}@latest`;
+  const cmd = [bunBin, "add", spec, "--exact", "--no-cache"];
+  if (opts?.registry) cmd.push(`--registry=${opts.registry}`);
+  if (opts?.configPath) cmd.push(`--config=${opts.configPath}`);
+  if (opts?.cacheDir) cmd.push(`--cache-dir=${opts.cacheDir}`);
+  return cmd;
 }
 
 export function buildCliInstallCommand(): string[] {
-  return [TAKO_BUN_BIN, "add", `${PACKAGE_NAME}@latest`];
+  return [TAKO_BUN_BIN, "add", `${PACKAGE_NAME}@latest`, "--no-cache"];
 }
 
-/**
- * 比较版本号
- * 返回: 1 表示 a > b, -1 表示 a < b, 0 表示相等
- */
-function compareVersions(a: string, b: string): number {
-  const partsA = a.split(".").map(Number);
-  const partsB = b.split(".").map(Number);
-
-  for (let i = 0; i < 3; i++) {
-    const numA = partsA[i] || 0;
-    const numB = partsB[i] || 0;
-    if (numA > numB) return 1;
-    if (numA < numB) return -1;
-  }
-  return 0;
-}
-
-/**
- * 从 npm registry 获取最新版本
- */
 async function getLatestVersion(): Promise<string | null> {
   try {
     const registry = await getNpmRegistry();
     const response = await fetch(`${registry}/${PACKAGE_NAME}/latest`, {
-      signal: AbortSignal.timeout(5000), // 5 秒超时
+      signal: AbortSignal.timeout(5000),
     });
 
     if (!response.ok) return null;
@@ -152,9 +146,6 @@ async function getLatestVersion(): Promise<string | null> {
   }
 }
 
-/**
- * 检查是否有新版本
- */
 export async function checkForUpdates(): Promise<{
   hasUpdate: boolean;
   latestVersion?: string;
@@ -166,56 +157,36 @@ export async function checkForUpdates(): Promise<{
     return { hasUpdate: false, currentVersion: CURRENT_VERSION };
   }
 
-  const hasUpdate = compareVersions(latestVersion, CURRENT_VERSION) > 0;
-
   return {
-    hasUpdate,
+    hasUpdate: compareVersions(latestVersion, CURRENT_VERSION) > 0,
     latestVersion,
     currentVersion: CURRENT_VERSION,
   };
 }
 
-/**
- * 更新 wrapper script，确保指向正确的安装位置
- * 解决从全局安装迁移到本地安装时 wrapper 指向错误的问题
- */
 export async function updateWrapperScript(): Promise<void> {
   const fs = await import("fs/promises");
   const takoBinDir = join(TAKO_DIR, "bin");
   const wrapperPath = join(takoBinDir, "tako");
   const takoEntry = join(TAKO_CLI_DIR, "node_modules/tako-cli/dist/index.js");
 
-  // 确保 bin 目录存在
   await fs.mkdir(takoBinDir, { recursive: true });
 
-  // 生成新的 wrapper script
-  const isWindows = process.platform === "win32";
-
-  if (isWindows) {
-    // Windows: 创建 .cmd 文件
+  if (process.platform === "win32") {
     await fs.writeFile(join(takoBinDir, "tako.cmd"), buildWindowsCmdWrapper(TAKO_BUN_BIN, takoEntry));
     await fs.writeFile(join(takoBinDir, "tako.ps1"), buildWindowsPs1Wrapper(TAKO_BUN_BIN, takoEntry));
   } else {
-    // Unix: 创建 bash script
     const shContent = `#!/bin/bash\nexec "${TAKO_BUN_BIN}" "${takoEntry}" "$@"\n`;
     await fs.writeFile(wrapperPath, shContent, { mode: 0o755 });
   }
 }
 
-/**
- * 启动时自愈过期的 Windows wrapper。
- *
- * 老版本装的 tako.cmd 没有 handoff 逻辑，而自更新只替换 dist、从不重写 wrapper，
- * 于是老用户的 handoff 机制永久失效 —— 进入客户端后键盘无响应。这里检测到就重写。
- * 纯 best-effort：任何失败都不能影响启动。
- */
 export async function repairWindowsWrapperIfStale(): Promise<boolean> {
   if (process.platform !== "win32") return false;
   try {
     const fs = await import("fs/promises");
     const cmdPath = join(TAKO_DIR, "bin", "tako.cmd");
     const existing = await fs.readFile(cmdPath, "utf8").catch(() => null);
-    // wrapper 不存在说明不是 wrapper 安装（npm -g / 源码直跑），不要凭空造一个。
     if (existing === null) return false;
     if (!windowsWrapperNeedsRepair(existing)) return false;
 
@@ -226,68 +197,158 @@ export async function repairWindowsWrapperIfStale(): Promise<boolean> {
   }
 }
 
+async function ensureCliPackageJson(cliDir: string): Promise<void> {
+  const fs = await import("fs/promises");
+  const packageJsonPath = join(cliDir, "package.json");
+  try {
+    const raw = await fs.readFile(packageJsonPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") return;
+  } catch {
+    // 缺失或损坏，重建最小 package.json
+  }
+  await fs.writeFile(packageJsonPath, JSON.stringify({ name: "tako-local", private: true }, null, 2));
+}
+
+async function ensureUpdaterBunfig(cliDir: string): Promise<string> {
+  const fs = await import("fs/promises");
+  const configPath = join(cliDir, "bunfig.toml");
+  const content = `[install]\nminimumReleaseAgeExcludes = ["${PACKAGE_NAME}"]\n`;
+  await fs.writeFile(configPath, content, "utf8");
+  return configPath;
+}
+
+async function removeLockfiles(cliDir: string = TAKO_CLI_DIR): Promise<void> {
+  const fs = await import("fs/promises");
+  await Promise.all([
+    fs.unlink(join(cliDir, "bun.lock")).catch(() => {}),
+    fs.unlink(join(cliDir, "bun.lockb")).catch(() => {}),
+  ]);
+}
+
+async function runBunCliAdd(opts: {
+  targetVersion: string;
+  registry: string;
+  configPath: string;
+  cacheDir: string;
+  cliDir: string;
+  bunBin: string;
+  prefix: string;
+  onProgress: (msg: string) => void;
+}): Promise<{ exitCode: number | null; output: string }> {
+  const cmd = buildCliUpdateCommand(opts.targetVersion, {
+    registry: opts.registry,
+    configPath: opts.configPath,
+    cacheDir: opts.cacheDir,
+    bunBin: opts.bunBin,
+  });
+  const proc = Bun.spawn(cmd, {
+    cwd: opts.cliDir,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: {
+      ...process.env,
+      BUN_CONFIG_REGISTRY: opts.registry,
+    },
+  });
+
+  const output = await streamBunInstall(proc, opts.prefix, opts.onProgress);
+  await proc.exited;
+  return { exitCode: proc.exitCode, output };
+}
+
 /**
- * 执行自动更新
+ * 执行自动更新，并在安装后强制校验磁盘与目标二进制真实版本。
  */
-async function performUpdate(latestVersion: string): Promise<boolean> {
+export async function performUpdate(
+  latestVersion: string,
+  opts?: {
+    cliDir?: string;
+    bunBin?: string;
+    cacheDir?: string;
+    currentVersion?: string;
+    registry?: string;
+    skipWrapperUpdate?: boolean;
+  },
+): Promise<boolean> {
+  const cliDir = opts?.cliDir ?? TAKO_CLI_DIR;
+  const bunBin = opts?.bunBin ?? TAKO_BUN_BIN;
+  const cacheDir = opts?.cacheDir ?? TAKO_BUN_CACHE_DIR;
+  const currentVersion = opts?.currentVersion ?? CURRENT_VERSION;
   const s = createSpinner();
   const prefix = `正在更新到 v${latestVersion}`;
   s.start(prefix);
 
   try {
-    const registry = await getNpmRegistry();
-
-    // 确保 Tako CLI 目录存在
+    const primaryRegistry = opts?.registry ?? (await getNpmRegistry());
     const fs = await import("fs/promises");
-    await fs.mkdir(TAKO_CLI_DIR, { recursive: true });
+    await fs.mkdir(cliDir, { recursive: true });
+    await ensureCliPackageJson(cliDir);
+    const configPath = await ensureUpdaterBunfig(cliDir);
+    await removeLockfiles(cliDir);
 
-    // 初始化 package.json（如果不存在），与 install.sh 保持一致
-    const packageJsonPath = join(TAKO_CLI_DIR, "package.json");
-    try {
-      await fs.access(packageJsonPath);
-    } catch {
-      await fs.writeFile(
-        packageJsonPath,
-        JSON.stringify({ name: "tako-local", private: true }, null, 2)
-      );
+    let result = await runBunCliAdd({
+      targetVersion: latestVersion,
+      registry: primaryRegistry,
+      configPath,
+      cacheDir,
+      cliDir,
+      bunBin,
+      prefix,
+      onProgress: (msg) => s.update(msg),
+    });
+
+    // 若国内镜像尚未同步最新发版导致拉取失败，自动回退官方 npmjs 重试一次
+    if (result.exitCode !== 0 && !opts?.registry && primaryRegistry !== MIRRORS.global.npm) {
+      await removeLockfiles(cliDir);
+      result = await runBunCliAdd({
+        targetVersion: latestVersion,
+        registry: MIRRORS.global.npm,
+        configPath,
+        cacheDir,
+        cliDir,
+        bunBin,
+        prefix,
+        onProgress: (msg) => s.update(msg),
+      });
     }
 
-    // 在 Tako CLI 目录下执行更新
-    // 使用 bun update --latest 强制更新到最新版本（bun add 受 lockfile 影响可能不会更新）
-    const proc = Bun.spawn(
-      buildCliUpdateCommand(),
-      {
-        cwd: TAKO_CLI_DIR,
-        stdout: "pipe",
-        stderr: "pipe",
-        env: {
-          ...process.env,
-          BUN_CONFIG_REGISTRY: registry,
-        },
-      }
-    );
-
-    const output = await streamBunInstall(proc, prefix, (msg) => s.update(msg));
-    await proc.exited;
-
-    if (proc.exitCode === 0) {
-      // 更新 wrapper script，确保指向新的安装位置
-      // 这是解决从全局安装迁移到本地安装的关键步骤
-      await updateWrapperScript();
-
-      // 埋点：CLI 更新成功
-      track("cli_updated", {
-        from_version: CURRENT_VERSION,
-        to_version: latestVersion,
-      });
-
-      s.stop(`更新成功！已更新到 v${latestVersion}`);
-      return true;
-    } else {
+    if (result.exitCode !== 0) {
       s.stop();
-      log.warn(`更新失败: ${summarizeInstallError(output)}`);
+      log.warn(`更新失败: ${summarizeInstallError(result.output)}`);
       return false;
     }
+
+    if (!opts?.skipWrapperUpdate) {
+      await updateWrapperScript();
+    }
+
+    const verification = await verifyInstalledCliVersion({
+      expectedVersion: latestVersion,
+      currentVersion,
+      cliDir,
+      bunBin,
+    });
+
+    if (!verification.ok) {
+      s.stop();
+      log.warn(
+        t("updater.updateVerifyFailed", {
+          expected: latestVersion,
+          actual: verification.binaryVersion ?? verification.diskVersion ?? currentVersion,
+        }),
+      );
+      return false;
+    }
+
+    const verifiedVersion = verification.binaryVersion ?? latestVersion;
+    track("cli_updated", {
+      from_version: currentVersion,
+      to_version: verifiedVersion,
+    });
+
+    s.stop(`更新成功！已更新到 v${verifiedVersion}`);
+    return true;
   } catch (error) {
     s.stop();
     log.warn(`更新失败: ${summarizeInstallError(error instanceof Error ? error.message : undefined)}`);
@@ -295,58 +356,24 @@ async function performUpdate(latestVersion: string): Promise<boolean> {
   }
 }
 
-/**
- * 删除 lockfile 以确保能更新到最新版本
- */
-async function removeLockfile(): Promise<void> {
-  const fs = await import("fs/promises");
-  const lockfilePath = join(TAKO_CLI_DIR, "bun.lock");
-  try {
-    await fs.unlink(lockfilePath);
-  } catch {
-    // lockfile 不存在，忽略
-  }
-}
-
-/**
- * 安装 Tako CLI 到本地目录（用于迁移）
- */
 async function installToLocal(): Promise<boolean> {
   const fs = await import("fs/promises");
 
   try {
     const registry = await getNpmRegistry();
-
-    // 确保目录存在
     await fs.mkdir(TAKO_CLI_DIR, { recursive: true });
+    await ensureCliPackageJson(TAKO_CLI_DIR);
+    await removeLockfiles(TAKO_CLI_DIR);
 
-    // 初始化 package.json
-    const packageJsonPath = join(TAKO_CLI_DIR, "package.json");
-    try {
-      await fs.access(packageJsonPath);
-    } catch {
-      await fs.writeFile(
-        packageJsonPath,
-        JSON.stringify({ name: "tako-local", private: true }, null, 2)
-      );
-    }
-
-    // 删除 lockfile 确保安装最新版本
-    await removeLockfile();
-
-    // 安装到本地
-    const proc = Bun.spawn(
-      buildCliInstallCommand(),
-      {
-        cwd: TAKO_CLI_DIR,
-        stdout: "pipe",
-        stderr: "pipe",
-        env: {
-          ...process.env,
-          BUN_CONFIG_REGISTRY: registry,
-        },
-      }
-    );
+    const proc = Bun.spawn(buildCliInstallCommand(), {
+      cwd: TAKO_CLI_DIR,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        BUN_CONFIG_REGISTRY: registry,
+      },
+    });
 
     await proc.exited;
     return proc.exitCode === 0;
@@ -355,10 +382,6 @@ async function installToLocal(): Promise<boolean> {
   }
 }
 
-/**
- * 检查是否需要从全局安装迁移到本地安装
- * 修复旧版 wrapper 指向全局目录的问题
- */
 async function migrateIfNeeded(): Promise<boolean> {
   const fs = await import("fs/promises");
   const takoBinDir = join(TAKO_DIR, "bin");
@@ -366,14 +389,11 @@ async function migrateIfNeeded(): Promise<boolean> {
   const takoEntry = join(TAKO_CLI_DIR, "node_modules/tako-cli/dist/index.js");
 
   try {
-    // 检查 wrapper 是否存在
     const wrapperContent = await fs.readFile(wrapperPath, "utf-8");
 
-    // 检查是否是旧版 wrapper（使用 bun run tako-cli）
     if (wrapperContent.includes("bun run tako-cli") || wrapperContent.includes("run tako-cli")) {
       log.info(t("updater.migrating"));
 
-      // 检查本地安装是否存在
       let localExists = false;
       try {
         await fs.access(takoEntry);
@@ -382,7 +402,6 @@ async function migrateIfNeeded(): Promise<boolean> {
         localExists = false;
       }
 
-      // 如果本地不存在，先安装
       if (!localExists) {
         const ms = createSpinner();
         ms.start(t("updater.installingLocally"));
@@ -394,9 +413,8 @@ async function migrateIfNeeded(): Promise<boolean> {
         ms.stop(t("updater.installComplete"));
       }
 
-      // 更新 wrapper
       await updateWrapperScript();
-      return true; // 需要重启
+      return true;
     }
   } catch {
     // wrapper 不存在或读取失败，忽略
@@ -407,21 +425,24 @@ async function migrateIfNeeded(): Promise<boolean> {
 
 /**
  * 检查更新（在启动时调用）
- * 基于本地 TTL 缓存实现 0ms 启动，仅在本地缓存已知存在新版本（且未处于失败退避期）时执行更新。
+ * 基于本地 TTL 缓存实现 0ms 启动，内置版本校验与防死循环熔断，绝不把用户锁死在启动门外。
  */
-export async function checkAndUpdate(opts?: { spawnBackgroundRefresh?: boolean }): Promise<void> {
+export async function checkAndUpdate(opts?: CheckAndUpdateOptions): Promise<void> {
   try {
-    // 首先检查是否需要迁移（从全局安装迁移到本地安装，纯本地文件检查）
     const needsRestart = await migrateIfNeeded();
     if (needsRestart) {
       log.info(t("updater.migrationComplete"));
-      process.exit(0);
+      (opts?.exitImpl ?? process.exit)(0);
+      return;
     }
 
+    const currentVersion = opts?.currentVersion ?? CURRENT_VERSION;
+    const cliDir = opts?.cliDir ?? TAKO_CLI_DIR;
+    const entryPath = opts?.entryPath ?? process.argv[1] ?? "";
     const cache = readUpdateCheckCache();
-    const now = Date.now();
+    const now = opts?.now ?? Date.now();
     const hasCachedUpdate = Boolean(
-      cache?.latestVersion && compareVersions(cache.latestVersion, CURRENT_VERSION) > 0,
+      cache?.latestVersion && compareVersions(cache.latestVersion, currentVersion) > 0,
     );
     const inFailureBackoff = Boolean(
       cache?.latestVersion &&
@@ -432,17 +453,51 @@ export async function checkAndUpdate(opts?: { spawnBackgroundRefresh?: boolean }
 
     if (hasCachedUpdate && !inFailureBackoff) {
       const targetVersion = cache!.latestVersion!;
-      log.warn(t("updater.newVersionAvailable", { version: targetVersion, current: CURRENT_VERSION }));
 
-      const success = await performUpdate(targetVersion);
-      const doneAt = Date.now();
+      if (isRepeatedSameVersionUpdate(cache, targetVersion, currentVersion, now)) {
+        writeUpdateCheckCache({
+          ...cache!,
+          checkedAt: now,
+          latestVersion: targetVersion,
+          lastFailedVersion: targetVersion,
+          lastFailedAt: now,
+        });
+        log.warn(t("updater.updateLoopBreaker", { version: targetVersion, current: currentVersion }));
+        return;
+      }
+
+      if (entryPath && isOfficialEntryPath(entryPath) && !isEntryInsideCliDir(entryPath, cliDir)) {
+        writeUpdateCheckCache({
+          ...cache!,
+          checkedAt: now,
+          latestVersion: targetVersion,
+          lastFailedVersion: targetVersion,
+          lastFailedAt: now,
+        });
+        log.warn(
+          t("updater.updatePathMismatch", {
+            running: entryPath,
+            target: join(cliDir, "node_modules", PACKAGE_NAME),
+          }),
+        );
+        return;
+      }
+
+      log.warn(t("updater.newVersionAvailable", { version: targetVersion, current: currentVersion }));
+
+      const runUpdate = opts?.performUpdateImpl ?? ((v: string) => performUpdate(v, { cliDir, currentVersion }));
+      const success = await runUpdate(targetVersion);
+      const doneAt = opts?.now ?? Date.now();
       if (success) {
         writeUpdateCheckCache({
           checkedAt: doneAt,
           latestVersion: targetVersion,
+          lastAttemptedVersion: targetVersion,
+          lastAttemptedFromVersion: currentVersion,
+          lastAttemptedAt: doneAt,
         });
         log.info(t("updater.pleaseRestart"));
-        process.exit(0);
+        (opts?.exitImpl ?? process.exit)(0);
       } else {
         writeUpdateCheckCache({
           checkedAt: doneAt,
@@ -493,14 +548,20 @@ export async function runUpdateCommand(): Promise<void> {
   const success = await performUpdate(result.latestVersion);
 
   if (success) {
+    const doneAt = Date.now();
     writeUpdateCheckCache({
-      checkedAt: Date.now(),
+      checkedAt: doneAt,
       latestVersion: result.latestVersion,
+      lastAttemptedVersion: result.latestVersion,
+      lastAttemptedFromVersion: CURRENT_VERSION,
+      lastAttemptedAt: doneAt,
     });
     console.log(`更新成功！请重启 tako 以使用新版本。`);
   } else {
     console.error("更新失败，请稍后重试或手动执行:");
-    console.error(`  cd ~/.tako/cli && bun update tako-cli --latest`);
+    console.error(
+      `  cd ~/.tako/cli && ~/.tako/bun/bin/bun add tako-cli@${result.latestVersion} --exact --no-cache --registry=https://registry.npmjs.org`,
+    );
     process.exit(1);
   }
 }
