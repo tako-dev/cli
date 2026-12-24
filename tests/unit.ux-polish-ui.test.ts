@@ -252,11 +252,11 @@ describe("isClientInstalledFast & UX Polish UI / CLI contracts", () => {
         { stdout, stdin, debug: true, exitOnCtrlC: false },
       );
 
-      await Bun.sleep(80);
+      await Bun.sleep(250);
       stdin.write("sk-brand-new-key");
-      await Bun.sleep(40);
-      stdin.write("\\r");
       await Bun.sleep(80);
+      stdin.write("\\r");
+      for (let i = 0; i < 40 && !doneCalled; i++) { await Bun.sleep(50); }
       app.unmount();
 
       const after = await getProviders();
