@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync } from "node:fs";
 import {
   atomicWriteFile,
+  backupAndClearUnifiedSession,
+  restoreOrCleanUnifiedSession,
   cleanupSessionBackupFile,
   isPlaceholderOwnedByStateDir,
   isPlaceholderTokenContent,
@@ -48,14 +50,19 @@ export {
 export function inspectPersonalGoogleAuth(homeDir: string, stateDir: string): PersonalAuthInspection {
   const p = tokenPaths(homeDir, stateDir);
   const cliRaw = readOptionalText(p.cliTokenPath);
+  const cliUnifiedRaw = readOptionalText(p.cliUnifiedTokenPath);
   const hubRaw = readOptionalText(p.hubTokenPath);
 
   const cliIsPlaceholder = cliRaw !== null && isPlaceholderTokenContent(cliRaw);
+  const cliUnifiedIsPlaceholder = cliUnifiedRaw !== null && isPlaceholderTokenContent(cliUnifiedRaw);
   const hubIsPlaceholder = hubRaw !== null && isPlaceholderTokenContent(hubRaw);
   const manifest = readManifest(stateDir);
 
   const hasBackupCli =
-    readVerifiedBackup(stateDir, manifest?.files.cli_token) !== null || existsSync(p.legacyBackupCliPath);
+    readVerifiedBackup(stateDir, manifest?.files.cli_token) !== null ||
+    readVerifiedBackup(stateDir, manifest?.files.cli_unified_token) !== null ||
+    existsSync(p.legacyBackupCliPath) ||
+    existsSync(p.legacyBackupCliUnifiedPath);
   const hasBackupHub =
     readVerifiedBackup(stateDir, manifest?.files.hub_token) !== null || existsSync(p.legacyBackupHubPath);
   const hasBackupIid =
@@ -64,15 +71,21 @@ export function inspectPersonalGoogleAuth(homeDir: string, stateDir: string): Pe
     existsSync(p.legacyBackupInstallIdPath);
   const hasBackupAppStorage = readVerifiedBackup(stateDir, manifest?.files.app_storage) !== null;
 
+  const hasLivePersonalCliLegacy = cliRaw !== null && cliRaw.trim().length > 0 && !cliIsPlaceholder;
+  const hasLivePersonalCliUnified =
+    cliUnifiedRaw !== null && cliUnifiedRaw.trim().length > 0 && !cliUnifiedIsPlaceholder;
+
   return {
-    hasLivePersonalCliToken: cliRaw !== null && cliRaw.trim().length > 0 && !cliIsPlaceholder,
+    hasLivePersonalCliToken: hasLivePersonalCliLegacy || hasLivePersonalCliUnified,
+    hasLivePersonalCliUnifiedToken: hasLivePersonalCliUnified,
     hasLivePersonalHubToken: hubRaw !== null && hubRaw.trim().length > 0 && !hubIsPlaceholder,
-    hasLivePlaceholder: cliIsPlaceholder || hubIsPlaceholder,
+    hasLivePlaceholder: cliIsPlaceholder || cliUnifiedIsPlaceholder || hubIsPlaceholder,
     hasBackupCliToken: hasBackupCli,
     hasBackupHubToken: hasBackupHub,
     hasBackupInstallationId: hasBackupIid,
     hasBackupAppStorage,
     cliTokenPath: p.cliTokenPath,
+    cliUnifiedTokenPath: p.cliUnifiedTokenPath,
     hubTokenPath: p.hubTokenPath,
     backupDir: p.backupDir,
   };
@@ -105,19 +118,43 @@ export function writePlaceholderTokens(
       2,
     ) + "\n";
   const cloudHash = sha256Hex(payload);
+  const unifiedPayload =
+    JSON.stringify(
+      {
+        ...JSON.parse(payload),
+        unified: true,
+      },
+      null,
+      2,
+    ) + "\n";
+  const unifiedCloudHash = sha256Hex(unifiedPayload);
 
   let backedUpThisRun = false;
-  const targets: Array<{ key: "cli_token" | "hub_token"; livePath: string; bakName: string }> = [
-    { key: "cli_token", livePath: p.cliTokenPath, bakName: "antigravity-oauth-token.bak" },
-    { key: "hub_token", livePath: p.hubTokenPath, bakName: "jetski-standalone-oauth-token.bak" },
+  const targets: Array<{
+    key: "cli_token" | "cli_unified_token" | "hub_token";
+    livePath: string;
+    bakName: string;
+    targetCloudHash: string;
+  }> = [
+    { key: "cli_token", livePath: p.cliTokenPath, bakName: "antigravity-oauth-token.bak", targetCloudHash: cloudHash },
+    {
+      key: "cli_unified_token",
+      livePath: p.cliUnifiedTokenPath,
+      bakName: "antigravity-oauth-token-unified.bak",
+      targetCloudHash: unifiedCloudHash,
+    },
+    {
+      key: "hub_token",
+      livePath: p.hubTokenPath,
+      bakName: "jetski-standalone-oauth-token.bak",
+      targetCloudHash: cloudHash,
+    },
   ];
 
   for (const target of targets) {
     const liveRaw = readOptionalText(target.livePath);
     const prev = manifest.files[target.key];
     if (liveRaw && liveRaw.trim() && !isPlaceholderTokenContent(liveRaw)) {
-      // Real personal token on disk: ALWAYS snapshot into a fresh isolated backup file so a
-      // newer personal login between seat runs is never silently discarded.
       const snap = writeIsolatedBackup(stateDir, target.bakName, liveRaw);
       const oldAbs = resolveSafeBackupPath(stateDir, prev?.backupRelPath);
       if (oldAbs) supersededBackups.push(oldAbs);
@@ -126,18 +163,23 @@ export function writePlaceholderTokens(
         backedUp: true,
         backupRelPath: snap.relPath,
         backupHash: snap.hash,
-        cloudHash,
+        cloudHash: target.targetCloudHash,
       };
       backedUpThisRun = true;
     } else if (prev && readVerifiedBackup(stateDir, prev)) {
-      manifest.files[target.key] = { ...prev, cloudHash };
+      manifest.files[target.key] = { ...prev, cloudHash: target.targetCloudHash };
     } else {
-      manifest.files[target.key] = { existedBefore: false, backedUp: false, cloudHash };
+      manifest.files[target.key] = { existedBefore: false, backedUp: false, cloudHash: target.targetCloudHash };
     }
   }
 
-  // Write placeholder token files atomically (0600)
+  if (backupAndClearUnifiedSession(p.cliUnifiedSessionPath, stateDir, manifest, supersededBackups)) {
+    backedUpThisRun = true;
+  }
+
+  // Write placeholder token files atomically (0600) for legacy CLI, agy 1.6.3+ unified CLI, and Hub/IDE
   atomicWriteFile(p.cliTokenPath, payload, 0o600);
+  atomicWriteFile(p.cliUnifiedTokenPath, unifiedPayload, 0o600);
   atomicWriteFile(p.hubTokenPath, payload, 0o600);
 
   // Ensure settings.json has useAiCredits:false when absent, tracking fresh creation for clean restore
@@ -173,10 +215,12 @@ export function writePlaceholderTokens(
   const hasAnyBackup =
     backedUpThisRun ||
     readVerifiedBackup(stateDir, manifest.files.cli_token) !== null ||
+    readVerifiedBackup(stateDir, manifest.files.cli_unified_token) !== null ||
     readVerifiedBackup(stateDir, manifest.files.hub_token) !== null;
 
   return {
     cliTokenPath: p.cliTokenPath,
+    cliUnifiedTokenPath: p.cliUnifiedTokenPath,
     hubTokenPath: p.hubTokenPath,
     personalBackedUp: hasAnyBackup,
   };
@@ -427,11 +471,15 @@ export function restorePersonalOrClearPlaceholder(
     if (!claimUntraced) {
       throw new UntracedSeatPlaceholderError();
     }
-    for (const livePath of [p.cliTokenPath, p.hubTokenPath]) {
+    for (const livePath of [p.cliUnifiedTokenPath, p.cliTokenPath, p.hubTokenPath]) {
       const liveRaw = readOptionalText(livePath);
       if (liveRaw !== null && isPlaceholderTokenContent(liveRaw)) {
         if (safeUnlink(livePath)) res.clearedPlaceholders++;
       }
+    }
+    const untracedSession = readOptionalText(p.cliUnifiedSessionPath);
+    if (untracedSession !== null && untracedSession === "") {
+      safeUnlink(p.cliUnifiedSessionPath);
     }
     return res;
   }
@@ -441,9 +489,14 @@ export function restorePersonalOrClearPlaceholder(
 
   const backupsToRemove: string[] = [];
 
-  // 1. Restore or clear CLI & Hub OAuth tokens
-  const tokenTargets: Array<{ key: "cli_token" | "hub_token"; livePath: string; flag: "restoredCli" | "restoredHub" }> = [
+  // 1. Restore or clear CLI (legacy + agy 1.6.3+ unified) & Hub OAuth tokens
+  const tokenTargets: Array<{
+    key: "cli_token" | "cli_unified_token" | "hub_token";
+    livePath: string;
+    flag: "restoredCli" | "restoredHub";
+  }> = [
     { key: "cli_token", livePath: p.cliTokenPath, flag: "restoredCli" },
+    { key: "cli_unified_token", livePath: p.cliUnifiedTokenPath, flag: "restoredCli" },
     { key: "hub_token", livePath: p.hubTokenPath, flag: "restoredHub" },
   ];
   for (const target of tokenTargets) {
@@ -465,6 +518,9 @@ export function restorePersonalOrClearPlaceholder(
       if (safeUnlink(target.livePath)) res.clearedPlaceholders++;
     }
   }
+
+  // 1b. Restore or clean agy 1.6.3+ unified session sidecar
+  restoreOrCleanUnifiedSession(p.cliUnifiedSessionPath, stateDir, manifest.files.cli_unified_session, backupsToRemove);
 
   // 2. Restore personal installation_id or remove fresh-machine cloud installation_id residue
   const iidTargets: Array<{ key: "cli_iid" | "hub_iid"; livePath: string }> = [

@@ -16,6 +16,8 @@ export const PLACEHOLDER_ACCESS_PREFIX = "ya29.tako-seat.";
 
 export type ManagedFileKey =
   | "cli_token"
+  | "cli_unified_token"
+  | "cli_unified_session"
   | "hub_token"
   | "cli_iid"
   | "hub_iid"
@@ -45,6 +47,7 @@ export interface GeminiSessionManifest {
 
 export interface PersonalAuthInspection {
   hasLivePersonalCliToken: boolean;
+  hasLivePersonalCliUnifiedToken: boolean;
   hasLivePersonalHubToken: boolean;
   hasLivePlaceholder: boolean;
   hasBackupCliToken: boolean;
@@ -52,12 +55,14 @@ export interface PersonalAuthInspection {
   hasBackupInstallationId: boolean;
   hasBackupAppStorage: boolean;
   cliTokenPath: string;
+  cliUnifiedTokenPath: string;
   hubTokenPath: string;
   backupDir: string;
 }
 
 export interface PlaceholderWriteResult {
   cliTokenPath: string;
+  cliUnifiedTokenPath: string;
   hubTokenPath: string;
   personalBackedUp: boolean;
 }
@@ -167,6 +172,8 @@ export function tokenPaths(homeDir: string, stateDir: string) {
     hubDir,
     backupDir,
     cliTokenPath: join(cliDir, "antigravity-oauth-token"),
+    cliUnifiedTokenPath: join(cliDir, "antigravity-oauth-token-unified"),
+    cliUnifiedSessionPath: join(cliDir, "antigravity-oauth-token-unified-session"),
     hubTokenPath: join(geminiDir, "jetski-standalone-oauth-token"),
     cliInstallIdPath: join(cliDir, "installation_id"),
     hubInstallIdPath: join(hubDir, "installation_id"),
@@ -176,6 +183,7 @@ export function tokenPaths(homeDir: string, stateDir: string) {
     bindPath: join(backupDir, "gemini-placeholder.bind"),
     // Legacy single-slot paths kept read-only for backward inspection only (never overwritten)
     legacyBackupCliPath: join(backupDir, "antigravity-oauth-token.bak"),
+    legacyBackupCliUnifiedPath: join(backupDir, "antigravity-oauth-token-unified.bak"),
     legacyBackupHubPath: join(backupDir, "jetski-standalone-oauth-token.bak"),
     legacyBackupInstallIdPath: join(backupDir, "antigravity_installation_id.bak"),
   };
@@ -290,7 +298,7 @@ export function readLivePlaceholderTokens(homeDir: string): {
   const p = tokenPaths(homeDir, "");
   const tokens: string[] = [];
   const hashes: string[] = [];
-  for (const livePath of [p.cliTokenPath, p.hubTokenPath]) {
+  for (const livePath of [p.cliUnifiedTokenPath, p.cliTokenPath, p.hubTokenPath]) {
     const raw = readOptionalText(livePath);
     if (!raw || !isPlaceholderTokenContent(raw)) continue;
     const tok = extractPlaceholderAccessToken(raw);
@@ -318,4 +326,62 @@ export function isPlaceholderOwnedByStateDir(homeDir: string, stateDir: string):
   const manifest = readManifest(stateDir);
   if (manifest?.tokenHash && manifest.tokenHash === liveHash) return true;
   return false;
+}
+
+
+export function backupAndClearUnifiedSession(
+  sessionPath: string,
+  stateDir: string,
+  manifest: GeminiSessionManifest,
+  supersededBackups: string[],
+): boolean {
+  const emptyHash = sha256Hex("");
+  const live = readOptionalText(sessionPath);
+  const prev = manifest.files.cli_unified_session;
+  let backedUp = false;
+  if (live !== null) {
+    const isOurSeatSession = Boolean(prev?.cloudHash && prev.cloudHash === sha256Hex(live));
+    if (!isOurSeatSession && live.length > 0) {
+      const snap = writeIsolatedBackup(stateDir, "antigravity-oauth-token-unified-session.bak", live);
+      const oldAbs = resolveSafeBackupPath(stateDir, prev?.backupRelPath);
+      if (oldAbs) supersededBackups.push(oldAbs);
+      manifest.files.cli_unified_session = {
+        existedBefore: true,
+        backedUp: true,
+        backupRelPath: snap.relPath,
+        backupHash: snap.hash,
+        cloudHash: emptyHash,
+      };
+      backedUp = true;
+    } else if (prev && readVerifiedBackup(stateDir, prev)) {
+      manifest.files.cli_unified_session = { ...prev, cloudHash: emptyHash };
+    } else if (!prev) {
+      manifest.files.cli_unified_session = { existedBefore: true, backedUp: false, cloudHash: emptyHash };
+    }
+  } else if (prev && readVerifiedBackup(stateDir, prev)) {
+    manifest.files.cli_unified_session = { ...prev, cloudHash: emptyHash };
+  } else {
+    manifest.files.cli_unified_session = { existedBefore: false, backedUp: false, cloudHash: emptyHash };
+  }
+  atomicWriteFile(sessionPath, "", 0o600);
+  return backedUp;
+}
+
+export function restoreOrCleanUnifiedSession(
+  sessionPath: string,
+  stateDir: string,
+  entry: ManagedFileEntry | undefined,
+  backupsToRemove: string[],
+): void {
+  if (!entry) return;
+  const live = readOptionalText(sessionPath);
+  const verifiedBak = readVerifiedBackup(stateDir, entry);
+  if (verifiedBak) {
+    if (live === null || !entry.cloudHash || sha256Hex(live) === entry.cloudHash) {
+      atomicWriteFile(sessionPath, verifiedBak.raw, 0o600);
+    }
+    backupsToRemove.push(verifiedBak.path);
+  } else if (!entry.existedBefore && entry.cloudHash && live !== null && sha256Hex(live) === entry.cloudHash) {
+    safeUnlink(sessionPath);
+  }
 }
