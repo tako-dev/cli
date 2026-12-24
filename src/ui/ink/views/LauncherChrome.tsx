@@ -245,6 +245,27 @@ export function LauncherOptionsSection({
             </Box>
           );
         }
+        if (row.kind === "seat-mode") {
+          return (
+            <Box key="seat-mode-entry" paddingLeft={1}>
+              <Box flexGrow={1} gap={1}>
+                <Text color={focused ? "cyan" : undefined} bold={focused}>
+                  {focused ? "▸" : " "}
+                </Text>
+                <Text bold={focused} color={focused ? "cyan" : undefined}>
+                  {row.title}:
+                </Text>
+                <Text color="cyan">
+                  {zh ? "选车 / 零重启换席" : "pick seat / hot-switch"}
+                </Text>
+                <Text dimColor>›</Text>
+              </Box>
+              {focused && (
+                <Text dimColor>{zh ? "Enter 或按 e 打开云端坐席 TUI" : "Enter or e for Cloud Seat TUI"}</Text>
+              )}
+            </Box>
+          );
+        }
         return (
           <Box key="provider-entry" paddingLeft={1}>
             <Box flexGrow={1} gap={1}>
@@ -273,10 +294,12 @@ export function LauncherOptionsSection({
 export function LauncherFooter({
   focus,
   resumeUnsupported,
+  seatAllowed = false,
   zh,
 }: {
   focus: LauncherFocus;
   resumeUnsupported: boolean;
+  seatAllowed?: boolean;
   zh: boolean;
 }) {
   return (
@@ -307,6 +330,12 @@ export function LauncherFooter({
           <Text dimColor bold>m</Text><Text dimColor>{zh ? "模型" : "model"}</Text>
           <Text dimColor>│</Text>
           <Text dimColor bold>p</Text><Text dimColor>{zh ? "服务商" : "provider"}</Text>
+          {seatAllowed && (
+            <>
+              <Text dimColor>│</Text>
+              <Text color="cyan" bold>e</Text><Text color="cyan">{zh ? "云端坐席" : "seats"}</Text>
+            </>
+          )}
           <Text dimColor>│</Text>
           <Text dimColor bold>v</Text><Text dimColor>{zh ? "版本" : "version"}</Text>
           <Text dimColor>│</Text>
@@ -325,6 +354,12 @@ export function LauncherFooter({
           <Text dimColor bold>m</Text><Text dimColor>{zh ? "模型" : "model"}</Text>
           <Text dimColor>│</Text>
           <Text dimColor bold>p</Text><Text dimColor>{zh ? "服务商" : "provider"}</Text>
+          {seatAllowed && (
+            <>
+              <Text dimColor>│</Text>
+              <Text color="cyan" bold>e</Text><Text color="cyan">{zh ? "云端坐席" : "seats"}</Text>
+            </>
+          )}
           <Text dimColor>│</Text>
           <Text dimColor bold>v</Text><Text dimColor>{zh ? "版本" : "version"}</Text>
           <Text dimColor>│</Text>

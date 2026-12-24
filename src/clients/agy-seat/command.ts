@@ -53,6 +53,16 @@ const KNOWN_SUBCOMMANDS = new Set([
 ]);
 
 export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
+  if (rawArgs.length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
+    const { startSeatTui } = await import("../../ui/ink/views/SeatMenuView");
+    const picked = await startSeatTui();
+    if (!picked) return 0;
+    const nextArgs = ["start", picked.client];
+    if (picked.accountCode) nextArgs.push("--account", picked.accountCode);
+    if (picked.restoreOnExit) nextArgs.push("--restore-on-exit");
+    return runAgySeatCommand(nextArgs);
+  }
+
   const first = rawArgs[0]?.toLowerCase();
   let sub = "start";
   let rest = rawArgs;
@@ -144,9 +154,17 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
       } else {
         for (const v of vehicles) {
           const mark = v.is_current_lease ? "*" : " ";
-          const quotaText = v.quota_known ? `${v.remaining_quota_pct.toFixed(0)}%` : "未知/待核验";
+          const totalU = Math.max(1, v.total_units || v.pro_units || 1);
+          const availU = Math.max(0, v.available_units ?? Math.max(0, totalU - (v.sold_units ?? 0)));
+          const maxC = Math.max(1, v.max_carpoolers || v.max_seats || 3);
+          const actC = v.active_carpoolers ?? (v.active_seats + v.reserved_seats);
+          const maxDev = v.max_devices || 8;
+          const unitPrice = v.unit_seat_price_cny || 75;
+          const quotaText = v.quota_known
+            ? `5h ${v.window_5h_pct.toFixed(0)}% / 周 ${v.window_7d_pct.toFixed(0)}%`
+            : "未知/待核验";
           console.log(
-            ` ${mark} ${v.account_code.padEnd(20)} | ${v.provider.toUpperCase().padEnd(6)} | ${v.tier_label.padEnd(24)} | 余量:${quotaText} | 空余 ${v.available_seats}/${v.max_seats} 席 | ¥${v.seat_price_cny}/席`,
+            ` ${mark} ${v.account_code.padEnd(20)} | ${v.provider.toUpperCase().padEnd(6)} | ${v.tier_label.padEnd(24)} | ${quotaText} | 剩 ${availU}/${totalU} 席 · 拼 ${actC}/${maxC} 人 · 限${maxDev}台 | ¥${unitPrice}/席`,
           );
         }
       }
