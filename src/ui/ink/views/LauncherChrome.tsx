@@ -184,6 +184,7 @@ export function LauncherOptionsSection({
   color,
   currentProv,
   provName,
+  agySeat,
   zh,
 }: {
   optionRows: OptionRow[];
@@ -194,6 +195,7 @@ export function LauncherOptionsSection({
   color: string;
   currentProv: Provider | undefined;
   provName: string;
+  agySeat?: AgySeatModeState;
   zh: boolean;
 }) {
   return (
@@ -245,23 +247,32 @@ export function LauncherOptionsSection({
             </Box>
           );
         }
-        if (row.kind === "seat-mode") {
+        if (row.kind === "seat-mode" && agySeat) {
+          const view = formatAgySeatSummary(agySeat, zh);
+          const isCloud = agySeat.mode === "cloud";
           return (
-            <Box key="seat-mode-entry" paddingLeft={1}>
-              <Box flexGrow={1} gap={1}>
-                <Text color={focused ? "cyan" : undefined} bold={focused}>
-                  {focused ? "▸" : " "}
+            <Box key="seat-mode-entry" flexDirection="column">
+              <Box paddingLeft={1}>
+                <Box flexGrow={1} gap={1}>
+                  <Text color={focused ? "cyan" : undefined} bold={focused}>
+                    {focused ? "▸" : " "}
+                  </Text>
+                  <Text bold={focused} color={focused ? "cyan" : undefined}>
+                    {row.title}:
+                  </Text>
+                  <Text color={view.needsPurchase ? "yellow" : isCloud ? "cyan" : "green"} bold={isCloud}>
+                    {view.badge}
+                  </Text>
+                  <Text dimColor>⇄</Text>
+                </Box>
+                <Text color={view.needsPurchase ? "yellow" : undefined} dimColor={!view.needsPurchase}>
+                  {view.detail}
                 </Text>
-                <Text bold={focused} color={focused ? "cyan" : undefined}>
-                  {row.title}:
-                </Text>
-                <Text color="cyan">
-                  {zh ? "选号启动 agy 命令行" : "launch agy CLI with cloud seat"}
-                </Text>
-                <Text dimColor>›</Text>
               </Box>
-              {focused && (
-                <Text dimColor>{zh ? "Enter 或按 e 切换/启动云端 CLI 模式" : "Enter or e for Cloud Seat CLI"}</Text>
+              {agySeat.notice && (
+                <Box paddingLeft={3}>
+                  <Text color="yellow">{agySeat.notice}</Text>
+                </Box>
               )}
             </Box>
           );
@@ -295,11 +306,13 @@ export function LauncherFooter({
   focus,
   resumeUnsupported,
   seatAllowed = false,
+  seatCloudActive = false,
   zh,
 }: {
   focus: LauncherFocus;
   resumeUnsupported: boolean;
   seatAllowed?: boolean;
+  seatCloudActive?: boolean;
   zh: boolean;
 }) {
   return (
@@ -333,7 +346,7 @@ export function LauncherFooter({
           {seatAllowed && (
             <>
               <Text dimColor>│</Text>
-              <Text color="cyan" bold>e</Text><Text color="cyan">{zh ? "云端坐席" : "seats"}</Text>
+              <Text color="cyan" bold>e</Text><Text color="cyan">{seatCloudActive ? (zh ? "切本地" : "local") : (zh ? "切云端" : "cloud")}</Text>{seatCloudActive && (<><Text dimColor>│</Text><Text color="cyan" bold>o</Text><Text color="cyan">{zh ? "购席" : "buy"}</Text></>)}
             </>
           )}
           <Text dimColor>│</Text>
@@ -357,7 +370,7 @@ export function LauncherFooter({
           {seatAllowed && (
             <>
               <Text dimColor>│</Text>
-              <Text color="cyan" bold>e</Text><Text color="cyan">{zh ? "云端坐席" : "seats"}</Text>
+              <Text color="cyan" bold>e</Text><Text color="cyan">{seatCloudActive ? (zh ? "切本地" : "local") : (zh ? "切云端" : "cloud")}</Text>{seatCloudActive && (<><Text dimColor>│</Text><Text color="cyan" bold>o</Text><Text color="cyan">{zh ? "购席" : "buy"}</Text></>)}
             </>
           )}
           <Text dimColor>│</Text>
