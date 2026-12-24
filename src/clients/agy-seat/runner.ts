@@ -433,9 +433,15 @@ export async function runSeatSession(
       childArgs.push(...flags.extraArgs);
     }
 
-    console.log(
-      `✓ 云端席位就绪：${lease.account_code} (${lease.account_email}) · 槽位 #${lease.slot_no}${lease.max_seats ? `/${lease.max_seats}` : ""} · 自动换席=${autoSwitchEnabled ? "开" : "关"} · 余额 ¥${lease.remain_cny.toFixed(2)}${tokResult.personalBackedUp ? " · 原个人账号已备份" : ""}`,
-    );
+    if (clientKind === "cli") {
+      console.log(
+        `\n☁ [当前模式：云端坐席 CLI] 账号：${lease.account_code} · 自动换高额度=${autoSwitchEnabled ? "开" : "关"}${tokResult.personalBackedUp ? " · 退出后自动还原个人号" : ""}\n`,
+      );
+    } else {
+      console.log(
+        `✓ 云端席位就绪：${lease.account_code} (${lease.account_email}) · 槽位 #${lease.slot_no}${lease.max_seats ? `/${lease.max_seats}` : ""} · 自动换席=${autoSwitchEnabled ? "开" : "关"} · 余额 ¥${lease.remain_cny.toFixed(2)}${tokResult.personalBackedUp ? " · 原个人账号已备份" : ""}`,
+      );
+    }
 
     const exitCode = await new Promise<number>((resolveExit) => {
       const child = spawn(binPath!, childArgs, {

@@ -256,12 +256,12 @@ export function LauncherOptionsSection({
                   {row.title}:
                 </Text>
                 <Text color="cyan">
-                  {zh ? "选车 / 零重启换席" : "pick seat / hot-switch"}
+                  {zh ? "选号启动 agy 命令行" : "launch agy CLI with cloud seat"}
                 </Text>
                 <Text dimColor>›</Text>
               </Box>
               {focused && (
-                <Text dimColor>{zh ? "Enter 或按 e 打开云端坐席 TUI" : "Enter or e for Cloud Seat TUI"}</Text>
+                <Text dimColor>{zh ? "Enter 或按 e 切换/启动云端 CLI 模式" : "Enter or e for Cloud Seat CLI"}</Text>
               )}
             </Box>
           );

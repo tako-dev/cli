@@ -1,9 +1,11 @@
 /**
- * Tako Cloud Seat Interactive TUI (Ink)
+ * Tako Cloud Seat Interactive TUI (Ink) — CLI-only
  *
  * 复用于两个入口：
  *   1. `tako` 主 TUI 菜单（白名单用户可见，按 `e` 或在 Antigravity 选项卡选择「云端坐席」）
- *   2. `tako agy seat`（TTY 无参数直接进入交互式选车面板）
+ *   2. `tako agy seat`（TTY 无参数直接进入交互式选号面板）
+ *
+ * 注：桌面版 Antigravity 启动与模式切换统一由 Tako Switch 管理，CLI 内只负责命令行模式。
  */
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Box, Text, render, useInput } from "ink";
@@ -33,14 +35,14 @@ import { getLocale } from "../../../i18n";
 import { Divider } from "./LauncherChrome";
 
 export interface SeatTuiLaunchAction {
-  client: "cli" | "hub";
+  client: "cli";
   accountCode?: string;
   projectPath?: string;
   restoreOnExit: boolean;
 }
 
 export type SeatMenuItem =
-  | { kind: "action"; id: "start-cli" | "start-hub" | "switch-auto" | "release"; label: string; hint: string; accent: string }
+  | { kind: "action"; id: "start-cli" | "switch-auto" | "release"; label: string; hint: string; accent: string }
   | { kind: "vehicle"; vehicle: CarpoolVehicleCard };
 
 function fmtPct(v: number | undefined | null): string {
@@ -48,53 +50,48 @@ function fmtPct(v: number | undefined | null): string {
   return `${Math.round(v)}%`;
 }
 
-export function formatSeatVehicleRow(v: CarpoolVehicleCard): {
+export function formatSeatVehicleRow(v: CarpoolVehicleCard, zh = true): {
   badge: string;
   badgeColor: string;
   title: string;
   quota: string;
-  capacity: string;
+  statusText: string;
 } {
-  const totalU = Math.max(1, v.total_units || v.pro_units || 1);
-  const availU = Math.max(0, v.available_units ?? Math.max(0, totalU - (v.sold_units ?? 0)));
-  const maxC = Math.max(1, v.max_carpoolers || v.max_seats || 3);
-  const actC = v.active_carpoolers ?? (v.active_seats + v.reserved_seats);
-  const maxDev = v.max_devices || 8;
-  const unitPrice = v.unit_seat_price_cny || 75;
+  const onlineCount = Math.max(0, v.active_seats ?? 0);
 
-  let badge = "可拼";
+  let badge = zh ? "可用" : "ready";
   let badgeColor = "green";
   if (v.is_current_lease) {
-    badge = "★当前";
+    badge = zh ? "★当前" : "★active";
     badgeColor = "cyan";
-  } else if (v.is_pinned_by_me) {
-    badge = "我的车";
-    badgeColor = "blue";
-  } else if (v.is_exclusive_locked) {
-    badge = "独享";
-    badgeColor = "yellow";
   } else if (v.status !== "active") {
-    badge = "冷却";
+    badge = zh ? "冷却中" : "cooldown";
     badgeColor = "gray";
-  } else if (availU <= 0 || actC >= maxC) {
-    badge = "满员";
-    badgeColor = "gray";
+  } else if (v.is_pinned_by_me) {
+    badge = zh ? "已绑定" : "pinned";
+    badgeColor = "blue";
   }
 
   const quota = v.quota_known
-    ? `5h ${fmtPct(v.window_5h_pct)} / 周 ${fmtPct(v.window_7d_pct)}${
-        v.my_usable_5h_pct !== undefined ? ` · 我的5h ${fmtPct(v.my_usable_5h_pct)}` : ""
-      }`
-    : "待探活";
+    ? `5h ${fmtPct(v.window_5h_pct)} / ${zh ? "周" : "7d"} ${fmtPct(v.window_7d_pct)}`
+    : zh
+      ? "额度检测中"
+      : "probing";
 
-  const capacity = `剩 ${availU}/${totalU}席 · 拼 ${actC}/${maxC}人 · 限${maxDev}台 · ¥${unitPrice}/席`;
+  const scope = v.visibility === "invite_only" ? (zh ? "私有" : "private") : (zh ? "共享" : "shared");
+  const statusText =
+    v.status !== "active"
+      ? `${scope} · ${zh ? "暂不可用" : "cooling"}`
+      : onlineCount > 0
+        ? `${scope} · ${zh ? `${onlineCount} 台在线` : `${onlineCount} online`}`
+        : `${scope} · ${zh ? "空闲" : "idle"}`;
 
   return {
     badge,
     badgeColor,
     title: v.account_code,
     quota,
-    capacity,
+    statusText,
   };
 }
 
@@ -108,37 +105,46 @@ export function buildSeatMenuItems(
     {
       kind: "action",
       id: "start-cli",
-      label: zh ? "⚡ 自动领高额度席位启动 Antigravity CLI" : "⚡ Launch Antigravity CLI (auto highest quota)",
-      hint: zh ? "退出自动还原个人号" : "auto-restore personal auth",
+      label: isActive
+        ? zh
+          ? "▶ 用当前云端号启动 agy 命令行"
+          : "▶ Start agy CLI with current cloud seat"
+        : zh
+          ? "▶ 用云端号启动 agy 命令行（自动选高额度）"
+          : "▶ Start agy CLI with cloud seat (auto highest quota)",
+      hint: zh ? "仅本次终端走云端，退出自动还原" : "this CLI session only, auto-restores on exit",
       accent: "green",
     },
-    {
-      kind: "action",
-      id: "start-hub",
-      label: zh ? "🖥 自动领高额度席位启动 Antigravity 桌面版" : "🖥 Launch Antigravity Desktop Hub (auto seat)",
-      hint: zh ? "桌面版免重启切席" : "desktop zero-restart",
-      accent: "cyan",
-    },
-    {
-      kind: "action",
-      id: "switch-auto",
-      label: zh ? "🔄 零重启热切换至更高额度车舱 (switch auto)" : "🔄 Zero-restart hot switch (switch auto)",
-      hint: isActive ? (zh ? "立即切换并刷新" : "switch now") : (zh ? "需先持有在线席位" : "requires active seat"),
-      accent: "yellow",
-    },
   ];
+
   if (isActive) {
-    items.push({
-      kind: "action",
-      id: "release",
-      label: zh ? "↩ 归还云端坐席并无损还原个人登录态" : "↩ Release Cloud Seat & restore personal auth",
-      hint: zh ? "安全释放占位" : "safe restore",
-      accent: "red",
-    });
+    items.push(
+      {
+        kind: "action",
+        id: "switch-auto",
+        label: zh ? "↻ 换一个额度更高的云端账号" : "↻ Switch to a higher-quota cloud account",
+        hint: zh ? "立即切换并刷新" : "switch now",
+        accent: "yellow",
+      },
+      {
+        kind: "action",
+        id: "release",
+        label: zh ? "↩ 退出云端坐席，恢复我自己的个人号" : "↩ Exit cloud seat & restore personal account",
+        hint: zh ? "释放占位并还原登录" : "release & restore",
+        accent: "red",
+      },
+    );
   }
-  const geminiVehicles = (hall?.vehicles ?? []).filter(
-    (v) => v.provider.toLowerCase() === "gemini",
-  );
+
+  const geminiVehicles = (hall?.vehicles ?? [])
+    .filter((v) => v.provider.toLowerCase() === "gemini")
+    .sort((a, b) => {
+      if (a.is_current_lease !== b.is_current_lease) return a.is_current_lease ? -1 : 1;
+      const aActive = a.status === "active" ? 1 : 0;
+      const bActive = b.status === "active" ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      return (b.window_5h_pct ?? -1) - (a.window_5h_pct ?? -1);
+    });
   for (const vehicle of geminiVehicles) {
     items.push({ kind: "vehicle", vehicle });
   }
@@ -219,7 +225,7 @@ export function SeatMenuView({
         setError(zh ? "未检测到 Tako 登录凭证" : "No Tako credential found");
         return;
       }
-      setBusyMsg(zh ? `正在零重启切换到 ${targetAccount}...` : `Switching to ${targetAccount}...`);
+      setBusyMsg(zh ? `正在切换到 ${targetAccount}...` : `Switching to ${targetAccount}...`);
       setError(null);
       setNotice(null);
       try {
@@ -236,8 +242,8 @@ export function SeatMenuView({
         verifySwitchReceipt(switched, proof.receipt.account_code);
         setNotice(
           switched.switched
-            ? `✓ 已零重启热切换到 ${switched.account_code}（#${switched.lease.slot_no} 席）`
-            : `当前已在最优席位 ${switched.account_code}（#${switched.lease.slot_no} 席）`,
+            ? `✓ 已切换到云端账号 ${switched.account_code}`
+            : `当前已在使用最高额度账号 ${switched.account_code}`,
         );
         await loadData();
       } catch (err) {
@@ -250,7 +256,7 @@ export function SeatMenuView({
   );
 
   const executeRelease = useCallback(async () => {
-    setBusyMsg(zh ? "正在归还坐席并还原个人登录态..." : "Releasing seat...");
+    setBusyMsg(zh ? "正在退出云端坐席并恢复个人号..." : "Releasing cloud seat...");
     setError(null);
     setNotice(null);
     let lock: ReturnType<typeof acquireSeatLock> | null = null;
@@ -269,7 +275,7 @@ export function SeatMenuView({
       }
       restorePersonalOrClearPlaceholder(creds.homeDir, creds.stateDir);
       clearSeatReceipt(creds.homeDir);
-      setNotice(zh ? "✓ 已归还云端坐席并无损还原个人登录态" : "✓ Seat released and personal auth restored");
+      setNotice(zh ? "✓ 已退出云端坐席，恢复为你的本地个人号" : "✓ Cloud seat exited and personal account restored");
       await loadData();
     } catch (err) {
       setError(formatSeatError(err));
@@ -300,15 +306,6 @@ export function SeatMenuView({
     const cur = items[cursor];
     if (!cur) return;
 
-    if (input === "h" && cur.kind === "vehicle") {
-      onLaunch({
-        client: "hub",
-        accountCode: cur.vehicle.account_code,
-        projectPath,
-        restoreOnExit: true,
-      });
-      return;
-    }
     if (input === "w" && cur.kind === "vehicle") {
       void executeSwitch(cur.vehicle.account_code);
       return;
@@ -317,8 +314,6 @@ export function SeatMenuView({
       if (cur.kind === "action") {
         if (cur.id === "start-cli") {
           onLaunch({ client: "cli", projectPath, restoreOnExit: true });
-        } else if (cur.id === "start-hub") {
-          onLaunch({ client: "hub", projectPath, restoreOnExit: true });
         } else if (cur.id === "switch-auto") {
           void executeSwitch("auto");
         } else if (cur.id === "release") {
@@ -337,7 +332,6 @@ export function SeatMenuView({
 
   const activeLease = status?.active ? status.lease : undefined;
   const userName = hall?.user?.username || status?.tako_user?.username || "Tako";
-  const remainCNY = hall?.user?.remain_cny;
   const vehicleStartIdx = items.findIndex((it) => it.kind === "vehicle");
 
   return (
@@ -345,34 +339,38 @@ export function SeatMenuView({
       <Box flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1} paddingY={0}>
         <Box justifyContent="space-between">
           <Box gap={1}>
-            <Text bold color="cyan">☁ Tako 云端坐席</Text>
-            <Text dimColor>│</Text>
-            <Text dimColor>{creds.gatewayUrl}</Text>
+            <Text bold color="cyan">☁ Antigravity CLI · {zh ? "云端坐席" : "Cloud Seat"}</Text>
           </Box>
-          <Box gap={1}>
-            <Text dimColor>{userName}</Text>
-            {remainCNY !== undefined && (
-              <Text color="green" bold>¥{remainCNY.toFixed(2)}</Text>
-            )}
-          </Box>
+          <Text dimColor>{userName}</Text>
         </Box>
 
         <Box marginTop={0} gap={1}>
-          <Text dimColor>{zh ? "当前持席:" : "Active Seat:"}</Text>
+          <Text dimColor>{zh ? "当前模式:" : "Mode:"}</Text>
           {activeLease ? (
             <Text color="green" bold>
-              ★ {activeLease.account_code || `account#${activeLease.account_id}`} (#{activeLease.slot_no}席 · {activeLease.client_kind})
+              {zh
+                ? `☁ 云端坐席已就绪（${activeLease.account_code || `account#${activeLease.account_id}`}）`
+                : `☁ Cloud Seat Ready (${activeLease.account_code || `account#${activeLease.account_id}`})`}
             </Text>
           ) : (
-            <Text dimColor>{zh ? "未入座（按回车立即自动领最高额度车位）" : "Idle (press Enter to auto-acquire)"}</Text>
+            <Text color="yellow">
+              {zh ? "👤 本地默认模式（未启用云端坐席）" : "👤 Local Default (cloud seat inactive)"}
+            </Text>
           )}
+        </Box>
+        <Box>
+          <Text dimColor>
+            {zh
+              ? "提示：这里仅控制命令行 agy，退出即还原原账号；桌面版请在 Tako Switch 里切换"
+              : "CLI only: exits restore your personal account; use Tako Switch for desktop app"}
+          </Text>
         </Box>
 
         <Divider color="cyan" />
 
         {loading && !hall && !status ? (
           <Box paddingLeft={1} paddingY={1}>
-            <Text color="yellow">⏳ {zh ? "正在同步云端坐席与车舱余量..." : "Syncing Cloud Seats..."}</Text>
+            <Text color="yellow">⏳ {zh ? "正在查询云端账号与实时额度..." : "Loading cloud accounts..."}</Text>
           </Box>
         ) : (
           <Box flexDirection="column">
@@ -394,15 +392,15 @@ export function SeatMenuView({
                 );
               }
 
-              const row = formatSeatVehicleRow(item.vehicle);
+              const row = formatSeatVehicleRow(item.vehicle, zh);
               return (
                 <React.Fragment key={item.vehicle.account_code}>
                   {idx === vehicleStartIdx && (
                     <Box marginTop={1} paddingLeft={1}>
                       <Text dimColor bold>
                         {zh
-                          ? "── 可见车舱（Enter 终端启动 · h 桌面版 · w 热切到此车）──"
-                          : "── Visible Vehicles (Enter CLI · h Desktop · w Hot-Switch) ──"}
+                          ? "── 可选云端账号（回车用该号启动 agy CLI · w 设为当前号）──"
+                          : "── Cloud Accounts (Enter launch agy CLI · w switch) ──"}
                       </Text>
                     </Box>
                   )}
@@ -418,7 +416,7 @@ export function SeatMenuView({
                       <Text dimColor>│</Text>
                       <Text>{row.quota}</Text>
                     </Box>
-                    <Text dimColor>{row.capacity}</Text>
+                    <Text dimColor>{row.statusText}</Text>
                   </Box>
                 </React.Fragment>
               );
@@ -428,8 +426,8 @@ export function SeatMenuView({
               <Box marginTop={1} paddingLeft={1}>
                 <Text dimColor>
                   {zh
-                    ? "提示：当前仅显示自用/受邀车舱，直接回车即可自动分配最高可用额度坐席；购买席位请前往 https://tako.shiroha.tech/seats"
-                    : "Tip: Press Enter above to auto-acquire your highest-quota seat. Manage plans at https://tako.shiroha.tech/seats"}
+                    ? "当前暂无手动列表，直接按回车自动分配最高可用额度账号启动 agy CLI"
+                    : "Press Enter above to auto-pick the highest-quota account for agy CLI"}
                 </Text>
               </Box>
             )}
@@ -458,9 +456,7 @@ export function SeatMenuView({
         <Text dimColor>│</Text>
         <Text dimColor bold>Enter</Text><Text dimColor>{zh ? "启动/执行" : "run"}</Text>
         <Text dimColor>│</Text>
-        <Text dimColor bold>h</Text><Text dimColor>{zh ? "桌面版" : "hub"}</Text>
-        <Text dimColor>│</Text>
-        <Text dimColor bold>w</Text><Text dimColor>{zh ? "热切此车" : "switch"}</Text>
+        <Text dimColor bold>w</Text><Text dimColor>{zh ? "切换此号" : "switch"}</Text>
         <Text dimColor>│</Text>
         <Text dimColor bold>r</Text><Text dimColor>{zh ? "刷新" : "refresh"}</Text>
         <Text dimColor>│</Text>
@@ -471,7 +467,7 @@ export function SeatMenuView({
 }
 
 /**
- * 独立启动云端坐席 TUI（供 `tako agy seat` 无参数在 TTY 下直接调用）
+ * 独立启动云端坐席 TUI（供 `tako agy seat` 无参数在 TTY 下直接调用，纯 CLI 模式）
  */
 export function startSeatTui(opts?: {
   gatewayUrl?: string;
