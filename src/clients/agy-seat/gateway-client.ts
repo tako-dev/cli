@@ -151,6 +151,29 @@ export interface SeatAccessResponse {
   userId?: number;
 }
 
+export interface PoolSummary {
+  provider: string;
+  unit_price_cny: number;
+  min_purchase_seats: number;
+  seats_per_account: number;
+  max_devices_per_account_30d: number;
+  purchasable: boolean;
+  max_purchasable_seats: number;
+  terms?: string[];
+}
+
+export interface MySeatSummary {
+  total_seats: number;
+  active_subscriptions: number;
+  monthly_devices_used: number;
+  monthly_devices_limit: number;
+  usable_5h_pct: number;
+  usable_7d_pct: number;
+  has_active_lease: boolean;
+  auto_switch_enabled: boolean;
+  has_bound_pool: boolean;
+}
+
 export interface CarpoolHallResponse {
   access_policy: string;
   authenticated: boolean;
@@ -163,6 +186,8 @@ export interface CarpoolHallResponse {
   };
   plans: CarpoolPlanItem[];
   vehicles: CarpoolVehicleCard[];
+  pool_summary?: Record<string, PoolSummary>;
+  my_summary?: Record<string, MySeatSummary>;
   active_leases?: SeatLeaseSummary[];
 }
 

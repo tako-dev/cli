@@ -43,6 +43,7 @@ import {
 } from "./LauncherSessionPane";
 import { normalizeSessionSearchInput } from "../../../sessions/input";
 import { useSeatWhitelistAccess } from "./SeatMenuView";
+import { useAgySeatMode } from "../../../clients/agy-seat/mode";
 import type { LaunchOption } from "../../../clients";
 
 export type { LauncherResult } from "../../shared/types";
@@ -122,12 +123,12 @@ function LauncherViewInner({
     [current.client.id, currentProv?.id, currentProv?.type],
   );
   const seatAllowed = useSeatWhitelistAccess();
+  const isAgySeat = seatAllowed && current.client.id === "agy";
+  const agySeat = useAgySeatMode(isAgySeat);
   const optionRows = React.useMemo(() => {
     const rows = buildOptionRows(options, zh);
-    return seatAllowed && current.client.id === "agy"
-      ? [{ kind: "seat-mode" as const, title: zh ? "☁ 云端坐席" : "☁ Cloud Seat" }, ...rows]
-      : rows;
-  }, [options, zh, seatAllowed, current.client.id]);
+    return isAgySeat ? [{ kind: "seat-mode" as const, title: zh ? "账号模式" : "Account Mode" }, ...rows] : rows;
+  }, [options, zh, isAgySeat]);
   const provName = currentProv?.name || (zh ? "未配置" : "N/A");
 
   const [quota, setQuota] = useState<OfficialQuota | null>(null);
@@ -363,10 +364,8 @@ function LauncherViewInner({
     if (input === "c") { onResult({ type: "config" }); return; }
     if (input === "l") { onResult({ type: "language" }); return; }
     if (input === "p") { setPickerIdx(provIdx); setPickingProvider(true); return; }
-    if (input === "e" && seatAllowed) {
-      onResult({ type: "seats", projectPath: projects[projectIdx]?.path });
-      return;
-    }
+    if (input === "e" && isAgySeat) { agySeat.toggleMode(); return; }
+    if (input === "o" && isAgySeat) { agySeat.openPurchasePage(); return; }
     if (input === "v") { onResult({ type: "client-versions", clientId: current.client.id }); return; }
     if (input === "m") { openGroupPicker("model"); return; }
     if (input === "i" && isInstalled === false) { void triggerInstall(false); return; }
@@ -410,8 +409,7 @@ function LauncherViewInner({
           else next.add(row.opt.id);
           return next;
         });
-      } else if (row.kind === "seat-mode") {
-        onResult({ type: "seats", projectPath: projects[projectIdx]?.path });
+      } else if (row.kind === "seat-mode") { agySeat.toggleMode();
       } else if (row.kind === "group") {
         openGroupPicker(row.group);
       } else {
@@ -424,7 +422,7 @@ function LauncherViewInner({
     if (key.return) {
       if (focus === "options" && optionRows.length > 0) {
         const row = optionRows[optionIdx];
-        if (row.kind === "seat-mode") { onResult({ type: "seats", projectPath: projects[projectIdx]?.path }); return; }
+        if (row.kind === "seat-mode") { agySeat.toggleMode(); return; }
         if (row.kind === "group") { openGroupPicker(row.group); return; }
         if (row.kind === "provider") { setPickerIdx(provIdx); setPickingProvider(true); return; }
       }
@@ -433,13 +431,17 @@ function LauncherViewInner({
         return;
       }
       const project = projects[projectIdx];
+      if (isAgySeat && agySeat.mode === "cloud") {
+        if (agySeat.loaded && agySeat.totalSeats <= 0) { agySeat.showNeedSeatNotice(zh); return; }
+        onResult({ type: "seat-launch", client: "cli", projectPath: project.path, restoreOnExit: true }); return;
+      }
       const selected = selectedArgs({ launchOptions: options, enabled });
       onResult({ type: "launch", clientId: current.client.id, projectPath: project.path, ...selected });
     }
   }, [
     installingClient, focus, clientIdx, projectIdx, optionIdx, provIdx, provs, current, projects,
     options, optionRows, enabled, clients, onResult, zh, pickingGroup, pickingProvider, pickerIdx,
-    pickCounts, modelQuery, openGroupPicker, enterSearchFocus, triggerInstall, isInstalled, sessionSearch, seatAllowed,
+    pickCounts, modelQuery, openGroupPicker, enterSearchFocus, triggerInstall, isInstalled, sessionSearch, isAgySeat, agySeat,
   ]));
 
   return (
@@ -553,6 +555,7 @@ function LauncherViewInner({
                 color={cs.color}
                 currentProv={currentProv}
                 provName={provName}
+                agySeat={isAgySeat ? agySeat : undefined}
                 zh={zh}
               />
             )}
@@ -563,8 +566,7 @@ function LauncherViewInner({
       <LauncherFooter
         focus={focus}
         resumeUnsupported={sessionSearch.sessionResults[sessionSearch.sessionIdx]?.session.resumeCapability !== "direct"}
-        seatAllowed={seatAllowed}
-        zh={zh}
+        seatAllowed={isAgySeat} seatCloudActive={isAgySeat && agySeat.mode === "cloud"} zh={zh}
       />
     </Box>
   );
