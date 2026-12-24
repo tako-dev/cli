@@ -1,8 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { checkSeatAccess, type CarpoolHallResponse, type CarpoolVehicleCard, type SeatStatusResponse } from "../src/clients/agy-seat/gateway-client";
-import { buildSeatMenuItems, formatSeatVehicleRow } from "../src/ui/ink/views/SeatMenuView";
+import {
+  checkSeatAccess,
+  type CarpoolHallResponse,
+  type SeatStatusResponse,
+} from "../src/clients/agy-seat/gateway-client";
+import { formatAgySeatSummary, SEAT_PURCHASE_URL } from "../src/clients/agy-seat/mode";
+import { buildSeatMenuItems } from "../src/ui/ink/views/SeatMenuView";
 
-describe("agy-seat TUI & whitelist access", () => {
+describe("agy-seat TUI minimal mode switch & whitelist access", () => {
   test("checkSeatAccess returns allowed=true for whitelisted token and fails closed otherwise", async () => {
     const okFetch = (async () =>
       new Response(JSON.stringify({ ok: true, allowed: true, user_id: 7 }), { status: 200 })) as unknown as typeof fetch;
@@ -30,52 +35,58 @@ describe("agy-seat TUI & whitelist access", () => {
     });
   });
 
-  test("formatSeatVehicleRow displays plain Chinese CLI quota and status without carpool sales clutter", () => {
-    const card: CarpoolVehicleCard = {
-      account_code: "ultra-own-s2",
-      provider: "gemini",
-      tier: "ultra_20",
-      tier_label: "Gemini Ultra 20 (20 席)",
-      pro_units: 20,
-      package_price_cny: 1500,
-      seat_price_cny: 75,
-      status: "active",
-      visibility: "invite_only",
-      is_exclusive_locked: false,
-      is_pinned_by_me: true,
-      is_current_lease: true,
-      max_seats: 3,
-      max_devices: 8,
-      total_units: 20,
-      sold_units: 0,
-      available_units: 20,
-      unit_seat_price_cny: 75,
-      max_carpoolers: 3,
-      active_carpoolers: 1,
-      active_seats: 1,
-      reserved_seats: 0,
-      available_seats: 2,
-      remaining_quota_pct: 94,
-      quota_known: true,
-      window_5h_pct: 94,
-      window_7d_pct: 87,
-      my_usable_5h_pct: 94,
-    };
-    const row = formatSeatVehicleRow(card, true);
-    expect(row.badge).toBe("★当前");
-    expect(row.quota).toBe("5h 94% / 周 87%");
-    expect(row.statusText).toContain("私有");
-    expect(row.statusText).toContain("1 台在线");
+  test("formatAgySeatSummary renders local toggle, active cloud quota/devices, and 0-seat web buy link", () => {
+    const localView = formatAgySeatSummary(
+      { mode: "local", loaded: true, totalSeats: 12, window5hPct: 88, window7dPct: 76, quotaKnown: true, devicesUsed: 2, deviceLimit: 5 },
+      true,
+    );
+    expect(localView.badge).toContain("本地个人号");
+    expect(localView.needsPurchase).toBe(false);
+
+    const cloudActive = formatAgySeatSummary(
+      { mode: "cloud", loaded: true, totalSeats: 12, window5hPct: 88.4, window7dPct: 75.6, quotaKnown: true, devicesUsed: 2, deviceLimit: 5 },
+      true,
+    );
+    expect(cloudActive.badge).toContain("云端坐席");
+    expect(cloudActive.detail).toContain("12席");
+    expect(cloudActive.detail).toContain("5h 88% / 周 76%");
+    expect(cloudActive.detail).toContain("2/5台");
+    expect(cloudActive.needsPurchase).toBe(false);
+
+    const cloudEmpty = formatAgySeatSummary(
+      { mode: "cloud", loaded: true, totalSeats: 0, window5hPct: 0, window7dPct: 0, quotaKnown: false, devicesUsed: 0, deviceLimit: 0 },
+      true,
+    );
+    expect(cloudEmpty.needsPurchase).toBe(true);
+    expect(cloudEmpty.detail).toContain(SEAT_PURCHASE_URL);
   });
 
-  test("buildSeatMenuItems is strictly CLI-only (no desktop hub actions) and hides switch/release when idle", () => {
+  test("buildSeatMenuItems never lists raw account pool and exposes mode switch + web purchase URL", () => {
+    const hallWithSeats: CarpoolHallResponse = {
+      access_policy: "subscription_only",
+      authenticated: true,
+      plans: [],
+      vehicles: [],
+      my_summary: {
+        gemini: {
+          total_seats: 12,
+          active_subscriptions: 1,
+          monthly_devices_limit: 5,
+          monthly_devices_used: 2,
+          has_active_lease: true,
+          auto_switch_enabled: true,
+          usable_5h_pct: 90,
+          usable_7d_pct: 82,
+          has_bound_pool: false,
+        },
+      },
+    };
     const activeStatus: SeatStatusResponse = {
       active: true,
       lease: {
         id: 29,
         account_id: 5,
-        account_code: "ultra-own-s2",
-        slot_no: 3,
+        slot_no: 1,
         client_kind: "agy-cli",
         client_os: "darwin",
         status: "active",
@@ -83,69 +94,38 @@ describe("agy-seat TUI & whitelist access", () => {
         last_active_at: new Date().toISOString(),
       },
     };
-    const hall: CarpoolHallResponse = {
-      access_policy: "hybrid",
-      authenticated: true,
-      plans: [],
-      vehicles: [
-        {
-          account_code: "ultra-own-s2",
-          provider: "gemini",
-          tier: "ultra_20",
-          tier_label: "Gemini Ultra 20",
-          pro_units: 20,
-          package_price_cny: 1500,
-          seat_price_cny: 75,
-          status: "active",
-          visibility: "invite_only",
-          is_exclusive_locked: false,
-          is_pinned_by_me: false,
-          is_current_lease: true,
-          max_seats: 3,
-          active_seats: 1,
-          reserved_seats: 0,
-          available_seats: 2,
-          remaining_quota_pct: 90,
-          quota_known: true,
-          window_5h_pct: 90,
-          window_7d_pct: 85,
-        },
-        {
-          account_code: "codex-01",
-          provider: "gpt",
-          tier: "ultra_20",
-          tier_label: "GPT Ultra 20",
-          pro_units: 20,
-          package_price_cny: 1500,
-          seat_price_cny: 75,
-          status: "active",
-          visibility: "public",
-          is_exclusive_locked: false,
-          is_pinned_by_me: false,
-          is_current_lease: false,
-          max_seats: 3,
-          active_seats: 0,
-          reserved_seats: 0,
-          available_seats: 3,
-          remaining_quota_pct: 100,
-          quota_known: true,
-          window_5h_pct: 100,
-          window_7d_pct: 100,
-        },
-      ],
-    };
 
-    const seatedItems = buildSeatMenuItems(activeStatus, hall, true);
-    expect(seatedItems.filter((i) => i.kind === "action").map((i) => i.id)).toEqual([
+    const activeItems = buildSeatMenuItems(activeStatus, hallWithSeats, "cloud", true);
+    expect(activeItems.map((i) => i.id)).toEqual([
+      "toggle-mode",
       "start-cli",
       "switch-auto",
       "release",
+      "open-buy",
     ]);
-    expect(seatedItems.filter((i) => i.kind === "vehicle")).toHaveLength(1);
+    // Ensure zero raw pool account codes are leaked in menu labels
+    expect(activeItems.some((i) => i.label.includes("ultra-own"))).toBe(false);
 
-    const idleItems = buildSeatMenuItems({ active: false }, hall, true);
-    expect(idleItems.filter((i) => i.kind === "action").map((i) => i.id)).toEqual([
-      "start-cli",
-    ]);
+    const emptyHall: CarpoolHallResponse = {
+      access_policy: "subscription_only",
+      authenticated: true,
+      plans: [],
+      vehicles: [],
+      my_summary: {
+        gemini: {
+          total_seats: 0,
+          active_subscriptions: 0,
+          monthly_devices_limit: 0,
+          monthly_devices_used: 0,
+          has_active_lease: false,
+          auto_switch_enabled: true,
+          usable_5h_pct: -1,
+          usable_7d_pct: -1,
+          has_bound_pool: false,
+        },
+      },
+    };
+    const idleItems = buildSeatMenuItems({ active: false }, emptyHall, "local", true);
+    expect(idleItems.map((i) => i.id)).toEqual(["toggle-mode", "open-buy"]);
   });
 });

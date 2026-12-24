@@ -150,7 +150,18 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
         (v) => provFilter === "all" || v.provider.toLowerCase() === provFilter,
       );
       if (vehicles.length === 0) {
-        console.log("当前暂无匹配车辆。");
+        const myGem = hall.my_summary?.gemini;
+        const poolGem = hall.pool_summary?.gemini;
+        if (myGem) {
+          const q = myGem.usable_5h_pct >= 0
+            ? `5h ${Math.round(myGem.usable_5h_pct)}% / 周 ${Math.round(myGem.usable_7d_pct)}%`
+            : "待激活";
+          console.log(`我的云端坐席: ${myGem.total_seats} 席 | 当前可用额度: ${q} | 30天设备: ${myGem.monthly_devices_used}/${myGem.monthly_devices_limit} 台`);
+        }
+        if (poolGem) {
+          console.log(`弹性池定价: ¥${poolGem.unit_price_cny}/席 · 最低 ${poolGem.min_purchase_seats} 席起购 · 单号 30 天限 ${poolGem.max_devices_per_account_30d} 台设备`);
+        }
+        console.log("购买或加购坐席请访问 Tako 网页端: https://tako.shiroha.tech/seats");
       } else {
         for (const v of vehicles) {
           const mark = v.is_current_lease ? "*" : " ";
