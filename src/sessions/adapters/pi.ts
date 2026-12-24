@@ -1,13 +1,11 @@
-import { basename } from "node:path";
+import { piSessionIdFromPath } from "../discovery";
 import type { ParsedNativeSession } from "../types";
 import { extractText, firstLine, isBoilerplateUserText, makeMessage, parseJsonLines, projectNameFromCwd, timestampMs } from "../parser-utils";
 
 const PARSER_VERSION = 1;
 
 function nativeIdFromPath(sourcePath: string): string | undefined {
-  const name = basename(sourcePath);
-  const match = name.match(/_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i);
-  return match?.[1];
+  return piSessionIdFromPath(sourcePath);
 }
 
 function contentFromMessage(message: Record<string, any> | undefined): unknown {

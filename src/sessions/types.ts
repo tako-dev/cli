@@ -1,3 +1,29 @@
+import type {
+  LastTurnStopReason,
+  LastTurnSummary,
+  LiveSessionStatus,
+  PendingInteraction,
+  PendingInteractionKind,
+  PendingInteractionQuestion,
+  SessionRuntimeHint,
+  ToolPermissionDecision,
+  ToolStepMeta,
+  ToolStepStatus,
+} from "../mesh/protocol";
+
+export type {
+  LastTurnStopReason,
+  LastTurnSummary,
+  LiveSessionStatus,
+  PendingInteraction,
+  PendingInteractionKind,
+  PendingInteractionQuestion,
+  SessionRuntimeHint,
+  ToolPermissionDecision,
+  ToolStepMeta,
+  ToolStepStatus,
+};
+
 export type NativeSessionSource =
   | "claude"
   | "codex"
@@ -7,7 +33,13 @@ export type NativeSessionSource =
   | "agy"
   | "workbuddy"
   | "dsh-tako"
-  | "traex";
+  | "traex"
+  | "cursor"
+  | "vscode"
+  | "cline"
+  | "roo"
+  | "windsurf"
+  | "kiro";
 
 export const NATIVE_SESSION_SOURCES: NativeSessionSource[] = [
   "claude",
@@ -19,6 +51,12 @@ export const NATIVE_SESSION_SOURCES: NativeSessionSource[] = [
   "workbuddy",
   "dsh-tako",
   "traex",
+  "cursor",
+  "vscode",
+  "cline",
+  "roo",
+  "windsurf",
+  "kiro",
 ];
 
 export function isNativeSessionSource(value: string): value is NativeSessionSource {
@@ -34,6 +72,12 @@ export function sessionSourceLabel(source: NativeSessionSource): string {
   if (source === "workbuddy") return "WorkBuddy";
   if (source === "dsh-tako") return "DSH Tako";
   if (source === "traex") return "Trae";
+  if (source === "cursor") return "Cursor";
+  if (source === "vscode") return "VS Code";
+  if (source === "cline") return "Cline";
+  if (source === "roo") return "Roo Code";
+  if (source === "windsurf") return "Windsurf";
+  if (source === "kiro") return "Kiro";
   return "Gemini";
 }
 
@@ -46,10 +90,14 @@ export function sessionSourceColor(source: NativeSessionSource): string {
   if (source === "workbuddy") return "yellow";
   if (source === "dsh-tako") return "cyan";
   if (source === "traex") return "blue";
+  if (source === "cursor") return "cyan";
+  if (source === "vscode") return "blue";
+  if (source === "cline") return "green";
+  if (source === "roo") return "magenta";
+  if (source === "windsurf") return "cyan";
+  if (source === "kiro") return "yellow";
   return "cyan";
 }
-
-export type LiveSessionStatus = "running" | "idle_online" | "offline_resumable";
 
 export interface LiveSessionRecord {
   sessionKey: string;
@@ -94,6 +142,7 @@ export interface ParsedSessionMessage {
   role: SessionMessageRole;
   timestamp?: number;
   text: string;
+  tool?: ToolStepMeta;
   defaultSearchable: boolean;
   deepSearchable: boolean;
 }
@@ -102,4 +151,5 @@ export interface ParsedNativeSession {
   session: UnifiedSession;
   messages: ParsedSessionMessage[];
   parserVersion: number;
+  runtimeHint?: SessionRuntimeHint;
 }

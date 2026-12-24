@@ -5,18 +5,46 @@ import { join, dirname } from "node:path";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { agyConversationIdFromPath, isAgyTranscriptPath } from "./adapters/agy";
+import { discoverClineAndRooSessions } from "./adapters/cline";
+import { discoverCursorSessions } from "./adapters/cursor";
 import { isDshSessionPath } from "./adapters/dsh-tako";
+import { discoverKiroSessions } from "./adapters/kiro";
+import { discoverTraeDesktopSessions } from "./adapters/traex";
+import { discoverVscodeSessions } from "./adapters/vscode";
+import { discoverWindsurfSessions } from "./adapters/windsurf";
 import type { NativeSessionSource } from "./types";
 import type { SessionIndexCandidate } from "./indexer";
+
+async function mapConcurrent<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  async function worker(): Promise<void> {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await fn(items[idx]);
+    }
+  }
+  const count = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: count }, () => worker()));
+  return results;
+}
 
 async function walk(root: string, accept: (path: string) => boolean): Promise<string[]> {
   const output: string[] = [];
   async function visit(dir: string): Promise<void> {
     let entries; try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
+    const subdirs: string[] = [];
     for (const entry of entries) {
       const path = join(dir, entry.name);
-      if (entry.isDirectory()) await visit(path);
+      if (entry.isDirectory()) subdirs.push(path);
       else if (accept(path)) output.push(path);
+    }
+    if (subdirs.length > 0) {
+      await Promise.all(subdirs.map((d) => visit(d)));
     }
   }
   await visit(root);
@@ -35,8 +63,15 @@ export function isGeminiSessionPath(path: string): boolean {
   return /[\\/]chats[\\/]session-.*\.jsonl?$/.test(path);
 }
 
+const PI_SESSION_ID_RE =
+  /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+
 export function isPiSessionPath(path: string): boolean {
-  return /_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.test(path);
+  return PI_SESSION_ID_RE.test(path);
+}
+
+export function piSessionIdFromPath(path: string): string | undefined {
+  return path.match(PI_SESSION_ID_RE)?.[1];
 }
 
 const GROK_SESSION_ID = "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
@@ -128,10 +163,24 @@ export function readAgyConversationSummaries(
   return result;
 }
 
+function expandHomePrefix(pathValue: string, home: string): string {
+  if (pathValue === "~") return home;
+  if (pathValue.startsWith("~/") || pathValue.startsWith("~\\")) {
+    return join(home, pathValue.slice(2));
+  }
+  return pathValue;
+}
+
 export async function discoverNativeSessions(home = homedir()): Promise<SessionIndexCandidate[]> {
-  const grokHome = home === homedir()
-    ? (process.env.GROK_HOME?.trim() || join(home, ".grok"))
+  const claudeHome = home === homedir()
+    ? (process.env.CLAUDE_CONFIG_DIR?.trim() || join(home, ".claude"))
+    : join(home, ".claude");
+  const grokHome = home === homedir() && process.env.GROK_HOME?.trim()
+    ? expandHomePrefix(process.env.GROK_HOME.trim(), home)
     : join(home, ".grok");
+  const codexHome = home === homedir()
+    ? (process.env.CODEX_HOME?.trim() || join(home, ".codex"))
+    : join(home, ".codex");
   const agyCliHome = home === homedir()
     ? (process.env.AGY_HOME?.trim() || join(home, ".gemini", "antigravity-cli"))
     : join(home, ".gemini", "antigravity-cli");
@@ -145,32 +194,46 @@ export async function discoverNativeSessions(home = homedir()): Promise<SessionI
   const traeHome = home === homedir()
     ? (process.env.TRAE_HOME?.trim() || join(home, ".trae"))
     : join(home, ".trae");
+  const piAgentDir = home === homedir() && process.env.PI_CODING_AGENT_DIR?.trim()
+    ? expandHomePrefix(process.env.PI_CODING_AGENT_DIR.trim(), home)
+    : join(home, ".pi", "agent");
+  const piSessionsDir = home === homedir() && process.env.PI_CODING_AGENT_SESSION_DIR?.trim()
+    ? expandHomePrefix(process.env.PI_CODING_AGENT_SESSION_DIR.trim(), home)
+    : join(piAgentDir, "sessions");
 
   const specs: Array<[NativeSessionSource, string, (path: string) => boolean]> = [
-    ["claude", join(home, ".claude", "projects"), (path) => path.endsWith(".jsonl")],
+    ["claude", join(claudeHome, "projects"), (path) => path.endsWith(".jsonl")],
     ["workbuddy", join(workbuddyHome, "projects"), (path) => path.endsWith(".jsonl")],
     ["workbuddy", join(home, ".codebuddy", "projects"), (path) => path.endsWith(".jsonl")],
-    ["codex", join(home, ".codex", "sessions"), (path) => path.endsWith(".jsonl")],
+    ["codex", join(codexHome, "sessions"), (path) => path.endsWith(".jsonl")],
     ["traex", join(traeHome, "sessions"), (path) => path.endsWith(".jsonl")],
     ["gemini", join(home, ".gemini", "tmp"), isGeminiSessionPath],
     ["grok", join(grokHome, "sessions"), isGrokSessionPath],
-    ["pi", join(home, ".pi", "agent", "sessions"), isPiSessionPath],
+    ["pi", piSessionsDir, isPiSessionPath],
     ["dsh-tako", join(dshHome, "sessions"), isDshSessionPath],
   ];
   const output: SessionIndexCandidate[] = [];
-  for (const [source, root, accept] of specs) {
-    for (const path of await walk(root, accept)) {
-      try {
-        const info = await stat(path);
-        const cwd = source === "gemini"
-          ? await geminiCwd(path)
-          : source === "grok"
-            ? await grokCwd(path)
-            : undefined;
-        output.push({ source, path, size: info.size, mtimeMs: info.mtimeMs, cwd });
-      } catch {}
-    }
-  }
+  await Promise.all(
+    specs.map(async ([source, root, accept]) => {
+      const paths = await walk(root, accept);
+      const batch = await mapConcurrent(paths, 32, async (path): Promise<SessionIndexCandidate | null> => {
+        try {
+          const info = await stat(path);
+          const cwd = source === "gemini"
+            ? await geminiCwd(path)
+            : source === "grok"
+              ? await grokCwd(path)
+              : undefined;
+          return { source, path, size: info.size, mtimeMs: info.mtimeMs, cwd };
+        } catch {
+          return null;
+        }
+      });
+      for (const item of batch) {
+        if (item) output.push(item);
+      }
+    }),
+  );
 
   // Antigravity (agy CLI + Antigravity.app Desktop): 枚举 brain/<dirent>/.system_generated/logs/transcript.jsonl
   const seenAgyIds = new Set<string>();
@@ -180,6 +243,7 @@ export async function discoverNativeSessions(home = homedir()): Promise<SessionI
     try {
       const brainDir = join(agyHome, "brain");
       const entries = await readdir(brainDir, { withFileTypes: true });
+      const agyJobs: Array<{ transcriptPath: string; id: string; meta?: { title?: string; cwd?: string; isSubagent: boolean } }> = [];
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
         const transcriptPath = join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl");
@@ -189,20 +253,43 @@ export async function discoverNativeSessions(home = homedir()): Promise<SessionI
         if (seenAgyIds.has(normId)) continue;
         const meta = agySummaries.get(id) ?? agySummaries.get(normId);
         if (meta?.isSubagent === true) continue;
+        seenAgyIds.add(normId);
+        agyJobs.push({ transcriptPath, id, meta });
+      }
+      const agyBatch = await mapConcurrent(agyJobs, 32, async ({ transcriptPath, meta }): Promise<SessionIndexCandidate | null> => {
         try {
           const info = await stat(transcriptPath);
-          seenAgyIds.add(normId);
-          output.push({
+          return {
             source: "agy",
             path: transcriptPath,
             size: info.size,
             mtimeMs: info.mtimeMs,
             cwd: meta?.cwd,
             title: meta?.title,
-          });
-        } catch {}
+          };
+        } catch {
+          return null;
+        }
+      });
+      for (const item of agyBatch) {
+        if (item) output.push(item);
       }
     } catch {}
+  }
+
+  // Mainstream Desktop IDEs & Extensions (Cursor, VS Code Copilot Chat, Cline, Roo Code, Windsurf, Kiro, Trae / Trae CN)
+  const ideBatches = await Promise.all([
+    discoverCursorSessions(home).catch(() => []),
+    discoverVscodeSessions(home).catch(() => []),
+    discoverClineAndRooSessions(home).catch(() => []),
+    discoverWindsurfSessions(home).catch(() => []),
+    discoverKiroSessions(home).catch(() => []),
+    discoverTraeDesktopSessions(home).catch(() => []),
+  ]);
+  for (const batch of ideBatches) {
+    for (const item of batch) {
+      output.push(item);
+    }
   }
 
   return output;

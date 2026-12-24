@@ -1,14 +1,44 @@
-import { Database } from "bun:sqlite";
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
-import { loadMeshConfig, resolveGitRepoInfo } from "./config";
+import { join, resolve } from "node:path";
 import {
+  diffNewAgyConversationId,
+  isAgyEnvelopeObject,
+  parseAgyHeadlessOutput,
+  snapshotAgyBrainIds,
+} from "./agy-launch-output";
+import { diffNewCodexSessionId, snapshotCodexRolloutFiles } from "./codex-launch-output";
+import { loadMeshConfig } from "./config";
+import { diffNewGrokSessionId, snapshotGrokSessionFiles } from "./grok-launch-output";
+import {
+  detectWorkBuddyAuthRequiredError,
   resolveWorkBuddyCliEntry,
   resolveWorkBuddyEffectiveModel,
   resolveWorkBuddyNodeBinary,
 } from "./live-probe";
+import { spawnDetachedManagedRun, type ManagedWorkerSpawner } from "./managed-runs";
+import { diffNewPiSessionId, snapshotPiSessionFiles } from "./pi-launch-output";
+import { resolveCrossPlatformSpawn, spawnSafe } from "./spawn-safe";
+import { registerWorkBuddyDesktopSession } from "./workbuddy-desktop";
+import { createIsolatedWorktree, resolveGitRepoRoot, sanitizeWorktreeSlug } from "./worktree";
+export {
+  createIsolatedWorktree,
+  diffNewAgyConversationId,
+  diffNewCodexSessionId,
+  diffNewGrokSessionId,
+  diffNewPiSessionId,
+  isAgyEnvelopeObject,
+  parseAgyHeadlessOutput,
+  registerWorkBuddyDesktopSession,
+  resolveCrossPlatformSpawn,
+  resolveGitRepoRoot,
+  sanitizeWorktreeSlug,
+  snapshotAgyBrainIds,
+  snapshotCodexRolloutFiles,
+  snapshotGrokSessionFiles,
+  snapshotPiSessionFiles,
+};
 
 export type LaunchFormMode = "headless" | "terminal" | "gui";
 
@@ -22,7 +52,51 @@ export interface MeshLaunchRequest {
   name?: string;
   timeoutMs?: number;
   takoHome?: string;
+  async?: boolean;
+  wait?: boolean;
+  dbPath?: string;
+  idWaitMs?: number;
+  workerSpawner?: ManagedWorkerSpawner;
 }
+
+const SWITCH_AUTO_ASYNC_NAME_RE = /^task-[0-9a-f]{8}$/i;
+
+/**
+ * Determines whether a headless launch should use the detached async managed runner.
+ * - Explicit `wait: true` always forces synchronous execution.
+ * - Explicit `async: true` or `wait: false` enables async managed launch.
+ * - Backwards-compatible Switch fast-path: unnamed wait/async with Switch's `task-<8hex>` name
+ *   AND `!worktreeCreated` (so old Switch versions never prematurely delete an active worktree).
+ * - All other calls default to synchronous (`false`) for 100% backwards compatibility.
+ */
+export function shouldUseAsyncManagedLaunch(
+  req: Pick<MeshLaunchRequest, "async" | "wait" | "name">,
+  worktreeCreated: boolean,
+): boolean {
+  if (req.wait === true) return false;
+  if (req.async === true || req.wait === false) return true;
+  if (req.wait === undefined && req.async === undefined) {
+    if (!worktreeCreated && typeof req.name === "string" && SWITCH_AUTO_ASYNC_NAME_RE.test(req.name.trim())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export const SUPPORTED_HEADLESS_LAUNCH_CLIENTS = new Set([
+  "agy",
+  "claude",
+  "codex",
+  "workbuddy",
+  "grok",
+  "pi",
+]);
+
+export const UNSUPPORTED_HEADLESS_LAUNCH_CLIENTS = new Set([
+  "gemini",
+  "dsh-tako",
+  "traex",
+]);
 
 export const ALLOWED_LAUNCH_CLIENTS: ReadonlySet<string> = new Set([
   "claude",
@@ -42,6 +116,7 @@ export const TERMINAL_LAUNCH_CLIENTS: Readonly<Record<string, string>> = {
   "claude-code": "claude",
   codex: "codex",
   agy: "agy",
+  antigravity: "agy",
   grok: "grok",
   pi: "pi",
 };
@@ -67,6 +142,17 @@ export const MAC_TERMINAL_OSASCRIPT = [
   "end run",
 ].join("\n");
 
+export function normalizeMeshClient(client: string): string {
+  const lowered = (client || "").trim().toLowerCase();
+  if (lowered === "antigravity") return "agy";
+  if (lowered === "claude-code") return "claude";
+  return lowered;
+}
+
+export function unsupportedHeadlessLaunchMessage(client: string): string {
+  return `客户端「${client}」暂不支持远程 headless launch，请改用 chat 接管已有会话。`;
+}
+
 export interface MeshLaunchResult {
   ok: boolean;
   client: string;
@@ -74,29 +160,15 @@ export interface MeshLaunchResult {
   cwd: string;
   worktreeCreated?: boolean;
   branchName?: string;
+  repoRoot?: string;
+  baseCommit?: string;
   sessionId?: string;
   replyText?: string;
   pid?: number;
+  async?: boolean;
+  running?: boolean;
+  streamLogPath?: string;
   error?: string;
-}
-
-export function createIsolatedWorktree(cwd: string, nameHint?: string): { worktreePath: string; branchName: string } {
-  const gitInfo = resolveGitRepoInfo(cwd);
-  if (!gitInfo.gitRoot) {
-    throw new Error(`Directory '${cwd}' is not inside a Git repository; cannot create an isolated worktree.`);
-  }
-  const shortId = crypto.randomUUID().slice(0, 8);
-  const rawSlug = (nameHint || shortId).replace(/[^A-Za-z0-9._-]/g, "-").replace(/^[.-]+/, "").slice(0, 32);
-  const slug = rawSlug || shortId;
-  const branchName = `mesh/${slug}`;
-  const parentDir = dirname(gitInfo.gitRoot);
-  const repoBase = basename(gitInfo.gitRoot);
-  const worktreePath = join(parentDir, `.mesh-worktrees`, `${repoBase}-${slug}`);
-  execFileSync("git", ["-C", gitInfo.gitRoot, "worktree", "add", "-B", branchName, worktreePath, "HEAD"], {
-    encoding: "utf8",
-    timeout: 15_000,
-  });
-  return { worktreePath, branchName };
 }
 
 function macAppBundleName(client: string): string | undefined {
@@ -150,17 +222,26 @@ export function buildHeadlessLaunchCommand(
   client: string,
   prompt: string,
   model?: string,
-  opts?: { allowSkipPermissions?: boolean },
+  opts?: { allowSkipPermissions?: boolean; streamJson?: boolean },
 ): { cmd: string; args: string[]; sessionKeyPrefix: string; preAssignedId?: string } | null {
   const modelArgs = model ? ["--model", model] : [];
   const skipPerms = opts?.allowSkipPermissions === true;
+  const streamJson = opts?.streamJson === true;
   switch (client) {
     case "claude":
     case "claude-code": {
       const sid = crypto.randomUUID();
       return {
         cmd: "claude",
-        args: ["--session-id", sid, ...(skipPerms ? ["--dangerously-skip-permissions"] : []), ...modelArgs, "-p", prompt],
+        args: [
+          "--session-id",
+          sid,
+          ...(skipPerms ? ["--dangerously-skip-permissions"] : []),
+          ...modelArgs,
+          ...(streamJson ? ["--output-format", "stream-json", "--verbose", "--include-partial-messages"] : []),
+          "-p",
+          prompt,
+        ],
         sessionKeyPrefix: "claude",
         preAssignedId: sid,
       };
@@ -183,13 +264,21 @@ export function buildHeadlessLaunchCommand(
     case "codex":
       return {
         cmd: "codex",
-        args: ["exec", ...modelArgs, prompt],
+        args: [
+          "exec",
+          ...(streamJson ? ["--json"] : []),
+          "--skip-git-repo-check",
+          ...(skipPerms ? ["--dangerously-bypass-approvals-and-sandbox"] : []),
+          ...modelArgs,
+          "--",
+          prompt,
+        ],
         sessionKeyPrefix: "codex",
       };
     case "agy":
       return {
         cmd: "agy",
-        args: [...modelArgs, "-p", prompt],
+        args: [...modelArgs, "--output-format", "json", "-p", prompt],
         sessionKeyPrefix: "agy",
       };
     case "grok":
@@ -209,288 +298,214 @@ export function buildHeadlessLaunchCommand(
   }
 }
 
-export function registerWorkBuddyDesktopSession(opts: {
-  sessionId: string;
-  cwd: string;
-  prompt: string;
-  model?: string;
-  home?: string;
-}): boolean {
-  const wbHome = join(opts.home ?? homedir(), ".workbuddy");
-  const projectsDir = join(wbHome, "projects");
-  if (existsSync(projectsDir)) {
-    try {
-      for (const slug of readdirSync(projectsDir)) {
-        const dir = join(projectsDir, slug);
-        const jsonlPath = join(dir, `${opts.sessionId}.jsonl`);
-        if (existsSync(jsonlPath)) {
-          writeFileSync(
-            join(dir, `${opts.sessionId}.acp-session.json`),
-            JSON.stringify({ acpSessionId: opts.sessionId }) + "\n",
-            "utf8",
-          );
-          break;
-        }
-      }
-    } catch {}
-  }
-
-  const dbPath = join(wbHome, "workbuddy.db");
-  if (!existsSync(dbPath)) return false;
-  let db: Database | null = null;
-  try {
-    db = new Database(dbPath);
-    db.exec("PRAGMA busy_timeout = 3000");
-
-    const cols = db.query("PRAGMA table_info(sessions)").all() as Array<{
-      name: string;
-      type: string;
-      notnull: number;
-      dflt_value: string | null;
-      pk: number;
-    }>;
-    if (!Array.isArray(cols) || cols.length === 0) return false;
-    const colNames = new Set(cols.map((c) => c.name));
-    if (!colNames.has("id")) return false;
-
-    const existing = db.query("SELECT 1 FROM sessions WHERE id = ? LIMIT 1").get(opts.sessionId);
-    if (existing) return true;
-
-    // Inspect all UNIQUE indexes and composite primary-key columns on sessions so we never clone UNIQUE values from templateRow.
-    const uniqueCols = new Set<string>();
-    for (const col of cols) {
-      if (col.pk > 0 && col.name !== "id") uniqueCols.add(col.name);
-    }
-    const indexes = db.query("PRAGMA index_list(sessions)").all() as Array<{
-      name: string;
-      unique: number;
-    }>;
-    for (const idx of indexes) {
-      if (idx.unique !== 1 || !idx.name) continue;
-      const escapedIdx = idx.name.replace(/"/g, '""');
-      const idxCols = db.query(`PRAGMA index_info("${escapedIdx}")`).all() as Array<{ name: string | null }>;
-      for (const ic of idxCols) {
-        if (ic.name && ic.name !== "id") uniqueCols.add(ic.name);
-      }
-    }
-
-    const orderCol = colNames.has("updated_at") ? "updated_at" : "rowid";
-    const templateRow = (db
-      .query(`SELECT * FROM sessions ORDER BY ${orderCol} DESC LIMIT 1`)
-      .get() ?? {}) as Record<string, unknown>;
-
-    const effectiveModel = resolveWorkBuddyEffectiveModel(opts.model, opts.home ?? homedir()) ?? null;
-    const title = opts.prompt.replace(/\s+/g, " ").trim().slice(0, 60) || "Tako Mesh Session";
-    const now = Date.now();
-    const overrides: Record<string, unknown> = {
-      id: opts.sessionId,
-      cwd: opts.cwd,
-      user_id:
-        typeof templateRow.user_id === "string" && templateRow.user_id.trim()
-          ? templateRow.user_id
-          : "anonymous",
-      title,
-      custom_title: null,
-      status: "active",
-      created_at: now,
-      updated_at: now,
-      last_activity_at: now,
-      deleted_at: null,
-      is_playground: 0,
-      is_background_automation: null,
-      source_mode: templateRow.source_mode ?? "craft",
-      mode: templateRow.mode ?? "craft",
-      model: effectiveModel ?? (templateRow.model as string | null) ?? null,
-      permission_mode: templateRow.permission_mode ?? "default",
-      use_sandbox_cli: templateRow.use_sandbox_cli ?? 1,
-      addon_selection:
-        templateRow.addon_selection ??
-        JSON.stringify({
-          version: 1,
-          welcomeMode: "working",
-          interactionMode: "craft",
-          permissionMode: "default",
-        }),
-      thought_level: templateRow.thought_level ?? "medium",
-      transport: "local",
-      unread: 0,
-      space_id: null,
-      group_id: null,
-      group_title: null,
-      released_from_automation_id: null,
-    };
-
-    const insertCols: string[] = [];
-    const insertVals: any[] = [];
-    for (const col of cols) {
-      let val: unknown;
-      if (Object.prototype.hasOwnProperty.call(overrides, col.name)) {
-        val = overrides[col.name];
-      } else if (uniqueCols.has(col.name)) {
-        // Never clone UNIQUE column values from an existing user session.
-        if (col.dflt_value !== null) {
-          continue;
-        }
-        if (col.notnull === 1) {
-          const upperType = (col.type || "").toUpperCase();
-          val =
-            upperType.includes("INT") || upperType.includes("NUM") || upperType.includes("REAL")
-              ? now + Math.floor(Math.random() * 100_000)
-              : `mesh-${opts.sessionId}-${col.name}`;
-        } else {
-          val = null;
-        }
-      } else if (Object.prototype.hasOwnProperty.call(templateRow, col.name)) {
-        val = templateRow[col.name];
-      } else {
-        val = undefined;
-      }
-
-      if (val === undefined || val === null) {
-        if (col.dflt_value !== null) {
-          // Let SQLite populate its own column DEFAULT
-          continue;
-        }
-        if (col.notnull === 1) {
-          const upperType = (col.type || "").toUpperCase();
-          val = upperType.includes("INT") || upperType.includes("NUM") || upperType.includes("REAL") ? 0 : "";
-        } else {
-          val = null;
-        }
-      }
-
-      insertCols.push(`"${col.name.replace(/"/g, '""')}"`);
-      insertVals.push(val);
-    }
-
-    const placeholders = insertCols.map(() => "?").join(", ");
-    const result = db
-      .query(`INSERT OR IGNORE INTO sessions (${insertCols.join(", ")}) VALUES (${placeholders})`)
-      .run(...insertVals);
-    return result.changes > 0;
-  } catch {
-    return false;
-  } finally {
-    try {
-      db?.close();
-    } catch {}
-  }
-}
-
 export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLaunchResult> {
+  const rawClient = (req.client || "").trim().toLowerCase();
+  const normalizedClient = normalizeMeshClient(req.client);
   const baseCwd = resolve(req.cwd || process.cwd());
-  if (!ALLOWED_LAUNCH_CLIENTS.has(req.client)) {
+  const defaultMode: LaunchFormMode = ["claude-desktop", "dsh-tako"].includes(rawClient) ? "gui" : "headless";
+  const mode: LaunchFormMode = req.mode ?? defaultMode;
+
+  if (!ALLOWED_LAUNCH_CLIENTS.has(rawClient) && !UNSUPPORTED_HEADLESS_LAUNCH_CLIENTS.has(normalizedClient)) {
     return {
       ok: false,
-      client: req.client,
-      mode: req.mode ?? "headless",
+      client: normalizedClient || req.client,
+      mode,
       cwd: baseCwd,
       error: `Unsupported or disallowed client '${req.client}'. Allowed clients: ${[...ALLOWED_LAUNCH_CLIENTS].join(", ")}`,
     };
   }
   if (!existsSync(baseCwd)) {
-    return { ok: false, client: req.client, mode: req.mode ?? "headless", cwd: baseCwd, error: `Directory does not exist: ${baseCwd}` };
+    return { ok: false, client: normalizedClient, mode, cwd: baseCwd, error: `Directory does not exist: ${baseCwd}` };
+  }
+
+  const willRunHeadless =
+    mode === "headless" || (mode === "gui" && normalizedClient === "workbuddy" && Boolean(req.prompt?.trim()));
+  const initialPrompt = req.prompt?.trim() || "Acknowledge session ready with a short one-line greeting.";
+  let allowSkipPermissions = false;
+
+  if (willRunHeadless) {
+    if (
+      UNSUPPORTED_HEADLESS_LAUNCH_CLIENTS.has(normalizedClient) ||
+      !SUPPORTED_HEADLESS_LAUNCH_CLIENTS.has(normalizedClient) ||
+      (normalizedClient === "workbuddy" && !resolveWorkBuddyCliEntry())
+    ) {
+      return {
+        ok: false,
+        client: normalizedClient,
+        mode,
+        cwd: baseCwd,
+        error: unsupportedHeadlessLaunchMessage(normalizedClient),
+      };
+    }
+    const meshConfig = await loadMeshConfig(req.takoHome);
+    allowSkipPermissions = meshConfig.allowSkipPermissions === true;
   }
 
   let targetCwd = baseCwd;
   let worktreeCreated = false;
   let branchName: string | undefined;
+  let repoRoot: string | undefined;
+  let baseCommit: string | undefined;
   if (req.isolateWorktree) {
-    try {
-      const wt = createIsolatedWorktree(baseCwd, req.name);
-      targetCwd = wt.worktreePath;
-      branchName = wt.branchName;
-      worktreeCreated = true;
-    } catch (err) {
-      return {
-        ok: false,
-        client: req.client,
-        mode: req.mode ?? "headless",
-        cwd: baseCwd,
-        error: (err as Error).message,
-      };
+    const detectedGitRoot = resolveGitRepoRoot(baseCwd);
+    if (detectedGitRoot) {
+      try {
+        const wt = createIsolatedWorktree(baseCwd, req.name, detectedGitRoot);
+        targetCwd = wt.worktreePath;
+        branchName = wt.branchName;
+        repoRoot = wt.repoRoot;
+        baseCommit = wt.baseCommit;
+        worktreeCreated = true;
+      } catch (err) {
+        return {
+          ok: false,
+          client: normalizedClient,
+          mode,
+          cwd: baseCwd,
+          error: (err as Error).message,
+        };
+      }
     }
+    // Non-Git directories (e.g. ~/TakoWorkspace) degrade gracefully to direct execution with worktreeCreated=false.
   }
 
-  const mode: LaunchFormMode = req.mode ?? (["antigravity", "claude-desktop", "dsh-tako"].includes(req.client) ? "gui" : "headless");
-
-  if (mode === "gui" && !(req.client === "workbuddy" && req.prompt?.trim())) {
-    const appName = macAppBundleName(req.client);
+  if (mode === "gui" && !willRunHeadless) {
+    const appName = macAppBundleName(normalizedClient);
     if (process.platform === "darwin" && appName) {
       try {
         execFileSync("open", ["-a", appName, targetCwd], { timeout: 10_000 });
-        return { ok: true, client: req.client, mode, cwd: targetCwd, worktreeCreated, branchName };
+        return { ok: true, client: normalizedClient, mode, cwd: targetCwd, worktreeCreated, branchName, repoRoot, baseCommit };
       } catch (err) {
-        return { ok: false, client: req.client, mode, cwd: targetCwd, error: (err as Error).message };
+        return { ok: false, client: normalizedClient, mode, cwd: targetCwd, worktreeCreated, branchName, repoRoot, baseCommit, error: (err as Error).message };
       }
     }
-    return { ok: false, client: req.client, mode, cwd: targetCwd, error: `GUI launch not available for client '${req.client}' on ${process.platform}` };
+    return { ok: false, client: normalizedClient, mode, cwd: targetCwd, worktreeCreated, branchName, repoRoot, baseCommit, error: `GUI launch not available for client '${normalizedClient}' on ${process.platform}` };
   }
 
   if (mode === "terminal") {
-    const shellCmd = buildMacTerminalCommand(targetCwd, req.client);
+    const shellCmd = buildMacTerminalCommand(targetCwd, rawClient) ?? buildMacTerminalCommand(targetCwd, normalizedClient);
     if (!shellCmd) {
       return {
         ok: false,
-        client: req.client,
+        client: normalizedClient,
         mode,
         cwd: targetCwd,
+        worktreeCreated,
+        branchName,
+        repoRoot,
+        baseCommit,
         error: `Unsupported terminal client '${req.client}'. Supported terminal clients: ${Object.keys(TERMINAL_LAUNCH_CLIENTS).join(", ")}`,
       };
     }
     if (process.platform === "darwin") {
       try {
         execFileSync("osascript", ["-e", MAC_TERMINAL_OSASCRIPT, "--", shellCmd], { timeout: 10_000 });
-        return { ok: true, client: req.client, mode, cwd: targetCwd, worktreeCreated, branchName };
+        return { ok: true, client: normalizedClient, mode, cwd: targetCwd, worktreeCreated, branchName, repoRoot, baseCommit };
       } catch (err) {
-        return { ok: false, client: req.client, mode, cwd: targetCwd, error: (err as Error).message };
+        return { ok: false, client: normalizedClient, mode, cwd: targetCwd, worktreeCreated, branchName, repoRoot, baseCommit, error: (err as Error).message };
       }
     }
-    return { ok: false, client: req.client, mode, cwd: targetCwd, error: `Visible terminal spawn is currently supported on macOS; use mode='headless' instead.` };
+    return { ok: false, client: normalizedClient, mode, cwd: targetCwd, worktreeCreated, branchName, repoRoot, baseCommit, error: `Visible terminal spawn is currently supported on macOS; use mode='headless' instead.` };
   }
 
   // Headless collaborator launch
-  const initialPrompt = req.prompt?.trim() || "Acknowledge session ready with a short one-line greeting.";
-  const meshConfig = await loadMeshConfig(req.takoHome);
-  const spec = buildHeadlessLaunchCommand(req.client, initialPrompt, req.model, {
-    allowSkipPermissions: meshConfig.allowSkipPermissions === true,
+  const useAsync = shouldUseAsyncManagedLaunch(req, worktreeCreated);
+  const spec = buildHeadlessLaunchCommand(normalizedClient, initialPrompt, req.model, {
+    allowSkipPermissions,
+    streamJson: useAsync,
   });
   if (!spec) {
-    return { ok: false, client: req.client, mode, cwd: targetCwd, error: `Unsupported headless client '${req.client}'` };
+    return {
+      ok: false,
+      client: normalizedClient,
+      mode,
+      cwd: targetCwd,
+      worktreeCreated,
+      branchName,
+      repoRoot,
+      baseCommit,
+      error: unsupportedHeadlessLaunchMessage(normalizedClient),
+    };
   }
 
-  return new Promise((resolvePromise) => {
-    const child = spawn(spec.cmd, spec.args, {
+  if (useAsync) {
+    return spawnDetachedManagedRun({
+      client: normalizedClient,
       cwd: targetCwd,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: buildCleanCrossClientEnv(req.client),
+      prompt: initialPrompt,
+      model: req.model,
+      cmd: spec.cmd,
+      args: spec.args,
+      sessionKeyPrefix: spec.sessionKeyPrefix,
+      preAssignedId: spec.preAssignedId,
+      mode,
+      worktreeCreated,
+      branchName,
+      repoRoot,
+      baseCommit,
+      timeoutMs: req.timeoutMs,
+      takoHome: req.takoHome,
+      dbPath: req.dbPath,
+      idWaitMs: req.idWaitMs,
+      workerSpawner: req.workerSpawner,
     });
+  }
+  const agyBeforeIds = normalizedClient === "agy" ? snapshotAgyBrainIds() : undefined;
+  const codexBeforeFiles = normalizedClient === "codex" ? snapshotCodexRolloutFiles() : undefined;
+  const grokBeforeFiles = normalizedClient === "grok" ? snapshotGrokSessionFiles() : undefined;
+  const piBeforeFiles = normalizedClient === "pi" ? snapshotPiSessionFiles() : undefined;
+  const baseResult = {
+    client: normalizedClient,
+    mode,
+    cwd: targetCwd,
+    worktreeCreated,
+    branchName,
+    repoRoot,
+    baseCommit,
+  };
+
+  return new Promise((resolvePromise) => {
+    let child;
+    try {
+      child = spawnSafe(spec.cmd, spec.args, {
+        cwd: targetCwd,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: buildCleanCrossClientEnv(normalizedClient),
+      });
+    } catch (err) {
+      resolvePromise({ ok: false, ...baseResult, error: (err as Error).message });
+      return;
+    }
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {
       child.kill("SIGTERM");
     }, req.timeoutMs ?? 120_000);
-    child.stdout.on("data", (d) => {
+    child.stdout?.on("data", (d) => {
       stdout += d.toString("utf8");
     });
-    child.stderr.on("data", (d) => {
+    child.stderr?.on("data", (d) => {
       stderr += d.toString("utf8");
     });
     child.on("close", (code) => {
       clearTimeout(timer);
       if (code !== 0) {
+        const parsedErr = normalizedClient === "agy" ? parseAgyHeadlessOutput(stdout).errorText : undefined;
         resolvePromise({
           ok: false,
-          client: req.client,
-          mode,
-          cwd: targetCwd,
-          worktreeCreated,
-          branchName,
-          error: stderr.trim() || `Process exited with code ${code}`,
+          ...baseResult,
+          error: stderr.trim() || parsedErr || `Process exited with code ${code}`,
         });
         return;
       }
-      if (req.client === "workbuddy" && spec.preAssignedId) {
+      if (normalizedClient === "workbuddy") {
+        const authErr = detectWorkBuddyAuthRequiredError(stdout, stderr);
+        if (authErr) {
+          resolvePromise({ ok: false, ...baseResult, pid: child.pid, error: authErr });
+          return;
+        }
+      }
+      if (normalizedClient === "workbuddy" && spec.preAssignedId) {
         registerWorkBuddyDesktopSession({
           sessionId: spec.preAssignedId,
           cwd: targetCwd,
@@ -498,7 +513,7 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
           model: req.model,
         });
       }
-      if (mode === "gui" && req.client === "workbuddy" && process.platform === "darwin" && spec.preAssignedId) {
+      if (mode === "gui" && normalizedClient === "workbuddy" && process.platform === "darwin" && spec.preAssignedId) {
         try {
           execFileSync("open", [`workbuddy://chat/${encodeURIComponent(spec.preAssignedId)}`], {
             timeout: 10_000,
@@ -509,29 +524,44 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
           } catch {}
         }
       }
+
+      let resolvedNativeId = spec.preAssignedId;
+      let replyText = stdout.trim();
+      if (normalizedClient === "agy") {
+        const parsedAgy = parseAgyHeadlessOutput(stdout);
+        replyText = parsedAgy.replyText;
+        resolvedNativeId =
+          parsedAgy.conversationId ??
+          (agyBeforeIds ? diffNewAgyConversationId(agyBeforeIds, { cwd: targetCwd }) : undefined);
+        if (parsedAgy.isEnvelopeError && !replyText) {
+          resolvePromise({
+            ok: false,
+            ...baseResult,
+            sessionId: resolvedNativeId ? `${spec.sessionKeyPrefix}:${resolvedNativeId}` : undefined,
+            pid: child.pid,
+            error: parsedAgy.errorText || "Antigravity returned an error envelope.",
+          });
+          return;
+        }
+      } else if (normalizedClient === "codex" && !resolvedNativeId && codexBeforeFiles) {
+        resolvedNativeId = diffNewCodexSessionId(codexBeforeFiles, { cwd: targetCwd });
+      } else if (normalizedClient === "grok" && !resolvedNativeId && grokBeforeFiles) {
+        resolvedNativeId = diffNewGrokSessionId(grokBeforeFiles, { cwd: targetCwd, prompt: initialPrompt });
+      } else if (normalizedClient === "pi" && !resolvedNativeId && piBeforeFiles) {
+        resolvedNativeId = diffNewPiSessionId(piBeforeFiles, { cwd: targetCwd, prompt: initialPrompt });
+      }
+
       resolvePromise({
         ok: true,
-        client: req.client,
-        mode,
-        cwd: targetCwd,
-        worktreeCreated,
-        branchName,
-        sessionId: spec.preAssignedId ? `${spec.sessionKeyPrefix}:${spec.preAssignedId}` : undefined,
-        replyText: stdout.trim(),
+        ...baseResult,
+        sessionId: resolvedNativeId ? `${spec.sessionKeyPrefix}:${resolvedNativeId}` : undefined,
+        replyText,
         pid: child.pid,
       });
     });
     child.on("error", (err) => {
       clearTimeout(timer);
-      resolvePromise({
-        ok: false,
-        client: req.client,
-        mode,
-        cwd: targetCwd,
-        worktreeCreated,
-        branchName,
-        error: err.message,
-      });
+      resolvePromise({ ok: false, ...baseResult, error: err.message });
     });
   });
 }

@@ -13,7 +13,14 @@ async function refreshSessionIndexUnlocked(db: SessionDatabase): Promise<number>
     if (changed > 0) db.optimize();
     return candidates.length;
 }
-export async function refreshSessionIndex(db: SessionDatabase): Promise<number> { return withSessionIndexLock(db.path, () => refreshSessionIndexUnlocked(db)); }
+export async function refreshSessionIndex(
+  db: SessionDatabase,
+  opts?: { lockWaitMs?: number },
+): Promise<number> {
+  return withSessionIndexLock(db.path, () => refreshSessionIndexUnlocked(db), {
+    waitMs: opts?.lockWaitMs,
+  });
+}
 export async function rebuildSessionIndex(db: SessionDatabase): Promise<number> { return withSessionIndexLock(db.path, async () => { db.clear(); return refreshSessionIndexUnlocked(db); }); }
 export async function clearSessionIndex(db: SessionDatabase): Promise<void> { await withSessionIndexLock(db.path, () => db.clear()); }
 export * from "./types";

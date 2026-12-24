@@ -93,6 +93,26 @@ export interface GitRepoInfo {
   gitRemote?: string;
   gitOrg?: string;
   gitRepo?: string;
+  gitBranch?: string;
+}
+
+function readGitBranchFromDir(headDir: string): string | undefined {
+  try {
+    const headPath = join(headDir, "HEAD");
+    if (!existsSync(headPath)) return undefined;
+    const headText = readFileSync(headPath, "utf8").trim();
+    if (!headText) return undefined;
+    if (headText.startsWith("ref: refs/heads/")) {
+      return headText.slice("ref: refs/heads/".length).trim() || undefined;
+    }
+    if (headText.startsWith("ref:")) {
+      return headText.slice("ref:".length).trim() || undefined;
+    }
+    if (/^[0-9a-f]{7,40}$/i.test(headText)) {
+      return headText.slice(0, 8);
+    }
+  } catch {}
+  return undefined;
 }
 
 export function parseGitOrgAndRepo(remoteUrl: string): { org?: string; repo?: string } {
@@ -119,16 +139,19 @@ export function resolveGitRepoInfo(cwd?: string): GitRepoInfo {
     const gitEntry = join(dir, ".git");
     if (existsSync(gitEntry)) {
       try {
+        let headDir = gitEntry;
         let gitDir = gitEntry;
         const raw = existsSync(join(gitEntry, "config")) ? null : readFileSync(gitEntry, "utf8").trim();
         if (raw && raw.startsWith("gitdir:")) {
           const rel = raw.slice("gitdir:".length).trim();
-          gitDir = resolve(dir, rel);
+          headDir = resolve(dir, rel);
+          gitDir = headDir;
           // Worktree gitdir points to <repo>/.git/worktrees/<name>; common config lives 2 levels up
           if (!existsSync(join(gitDir, "config")) && existsSync(join(gitDir, "..", "..", "config"))) {
             gitDir = resolve(gitDir, "..", "..");
           }
         }
+        const gitBranch = readGitBranchFromDir(headDir);
         const configPath = join(gitDir, "config");
         if (existsSync(configPath)) {
           const cfgText = readFileSync(configPath, "utf8");
@@ -137,9 +160,16 @@ export function resolveGitRepoInfo(cwd?: string): GitRepoInfo {
           const remoteUrl = urlMatch?.[1]?.trim();
           if (remoteUrl) {
             const { org, repo } = parseGitOrgAndRepo(remoteUrl);
-            return { gitRoot: dir, gitRemote: remoteUrl, gitOrg: org, gitRepo: repo };
+            return {
+              gitRoot: dir,
+              gitRemote: remoteUrl,
+              gitOrg: org,
+              gitRepo: repo,
+              ...(gitBranch ? { gitBranch } : {}),
+            };
           }
         }
+        return { gitRoot: dir, ...(gitBranch ? { gitBranch } : {}) };
       } catch {}
       return { gitRoot: dir };
     }
@@ -274,17 +304,40 @@ export function isSessionAllowedForUplink(
   return false;
 }
 
-const SECRET_REDACTION_PATTERNS: RegExp[] = [
-  /\b(sk-[A-Za-z0-9_-]{16,})\b/g,
-  /\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g,
-  /\b(AIza[0-9A-Za-z_-]{30,})\b/g,
-  /(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi,
+const SECRET_REDACTION_PATTERNS: Array<{ re: RegExp; replace: (...args: any[]) => string }> = [
+  { re: /\b(sk-[A-Za-z0-9_-]{16,})\b/g, replace: () => "[REDACTED]" },
+  { re: /\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g, replace: () => "[REDACTED]" },
+  { re: /\b(AIza[0-9A-Za-z_-]{30,})\b/g, replace: () => "[REDACTED]" },
+  {
+    re: /(Authorization\s*:\s*(?:Basic|Bearer|Token)\s+)[^\s'",;}\]]+/gi,
+    replace: (_m, prefix: string) => `${prefix}[REDACTED]`,
+  },
+  {
+    re: /(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi,
+    replace: (_m, prefix: string) => `${prefix}[REDACTED]`,
+  },
+  {
+    re: /(:\/\/[^:\s/@'"]+:)(?!\[REDACTED\])[^@\s/'"]+@/g,
+    replace: (_m, prefix: string) => `${prefix}[REDACTED]@`,
+  },
+  {
+    re: /(--(?:password|passwd|api[-_]?key|secret|token|csrf[-_]?token)(?:=|\s+))([^\s'"]+)/gi,
+    replace: (_m, prefix: string) => `${prefix}[REDACTED]`,
+  },
+  {
+    re: /(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|API_KEY|SECRET|TOKEN)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s'";&|]+)/gi,
+    replace: (_m, prefix: string) => `${prefix}[REDACTED]`,
+  },
+  {
+    re: /((?:x-[a-z0-9-]*-csrf-token|csrf[-_]?token)\s*[:=]\s*["']?)([^\s"',;}\]]+)/gi,
+    replace: (_m, prefix: string) => `${prefix}[REDACTED]`,
+  },
 ];
 
 export function redactSecretsForUplink(text: string): string {
   let out = text;
-  for (const re of SECRET_REDACTION_PATTERNS) {
-    out = out.replace(re, (_m, prefix) => (typeof prefix === "string" && prefix.toLowerCase().startsWith("bearer") ? `${prefix}[REDACTED]` : "[REDACTED]"));
+  for (const { re, replace } of SECRET_REDACTION_PATTERNS) {
+    out = out.replace(re, replace);
   }
   return out;
 }
