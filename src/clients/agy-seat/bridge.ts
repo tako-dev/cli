@@ -114,6 +114,8 @@ export function buildSeatChildEnv(
     NO_PROXY: "localhost,127.0.0.1,::1",
     no_proxy: "localhost,127.0.0.1,::1",
     NODE_EXTRA_CA_CERTS: caCertPath,
+    AGY_CA_CERT: caCertPath,
+    AGY_LLM_GATEWAY_CA_CERT: caCertPath,
     SSL_CERT_FILE: caBundlePath,
     REQUESTS_CA_BUNDLE: caBundlePath,
     CURL_CA_BUNDLE: caBundlePath,

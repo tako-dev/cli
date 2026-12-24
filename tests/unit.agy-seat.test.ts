@@ -473,7 +473,7 @@ describe("agy-seat personal backup, fresh-machine isolation & lossless restore",
     const restored = restorePersonalOrClearPlaceholder(homeDir, stateDir);
     expect(restored.restoredCli).toBe(true);
     expect(restored.restoredInstallationId).toBe(true);
-    expect(restored.clearedPlaceholders).toBe(1);
+    expect(restored.clearedPlaceholders).toBe(2);
     expect(readFileSync(w2.cliTokenPath, "utf8")).toBe(loginB);
     expect(existsSync(w2.hubTokenPath)).toBe(false);
     expect(readFileSync(join(cliDir, "installation_id"), "utf8")).toBe("personal-install-id-123");
@@ -498,7 +498,7 @@ describe("agy-seat personal backup, fresh-machine isolation & lossless restore",
     }
 
     const res = restorePersonalOrClearPlaceholder(homeDir, stateDir);
-    expect(res.clearedPlaceholders).toBe(2);
+    expect(res.clearedPlaceholders).toBe(3);
     expect(res.clearedCloudInstallationIds).toBe(2);
     expect(res.clearedCloudSettings).toBe(2);
     expect(res.clearedAppStorage).toBe(true);
@@ -725,7 +725,7 @@ describe("agy-seat personal backup, fresh-machine isolation & lossless restore",
     // --claim-untraced clears untraced live placeholders cleanly without crashing
     clearSeatReceipt(homeDir);
     const claimed = restorePersonalOrClearPlaceholder(homeDir, stateB, { claimUntraced: true });
-    expect(claimed.clearedPlaceholders).toBe(2);
+    expect(claimed.clearedPlaceholders).toBe(3);
     expect(readSeatReceipt(homeDir)).toBeNull();
   });
 });
@@ -1261,5 +1261,76 @@ describe("agy-seat classification, credentials, env stripping, and v1.0.1 gatewa
     expect(parsed.ok).toBe(false);
     expect(parsed.forgot_lease).toBeUndefined();
     expect(readSeatReceipt(homeDir)?.lease_id).toBe(91);
+  });
+});
+
+
+describe("agy 1.6.3 unified oauth token & CA env support", () => {
+  test("backs up, injects unified:true + empty session sidecar, and restores personal unified login cleanly", () => {
+    const homeDir = makeTempDir("agy-unified-home-");
+    const stateDir = makeTempDir("agy-unified-state-");
+    const cliDir = join(homeDir, ".gemini", "antigravity-cli");
+    mkdirSync(cliDir, { recursive: true });
+
+    const unifiedPath = join(cliDir, "antigravity-oauth-token-unified");
+    const unifiedSessionPath = join(cliDir, "antigravity-oauth-token-unified-session");
+    const personalUnified = JSON.stringify({
+      token: { access_token: "ya29.real-personal", refresh_token: "1//real-personal-rt", token_type: "Bearer" },
+      auth_method: "consumer",
+      id_token_email: "personal@example.com",
+      unified: true,
+    });
+    writeFileSync(unifiedPath, personalUnified, "utf8");
+    writeFileSync(unifiedSessionPath, "session-personal-abc", "utf8");
+
+    const before = inspectPersonalGoogleAuth(homeDir, stateDir);
+    expect(before.hasLivePersonalCliToken).toBe(true);
+    expect(before.hasLivePersonalCliUnifiedToken).toBe(true);
+    expect(before.hasLivePlaceholder).toBe(false);
+
+    const written = writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.unified123", "seat@tako.local");
+    expect(written.personalBackedUp).toBe(true);
+    expect(written.cliUnifiedTokenPath).toBe(unifiedPath);
+
+    const injectedUnified = JSON.parse(readFileSync(unifiedPath, "utf8"));
+    expect(injectedUnified.unified).toBe(true);
+    expect(injectedUnified.token.access_token).toBe("ya29.tako-seat.unified123");
+    expect(injectedUnified.id_token_email).toBe("seat@tako.local");
+    expect(readFileSync(unifiedSessionPath, "utf8")).toBe("");
+
+    const during = inspectPersonalGoogleAuth(homeDir, stateDir);
+    expect(during.hasLivePlaceholder).toBe(true);
+    expect(during.hasLivePersonalCliUnifiedToken).toBe(false);
+    expect(during.hasBackupCliToken).toBe(true);
+
+    const restored = restorePersonalOrClearPlaceholder(homeDir, stateDir);
+    expect(restored.restoredCli).toBe(true);
+    expect(readFileSync(unifiedPath, "utf8")).toBe(personalUnified);
+    expect(readFileSync(unifiedSessionPath, "utf8")).toBe("session-personal-abc");
+  });
+
+  test("clears unified token and empty session sidecar on fresh machine without residue", () => {
+    const homeDir = makeTempDir("agy-unified-fresh-home-");
+    const stateDir = makeTempDir("agy-unified-fresh-state-");
+    const cliDir = join(homeDir, ".gemini", "antigravity-cli");
+    const unifiedPath = join(cliDir, "antigravity-oauth-token-unified");
+    const unifiedSessionPath = join(cliDir, "antigravity-oauth-token-unified-session");
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.fresh456", "seat@tako.local");
+    expect(existsSync(unifiedPath)).toBe(true);
+    expect(existsSync(unifiedSessionPath)).toBe(true);
+
+    const restored = restorePersonalOrClearPlaceholder(homeDir, stateDir);
+    expect(restored.clearedPlaceholders).toBeGreaterThanOrEqual(3);
+    expect(existsSync(unifiedPath)).toBe(false);
+    expect(existsSync(unifiedSessionPath)).toBe(false);
+  });
+
+  test("buildSeatChildEnv injects AGY_CA_CERT, AGY_LLM_GATEWAY_CA_CERT, and AGY_CLI_FORCE_FILE_TOKEN_STORAGE", () => {
+    const res = buildSeatChildEnv({}, "http://127.0.0.1:43210", "/tmp/ca.crt", "/tmp/ca-bundle.pem");
+    expect(res.env.AGY_CA_CERT).toBe("/tmp/ca.crt");
+    expect(res.env.AGY_LLM_GATEWAY_CA_CERT).toBe("/tmp/ca.crt");
+    expect(res.env.SSL_CERT_FILE).toBe("/tmp/ca-bundle.pem");
+    expect(res.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("1");
   });
 });
