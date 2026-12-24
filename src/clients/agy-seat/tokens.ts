@@ -173,7 +173,15 @@ export function writePlaceholderTokens(
     }
   }
 
-  if (backupAndClearUnifiedSession(p.cliUnifiedSessionPath, stateDir, manifest, supersededBackups)) {
+  if (
+    backupAndClearUnifiedSession(
+      p.cliUnifiedSessionPath,
+      p.cliUnifiedTokenPath,
+      stateDir,
+      manifest,
+      supersededBackups,
+    )
+  ) {
     backedUpThisRun = true;
   }
 
@@ -463,6 +471,8 @@ export function restorePersonalOrClearPlaceholder(
     clearedCloudInstallationIds: 0,
     clearedCloudSettings: 0,
     clearedAppStorage: false,
+    unifiedSessionRestored: false,
+    unifiedSessionBackupRetained: false,
   };
 
   const livePlaceholders = readLivePlaceholderTokens(homeDir);
@@ -488,6 +498,7 @@ export function restorePersonalOrClearPlaceholder(
   if (!manifest) return res;
 
   const backupsToRemove: string[] = [];
+  let keepUnifiedSessionForNewLogin = false;
 
   // 1. Restore or clear CLI (legacy + agy 1.6.3+ unified) & Hub OAuth tokens
   const tokenTargets: Array<{
@@ -506,6 +517,11 @@ export function restorePersonalOrClearPlaceholder(
     const liveIsPlaceholder = liveRaw !== null && isPlaceholderTokenContent(liveRaw);
     const verifiedBak = readVerifiedBackup(stateDir, entry);
 
+    if (target.key === "cli_unified_token" && liveIsPersonal) {
+      // Identical bytes are our own restored token (including a retry), not a new login.
+      const sameAsBackup = verifiedBak !== null && verifiedBak.raw === liveRaw;
+      if (!sameAsBackup) keepUnifiedSessionForNewLogin = true;
+    }
     if (liveIsPersonal) {
       if (verifiedBak) backupsToRemove.push(verifiedBak.path);
       continue;
@@ -519,8 +535,18 @@ export function restorePersonalOrClearPlaceholder(
     }
   }
 
-  // 1b. Restore or clean agy 1.6.3+ unified session sidecar
-  restoreOrCleanUnifiedSession(p.cliUnifiedSessionPath, stateDir, manifest.files.cli_unified_session, backupsToRemove);
+  // 1b. Restore or clean agy 1.6.3+ unified session sidecar.
+  // Write the personal session back even when agy replaced the empty sidecar.
+  // The only skip is a new personal unified login, and that path must keep the backup.
+  const sessionOutcome = restoreOrCleanUnifiedSession(
+    p.cliUnifiedSessionPath,
+    stateDir,
+    manifest.files.cli_unified_session,
+    backupsToRemove,
+    keepUnifiedSessionForNewLogin,
+  );
+  res.unifiedSessionRestored = sessionOutcome.restored;
+  res.unifiedSessionBackupRetained = sessionOutcome.retainedBackup;
 
   // 2. Restore personal installation_id or remove fresh-machine cloud installation_id residue
   const iidTargets: Array<{ key: "cli_iid" | "hub_iid"; livePath: string }> = [
@@ -565,7 +591,15 @@ export function restorePersonalOrClearPlaceholder(
     cleanupSessionBackupFile(stateDir, bakPath);
   }
   safeUnlink(p.bindPath);
-  safeUnlink(p.manifestPath);
+  if (sessionOutcome.retainedBackup && manifest.files.cli_unified_session) {
+    writeManifest(stateDir, {
+      version: 1,
+      provider: "gemini",
+      files: { cli_unified_session: manifest.files.cli_unified_session },
+    });
+  } else {
+    safeUnlink(p.manifestPath);
+  }
 
   return res;
 }

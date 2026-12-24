@@ -26,6 +26,7 @@ import {
   restorePersonalOrClearPlaceholder,
   sha256Hex,
   UntracedSeatPlaceholderError,
+  type RestoreResult,
 } from "./tokens";
 import {
   formatSeatError,
@@ -51,6 +52,22 @@ const KNOWN_SUBCOMMANDS = new Set([
   "-h",
   "--help",
 ]);
+
+export function formatRestorePersonalMessage(res: RestoreResult, forgotLease: boolean): string {
+  if (res.unifiedSessionBackupRetained) {
+    return "已保留当前个人统一登录，原统一会话备份仍在，本次未做无损恢复。";
+  }
+  if (res.restoredCli || res.restoredHub || res.restoredAppStorage) {
+    return "✓ 已无损恢复原有个人 Google 登录态与桌面配置。";
+  }
+  if (res.clearedPlaceholders > 0 || res.clearedCloudInstallationIds > 0 || res.clearedAppStorage) {
+    return `✓ 已清理 ${res.clearedPlaceholders} 个云端席位占位凭证及相关残余配置。`;
+  }
+  if (forgotLease) {
+    return "✓ 已清除本机未归还坐席回执。";
+  }
+  return "未检测到个人备份或占位凭证，无需恢复。";
+}
 
 export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
   const first = rawArgs[0]?.toLowerCase();
@@ -105,14 +122,8 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
       }
       if (flags.json) {
         console.log(JSON.stringify({ ok: true, ...res, forgot_lease: forgotLease }));
-      } else if (res.restoredCli || res.restoredHub || res.restoredAppStorage) {
-        console.log("✓ 已无损恢复原有个人 Google 登录态与桌面配置。");
-      } else if (res.clearedPlaceholders > 0 || res.clearedCloudInstallationIds > 0 || res.clearedAppStorage) {
-        console.log(`✓ 已清理 ${res.clearedPlaceholders} 个云端席位占位凭证及相关残余配置。`);
-      } else if (forgotLease) {
-        console.log("✓ 已清除本机未归还坐席回执。");
       } else {
-        console.log("未检测到个人备份或占位凭证，无需恢复。");
+        console.log(formatRestorePersonalMessage(res, forgotLease));
       }
       return 0;
     } catch (err) {

@@ -81,6 +81,7 @@ export {
 export {
   runAgySeatCommand,
   findDesktopAntigravityBinary,
+  formatRestorePersonalMessage,
   formatSeatError,
   type SeatClientKind,
 } from "./command";

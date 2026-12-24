@@ -43,6 +43,7 @@ import {
   restorePersonalOrClearPlaceholder,
   SeatGatewayError,
   startSeatLocalBridge,
+  formatRestorePersonalMessage,
   switchSeat,
   validateSessionContinuity,
   verifySwitchReceipt,
@@ -57,6 +58,39 @@ function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function writePersonalUnifiedLogin(homeDir: string, sessionBody: string): {
+  unifiedPath: string;
+  unifiedSessionPath: string;
+  personalUnified: string;
+} {
+  const cliDir = join(homeDir, ".gemini", "antigravity-cli");
+  mkdirSync(cliDir, { recursive: true });
+  const unifiedPath = join(cliDir, "antigravity-oauth-token-unified");
+  const unifiedSessionPath = join(cliDir, "antigravity-oauth-token-unified-session");
+  const personalUnified = JSON.stringify({
+    token: { access_token: "ya29.real-personal", refresh_token: "1//real-personal-rt", token_type: "Bearer" },
+    auth_method: "consumer",
+    id_token_email: "personal@example.com",
+    unified: true,
+  });
+  writeFileSync(unifiedPath, personalUnified, "utf8");
+  writeFileSync(unifiedSessionPath, sessionBody, "utf8");
+  return { unifiedPath, unifiedSessionPath, personalUnified };
+}
+
+function readUnifiedSessionBackup(stateDir: string): { rel: string; raw: string } | null {
+  const manifestPath = join(stateDir, "backup", "gemini-session-manifest.json");
+  if (!existsSync(manifestPath)) return null;
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    files?: { cli_unified_session?: { backupRelPath?: string } };
+  };
+  const rel = manifest.files?.cli_unified_session?.backupRelPath;
+  if (!rel) return null;
+  const abs = join(stateDir, "backup", rel);
+  if (!existsSync(abs)) return null;
+  return { rel, raw: readFileSync(abs, "utf8") };
 }
 
 afterEach(() => {
@@ -1324,6 +1358,144 @@ describe("agy 1.6.3 unified oauth token & CA env support", () => {
     expect(restored.clearedPlaceholders).toBeGreaterThanOrEqual(3);
     expect(existsSync(unifiedPath)).toBe(false);
     expect(existsSync(unifiedSessionPath)).toBe(false);
+  });
+
+  test("rewritten unified session restores the personal original and keeps the only backup if that write fails", () => {
+    const homeDir = makeTempDir("agy-unified-rewrite-home-");
+    const stateDir = makeTempDir("agy-unified-rewrite-state-");
+    const personalSession = "session-personal-abc";
+    const { unifiedPath, unifiedSessionPath, personalUnified } = writePersonalUnifiedLogin(homeDir, personalSession);
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.rewrite1", "seat@tako.local");
+    const backedUp = readUnifiedSessionBackup(stateDir);
+    expect(backedUp?.raw).toBe(personalSession);
+    writeFileSync(unifiedSessionPath, "seat-rewrote-session", "utf8");
+
+    const restored = restorePersonalOrClearPlaceholder(homeDir, stateDir);
+    expect(restored.restoredCli).toBe(true);
+    expect(restored.unifiedSessionRestored).toBe(true);
+    expect(restored.unifiedSessionBackupRetained).toBe(false);
+    expect(readFileSync(unifiedPath, "utf8")).toBe(personalUnified);
+    expect(readFileSync(unifiedSessionPath, "utf8")).toBe(personalSession);
+    expect(readUnifiedSessionBackup(stateDir)).toBeNull();
+    expect(formatRestorePersonalMessage(restored, false)).toContain("无损恢复");
+
+    const homeDir2 = makeTempDir("agy-unified-rewrite-fail-home-");
+    const stateDir2 = makeTempDir("agy-unified-rewrite-fail-state-");
+    const seeded = writePersonalUnifiedLogin(homeDir2, personalSession);
+    writePlaceholderTokens(homeDir2, stateDir2, "ya29.tako-seat.rewrite2", "seat@tako.local");
+    writeFileSync(seeded.unifiedSessionPath, "seat-rewrote-session", "utf8");
+    const backupBeforeFailure = readUnifiedSessionBackup(stateDir2);
+    expect(backupBeforeFailure?.raw).toBe(personalSession);
+    rmSync(seeded.unifiedSessionPath);
+    mkdirSync(seeded.unifiedSessionPath);
+
+    expect(() => restorePersonalOrClearPlaceholder(homeDir2, stateDir2)).toThrow();
+    expect(readUnifiedSessionBackup(stateDir2)?.raw).toBe(personalSession);
+    expect(readUnifiedSessionBackup(stateDir2)?.rel).toBe(backupBeforeFailure?.rel);
+    expect(existsSync(join(stateDir2, "backup", "gemini-session-manifest.json"))).toBe(true);
+
+    rmSync(seeded.unifiedSessionPath, { recursive: true, force: true });
+    const retried = restorePersonalOrClearPlaceholder(homeDir2, stateDir2);
+    expect(retried.unifiedSessionRestored).toBe(true);
+    expect(retried.unifiedSessionBackupRetained).toBe(false);
+    expect(readFileSync(seeded.unifiedSessionPath, "utf8")).toBe(personalSession);
+    expect(readFileSync(seeded.unifiedPath, "utf8")).toBe(seeded.personalUnified);
+    expect(readUnifiedSessionBackup(stateDir2)).toBeNull();
+  });
+
+  test("a second inject does not replace the personal session backup with bytes written during the seat", () => {
+    const homeDir = makeTempDir("agy-unified-reinject-home-");
+    const stateDir = makeTempDir("agy-unified-reinject-state-");
+    const personalSession = "session-personal-abc";
+    const { unifiedPath, unifiedSessionPath, personalUnified } = writePersonalUnifiedLogin(homeDir, personalSession);
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.once", "seat@tako.local");
+    const firstBackup = readUnifiedSessionBackup(stateDir);
+    expect(firstBackup?.raw).toBe(personalSession);
+    writeFileSync(unifiedSessionPath, "seat-session-during-first-lease", "utf8");
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.twice", "seat@tako.local");
+    const secondBackup = readUnifiedSessionBackup(stateDir);
+    expect(secondBackup?.rel).toBe(firstBackup?.rel);
+    expect(secondBackup?.raw).toBe(personalSession);
+    expect(secondBackup?.raw).not.toBe("seat-session-during-first-lease");
+
+    const restored = restorePersonalOrClearPlaceholder(homeDir, stateDir);
+    expect(restored.unifiedSessionRestored).toBe(true);
+    expect(restored.unifiedSessionBackupRetained).toBe(false);
+    expect(readFileSync(unifiedPath, "utf8")).toBe(personalUnified);
+    expect(readFileSync(unifiedSessionPath, "utf8")).toBe(personalSession);
+    expect(formatRestorePersonalMessage(restored, false)).toContain("无损恢复");
+  });
+
+  test("fresh machine removes a seat-created session file after it is rewritten", () => {
+    const homeDir = makeTempDir("agy-unified-fresh-rewrite-home-");
+    const stateDir = makeTempDir("agy-unified-fresh-rewrite-state-");
+    const unifiedSessionPath = join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified-session");
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.fresh-rewrite", "seat@tako.local");
+    expect(existsSync(unifiedSessionPath)).toBe(true);
+    writeFileSync(unifiedSessionPath, "seat-created-then-rewritten", "utf8");
+
+    const restored = restorePersonalOrClearPlaceholder(homeDir, stateDir);
+    expect(existsSync(unifiedSessionPath)).toBe(false);
+    expect(restored.unifiedSessionRestored).toBe(false);
+    expect(restored.unifiedSessionBackupRetained).toBe(false);
+    expect(restored.clearedPlaceholders).toBeGreaterThanOrEqual(3);
+    expect(formatRestorePersonalMessage(restored, false)).not.toContain("无损恢复");
+  });
+
+  test("keeping a new personal unified login does not overwrite the session or delete the only session backup", () => {
+    const homeDir = makeTempDir("agy-unified-new-login-home-");
+    const stateDir = makeTempDir("agy-unified-new-login-state-");
+    const personalSession = "session-personal-abc";
+    const { unifiedPath, unifiedSessionPath } = writePersonalUnifiedLogin(homeDir, personalSession);
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.keep-new", "seat@tako.local");
+    writeFileSync(unifiedSessionPath, "seat-session-left-in-place", "utf8");
+    const newLogin = JSON.stringify({
+      token: { access_token: "ya29.new-personal", refresh_token: "1//new-personal-rt", token_type: "Bearer" },
+      auth_method: "consumer",
+      id_token_email: "new@example.com",
+      unified: true,
+    });
+    writeFileSync(unifiedPath, newLogin, "utf8");
+
+    const restored = restorePersonalOrClearPlaceholder(homeDir, stateDir);
+    expect(readFileSync(unifiedPath, "utf8")).toBe(newLogin);
+    expect(readFileSync(unifiedSessionPath, "utf8")).toBe("seat-session-left-in-place");
+    expect(restored.unifiedSessionRestored).toBe(false);
+    expect(restored.unifiedSessionBackupRetained).toBe(true);
+    expect(readUnifiedSessionBackup(stateDir)?.raw).toBe(personalSession);
+    const message = formatRestorePersonalMessage(restored, false);
+    expect(message).not.toContain("已无损恢复");
+    expect(message).toContain("备份仍在");
+  });
+
+  test("a personal re-login between seat runs replaces the unified session backup", () => {
+    const homeDir = makeTempDir("agy-unified-relogin-home-");
+    const stateDir = makeTempDir("agy-unified-relogin-state-");
+    const { unifiedPath, unifiedSessionPath } = writePersonalUnifiedLogin(homeDir, "session-personal-abc");
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.relogin-1", "seat@tako.local");
+    const relogin = JSON.stringify({
+      token: { access_token: "ya29.relogin-personal", refresh_token: "1//relogin-rt", token_type: "Bearer" },
+      auth_method: "consumer",
+      id_token_email: "relogin@example.com",
+      unified: true,
+    });
+    writeFileSync(unifiedPath, relogin, "utf8");
+    writeFileSync(unifiedSessionPath, "session-relogin-xyz", "utf8");
+
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.relogin-2", "seat@tako.local");
+    expect(readUnifiedSessionBackup(stateDir)?.raw).toBe("session-relogin-xyz");
+
+    const restored = restorePersonalOrClearPlaceholder(homeDir, stateDir);
+    expect(restored.unifiedSessionRestored).toBe(true);
+    expect(restored.unifiedSessionBackupRetained).toBe(false);
+    expect(readFileSync(unifiedPath, "utf8")).toBe(relogin);
+    expect(readFileSync(unifiedSessionPath, "utf8")).toBe("session-relogin-xyz");
   });
 
   test("buildSeatChildEnv injects AGY_CA_CERT, AGY_LLM_GATEWAY_CA_CERT, and AGY_CLI_FORCE_FILE_TOKEN_STORAGE", () => {

@@ -82,6 +82,13 @@ export interface RestoreResult {
   clearedCloudInstallationIds: number;
   clearedCloudSettings: number;
   clearedAppStorage: boolean;
+  /** Personal unified-session bytes were written back. */
+  unifiedSessionRestored: boolean;
+  /**
+   * Verified personal session backup was kept because the live unified token
+   * is a new personal login and the session file was not overwritten.
+   */
+  unifiedSessionBackupRetained: boolean;
 }
 
 export class UntracedSeatPlaceholderError extends Error {
@@ -331,6 +338,7 @@ export function isPlaceholderOwnedByStateDir(homeDir: string, stateDir: string):
 
 export function backupAndClearUnifiedSession(
   sessionPath: string,
+  unifiedTokenPath: string,
   stateDir: string,
   manifest: GeminiSessionManifest,
   supersededBackups: string[],
@@ -338,8 +346,14 @@ export function backupAndClearUnifiedSession(
   const emptyHash = sha256Hex("");
   const live = readOptionalText(sessionPath);
   const prev = manifest.files.cli_unified_session;
+  const unifiedRaw = readOptionalText(unifiedTokenPath);
+  const seatStillOwnsUnifiedToken = unifiedRaw !== null && isPlaceholderTokenContent(unifiedRaw);
   let backedUp = false;
-  if (live !== null) {
+  // agy rewrites this sidecar while the seat placeholder is installed.
+  // Those bytes are not a new personal login and must not replace the backup.
+  if (seatStillOwnsUnifiedToken && prev) {
+    manifest.files.cli_unified_session = { ...prev, cloudHash: emptyHash };
+  } else if (live !== null) {
     const isOurSeatSession = Boolean(prev?.cloudHash && prev.cloudHash === sha256Hex(live));
     if (!isOurSeatSession && live.length > 0) {
       const snap = writeIsolatedBackup(stateDir, "antigravity-oauth-token-unified-session.bak", live);
@@ -372,16 +386,21 @@ export function restoreOrCleanUnifiedSession(
   stateDir: string,
   entry: ManagedFileEntry | undefined,
   backupsToRemove: string[],
-): void {
-  if (!entry) return;
+  keepLiveForNewLogin = false,
+): { restored: boolean; retainedBackup: boolean } {
+  if (!entry) return { restored: false, retainedBackup: false };
   const live = readOptionalText(sessionPath);
   const verifiedBak = readVerifiedBackup(stateDir, entry);
   if (verifiedBak) {
-    if (live === null || !entry.cloudHash || sha256Hex(live) === entry.cloudHash) {
-      atomicWriteFile(sessionPath, verifiedBak.raw, 0o600);
+    if (keepLiveForNewLogin) {
+      return { restored: false, retainedBackup: true };
     }
+    atomicWriteFile(sessionPath, verifiedBak.raw, 0o600);
     backupsToRemove.push(verifiedBak.path);
-  } else if (!entry.existedBefore && entry.cloudHash && live !== null && sha256Hex(live) === entry.cloudHash) {
+    return { restored: true, retainedBackup: false };
+  }
+  if (!keepLiveForNewLogin && !entry.existedBefore && live !== null) {
     safeUnlink(sessionPath);
   }
+  return { restored: false, retainedBackup: false };
 }
