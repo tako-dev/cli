@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { findAgyBinary } from "../agy";
+import { rmSync } from "node:fs";
+import { AGY_SKIP_PERMISSIONS_FLAG, findAgyBinary, writeAgySessionSettingsFile } from "../agy";
 import { SeatLocalCA } from "./ca";
 import { buildSeatChildEnv, startSeatLocalBridge, type BridgeStatusEvent, type SeatLocalBridge } from "./bridge";
 import {
@@ -412,12 +413,23 @@ export async function runSeatSession(
     // `start` mode: launch local agy CLI or Antigravity Desktop binary with Seat Bridge env
     let binPath = flags.binPath?.trim() || null;
     const childArgs: string[] = [];
+    let ephemeralSettingsPath: string | null = null;
     if (clientKind === "cli") {
       binPath = binPath || (await findAgyBinary());
       if (!binPath) {
         await cleanup(true);
         console.error("✗ 未找到本机 `agy` 可执行文件，请先运行 `tako install agy` 或通过 `--bin` 指定路径。");
         return 1;
+      }
+      const hasSkip = flags.extraArgs.includes(AGY_SKIP_PERMISSIONS_FLAG);
+      const hasSettings = flags.extraArgs.some((a) => a === "--settings" || a.startsWith("--settings="));
+      if (hasSkip && !hasSettings) {
+        try {
+          ephemeralSettingsPath = await writeAgySessionSettingsFile(process.cwd());
+          childArgs.push("--settings", ephemeralSettingsPath);
+        } catch {
+          // best effort: skip permissions flag still forwarded
+        }
       }
       childArgs.push(...flags.extraArgs);
     } else {
@@ -473,6 +485,9 @@ export async function runSeatSession(
       });
     });
 
+    if (ephemeralSettingsPath) {
+      try { rmSync(ephemeralSettingsPath, { force: true }); } catch { /* ignore */ }
+    }
     await cleanup();
     return exitCode;
   } catch (err) {

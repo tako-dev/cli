@@ -33,6 +33,8 @@ export interface LaunchOptions {
   resumeModelId?: string;
   /** 调用方直接指定的 Provider（跳过选择） */
   providerContext?: ProviderContext;
+  /** 清空代理网关环境变量、直连本地个人号（Antigravity 本地模式） */
+  directPersonal?: boolean;
   /**
    * Windows quick-launch mode: prepare a wrapper-level handoff instead of
    * spawning the interactive TUI as Bun's child process.
@@ -187,15 +189,18 @@ export async function launchClientUnified(
       target = webClient;
     }
 
-    // 解析 Provider
-    const providerContext = await resolveProvider(installClient, options);
-    if (!providerContext) {
+    // 解析 Provider（本地个人号直连模式跳过代理 Provider）
+    const directPersonal = Boolean(options?.directPersonal);
+    const providerContext = directPersonal
+      ? undefined
+      : await resolveProvider(installClient, options);
+    if (!directPersonal && !providerContext) {
       return { success: false, error: t("launcher.apiKeyNotConfigured") };
     }
 
     // agy 启动前短超时同步一次服务端 `/v1beta/models?client=agy`（超过 5 分钟才拉），
     // 确保 ModelContextWindows 与模型列表及时跟上服务端调整。
-    if (installClient.id === "agy") {
+    if (!directPersonal && installClient.id === "agy" && providerContext) {
       await refreshAgyCatalogForLaunch(providerContext);
     }
 
@@ -206,7 +211,7 @@ export async function launchClientUnified(
       ? await withInheritedDangerousFlag(installClient.id, options.args ?? [], { projectPath: workingDir })
       : (options?.args ?? []);
     const modelId = resolveLaunchModelId(options, effectiveArgs);
-    const modelEnv = modelId
+    const modelEnv = !directPersonal && modelId && providerContext
       ? installClient.getModelEnvVars?.(providerContext, modelId) ?? {}
       : {};
 
@@ -214,13 +219,14 @@ export async function launchClientUnified(
     let setupLaunchArgs: string[] = [];
     let setupEnvVars: Record<string, string> = {};
     if (installClient.setupConfigFiles) {
+      const setupProvider: ProviderContext = providerContext ?? { type: "custom", apiKey: "", baseUrl: "" };
       const launchEnvVars = {
-        ...installClient.getEnvVars(providerContext),
+        ...(providerContext ? installClient.getEnvVars(providerContext) : {}),
         ...modelEnv,
         ...(options?.envVars ?? {}),
       };
       const setupResult = await installClient.setupConfigFiles(
-        providerContext,
+        setupProvider,
         options?.selectedOptionIds,
         { forLaunch: true, launchEnvVars, launchArgs: effectiveArgs, workingDir, skipFeedbackPreset: options?.skipFeedbackPreset },
       );
@@ -265,7 +271,7 @@ export async function launchClientUnified(
       args: finalArgs,
       envVars: { ...setupEnvVars, ...modelEnv, ...(options?.envVars ?? {}) },
       cleanupFiles: [...setupCleanupFiles, ...(options?.cleanupFiles ?? [])],
-      providerContext,
+      providerContext: providerContext ?? undefined,
     });
   } catch (error) {
     if (setupCleanupFiles.length > 0) {
