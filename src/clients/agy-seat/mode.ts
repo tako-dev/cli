@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { useCallback, useEffect, useState } from "react";
-import { loadConfig, saveConfig } from "../../config";
+import { CONFIG_PATH } from "../../config";
 import {
   getCarpoolHall,
   resolveSeatCredentials,
@@ -9,6 +11,18 @@ import {
 } from "./gateway-client";
 
 export const SEAT_PURCHASE_URL = "https://tako.shiroha.tech/seats";
+
+export function resolveMySeatSummary(
+  raw: MySeatSummary | Record<string, MySeatSummary> | undefined | null,
+  provider = "gemini",
+): MySeatSummary | null {
+  if (!raw || typeof raw !== "object") return null;
+  if ("total_seats" in raw && typeof (raw as MySeatSummary).total_seats === "number") {
+    return raw as MySeatSummary;
+  }
+  const bucket = (raw as Record<string, MySeatSummary>)[provider];
+  return bucket && typeof bucket === "object" ? bucket : null;
+}
 
 export type AgySeatMode = "local" | "cloud";
 
@@ -31,17 +45,27 @@ export interface AgySeatModeState {
   showNeedSeatNotice: (zh: boolean) => void;
 }
 
-export function getSavedAgySeatMode(): AgySeatMode {
+export function getSavedAgySeatMode(configPath: string = CONFIG_PATH): AgySeatMode {
   try {
-    return loadConfig().agySeatMode === "cloud" ? "cloud" : "local";
+    if (!existsSync(configPath)) return "local";
+    const parsed = JSON.parse(readFileSync(configPath, "utf8")) as { agySeatMode?: unknown };
+    return parsed?.agySeatMode === "cloud" ? "cloud" : "local";
   } catch {
     return "local";
   }
 }
 
-export function persistAgySeatMode(mode: AgySeatMode): void {
+export function persistAgySeatMode(mode: AgySeatMode, configPath: string = CONFIG_PATH): void {
   try {
-    saveConfig({ agySeatMode: mode });
+    let existing: Record<string, unknown> = {};
+    if (existsSync(configPath)) {
+      const parsed = JSON.parse(readFileSync(configPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    }
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({ ...existing, agySeatMode: mode }, null, 2), "utf8");
   } catch {
     // ignore read-only config errors in sandboxed tests
   }
@@ -146,7 +170,7 @@ export function useAgySeatMode(enabled: boolean): AgySeatModeState {
       getCarpoolHall(creds.gatewayUrl, creds.token)
         .then((hall) => {
           if (cancelled) return;
-          setMySummary(hall.my_summary?.gemini ?? null);
+          setMySummary(resolveMySeatSummary(hall.my_summary, "gemini"));
           setPoolSummary(hall.pool_summary?.gemini ?? null);
           setLoaded(true);
         })

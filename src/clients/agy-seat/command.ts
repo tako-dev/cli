@@ -10,6 +10,7 @@ import {
   switchSeat,
   verifySwitchReceipt,
 } from "./gateway-client";
+import { resolveMySeatSummary } from "./mode";
 import {
   acquireSeatLock,
   clearSeatReceipt,
@@ -150,7 +151,7 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
         (v) => provFilter === "all" || v.provider.toLowerCase() === provFilter,
       );
       if (vehicles.length === 0) {
-        const myGem = hall.my_summary?.gemini;
+        const myGem = resolveMySeatSummary(hall.my_summary, "gemini");
         const poolGem = hall.pool_summary?.gemini;
         if (myGem) {
           const q = myGem.usable_5h_pct >= 0

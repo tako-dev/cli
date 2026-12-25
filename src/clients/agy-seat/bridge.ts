@@ -360,9 +360,17 @@ export async function startSeatLocalBridge(opts: {
       }
     });
 
-    req.on("aborted", () => upReq.destroy());
-    res.on("close", () => {
-      if (!res.writableEnded) upReq.destroy();
+    let activeUpRes: http.IncomingMessage | null = null;
+    upReq.once("response", (r) => {
+      activeUpRes = r;
+    });
+    const abortUpstream = () => {
+      upReq.destroy();
+      if (activeUpRes && !activeUpRes.destroyed) activeUpRes.destroy();
+    };
+    req.once("aborted", abortUpstream);
+    res.once("close", () => {
+      if (!res.writableEnded) abortUpstream();
     });
 
     if (oauthBody) {
@@ -413,6 +421,9 @@ export async function startSeatLocalBridge(opts: {
         }
         forwardToGateway(host, req, res);
       });
+      srv.keepAliveTimeout = 15_000;
+      srv.headersTimeout = 30_000;
+      srv.requestTimeout = 0;
       await new Promise<void>((resListen, rejListen) => {
         srv.once("error", rejListen);
         srv.listen(0, "127.0.0.1", () => {
@@ -466,6 +477,50 @@ export async function startSeatLocalBridge(opts: {
           return;
         }
 
+        const openTunnel = (dstHost: string, dstPort: number) => {
+          if (clientSocket.destroyed) return;
+          const peer = net.connect(dstPort, dstHost);
+          openSockets.add(peer);
+          peer.once("close", () => openSockets.delete(peer));
+          let torn = false;
+          let grace: ReturnType<typeof setTimeout> | null = null;
+          const teardown = () => {
+            if (torn) return;
+            torn = true;
+            if (grace) { clearTimeout(grace); grace = null; }
+            if (!clientSocket.destroyed) clientSocket.destroy();
+            if (!peer.destroyed) peer.destroy();
+          };
+          const scheduleGrace = () => {
+            if (torn || grace) return;
+            grace = setTimeout(teardown, 2_000);
+            grace.unref?.();
+          };
+          const onPreErr = () => {
+            if (!clientSocket.destroyed) {
+              try { clientSocket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"); } catch {}
+            }
+            teardown();
+          };
+          peer.once("error", onPreErr);
+          peer.once("close", teardown);
+          clientSocket.once("close", teardown);
+          clientSocket.once("error", teardown);
+          peer.once("connect", () => {
+            peer.off("error", onPreErr);
+            if (clientSocket.destroyed || peer.destroyed) { teardown(); return; }
+            peer.once("error", teardown);
+            peer.setTimeout(360_000, teardown);
+            clientSocket.setTimeout(360_000, teardown);
+            clientSocket.once("end", () => { if (!peer.writableEnded) peer.end(); scheduleGrace(); });
+            peer.once("end", () => { if (!clientSocket.writableEnded) clientSocket.end(); scheduleGrace(); });
+            clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+            if (leftover.length > 0) peer.write(leftover);
+            peer.pipe(clientSocket);
+            clientSocket.pipe(peer);
+          });
+        };
+
         if (
           INTERCEPTED_GOOGLE_HOSTS.has(host) ||
           STUB_EMPTY_HOSTS.has(host) ||
@@ -474,47 +529,18 @@ export async function startSeatLocalBridge(opts: {
           isBlockedAutoUpdateHost(host)
         ) {
           getMitmEndpoint(host)
-            .then((ep) => {
-              const inner = net.connect(ep.port, "127.0.0.1", () => {
-                clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-                if (leftover.length > 0) inner.write(leftover);
-                inner.pipe(clientSocket);
-                clientSocket.pipe(inner);
-              });
-              openSockets.add(inner);
-              inner.on("close", () => openSockets.delete(inner));
-              inner.on("error", () => clientSocket.destroy());
-              clientSocket.on("close", () => inner.destroy());
-            })
+            .then((ep) => openTunnel("127.0.0.1", ep.port))
             .catch(() => {
-              try {
-                clientSocket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
-              } catch {
-                // ignore
+              if (!clientSocket.destroyed) {
+                try { clientSocket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"); } catch {}
+                clientSocket.destroy();
               }
-              clientSocket.destroy();
             });
           return;
         }
 
         // Transparent raw TCP tunnel for all non-Google domains (zero inspection).
-        const upstream = net.connect(port, host, () => {
-          clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-          if (leftover.length > 0) upstream.write(leftover);
-          upstream.pipe(clientSocket);
-          clientSocket.pipe(upstream);
-        });
-        openSockets.add(upstream);
-        upstream.on("close", () => openSockets.delete(upstream));
-        upstream.on("error", () => {
-          try {
-            clientSocket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
-          } catch {
-            // ignore
-          }
-          clientSocket.destroy();
-        });
-        clientSocket.on("close", () => upstream.destroy());
+        openTunnel(host, port);
         return;
       }
 
