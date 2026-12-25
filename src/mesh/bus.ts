@@ -11,8 +11,11 @@ import type {
 import {
   fetchAgyLiveStates,
   getAgyConversationState,
+  getAgyPendingInteraction,
   resolveCandidateDaemons,
   type AgyLiveConversationState,
+  type AgyTrajectoryAskQuestionStatus,
+  type RespondAgyUserInteractionFn,
 } from "./agy-rpc";
 import {
   executeMeshChatSession,
@@ -40,6 +43,7 @@ import {
 } from "./live-probe";
 import type {
   InteractionAction,
+  InteractionAnswers,
   MeshSessionInteractResult,
   MeshSessionReadResult,
 } from "./protocol";
@@ -56,6 +60,9 @@ export { formatMeshEnvelope, parseMeshEnvelope };
 export interface MeshBusAgyRpcHooks {
   fetchLiveStates?: () => Promise<Map<string, AgyLiveConversationState>>;
   getConversationState?: (nativeId: string) => Promise<AgyLiveConversationState | null>;
+  getPendingInteraction?: (nativeId: string) => Promise<AgyTrajectoryAskQuestionStatus | null>;
+  respondUserInteraction?: RespondAgyUserInteractionFn;
+  respondAskQuestion?: RespondAgyUserInteractionFn;
 }
 
 export class MeshBus {
@@ -159,10 +166,31 @@ export class MeshBus {
     }
   }
 
-  private async getAgyConversationStateSafe(nativeId: string): Promise<AgyLiveConversationState | null> {
+  private async getAgyConversationStateSafe(
+    nativeId: string,
+    daemons?: AgyLiveDaemon[],
+  ): Promise<AgyLiveConversationState | null> {
     try {
       if (this.agyRpc?.getConversationState) return await this.agyRpc.getConversationState(nativeId);
-      return await getAgyConversationState(nativeId, { timeoutMs: 1500 });
+      return await getAgyConversationState(nativeId, {
+        timeoutMs: 1500,
+        ...(daemons && daemons.length > 0 ? { daemons } : {}),
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  private async getAgyPendingInteractionSafe(
+    nativeId: string,
+    daemons?: AgyLiveDaemon[],
+  ): Promise<AgyTrajectoryAskQuestionStatus | null> {
+    try {
+      if (this.agyRpc?.getPendingInteraction) return await this.agyRpc.getPendingInteraction(nativeId);
+      return await getAgyPendingInteraction(nativeId, {
+        timeoutMs: 1500,
+        ...(daemons && daemons.length > 0 ? { daemons } : {}),
+      });
     } catch {
       return null;
     }
@@ -228,7 +256,10 @@ export class MeshBus {
       (!clientFilter || clientFilter === "agy") &&
       (Boolean(this.agyRpc?.fetchLiveStates) || all.some((s) => s.source === "agy"));
 
-    const agyDaemons = shouldQueryAgy && !this.agyRpc?.fetchLiveStates ? resolveCandidateDaemons() : [];
+    const agyDaemons =
+      shouldQueryAgy && (!this.agyRpc?.fetchLiveStates || !this.agyRpc?.getPendingInteraction)
+        ? resolveCandidateDaemons()
+        : [];
     const now = Date.now();
     const recentAgyIds = all
       .filter((s) => s.source === "agy" && now - s.updatedAt < 15 * 60_000)
@@ -306,6 +337,9 @@ export class MeshBus {
       liveMap,
       agyLiveStates,
       hasAgyDaemon,
+      hasCustomAgyPendingInteraction: Boolean(this.agyRpc?.getPendingInteraction),
+      getAgyPendingInteraction: (nativeId) =>
+        this.getAgyPendingInteractionSafe(nativeId, agyDaemons.length > 0 ? agyDaemons : undefined),
       wbPort,
       selfSessionKey: selfSession?.key,
       clientFilter,
@@ -368,6 +402,7 @@ export class MeshBus {
     incomingChain?: string[];
     incomingHop?: number;
     noEnvelope?: boolean;
+    model?: string;
   }): Promise<WakeDeliveryResult & { sessionId: string }> {
     return executeMeshChatSession(
       {
@@ -394,9 +429,11 @@ export class MeshBus {
       {
         takoHome: this.takoHome,
         hasCustomAgyGetState: Boolean(this.agyRpc?.getConversationState),
+        hasCustomAgyPendingInteraction: Boolean(this.agyRpc?.getPendingInteraction),
         ensureFreshIndex: (force) => this.ensureFreshIndex(force),
         lookupSessionInDb: (id) => this.lookupSessionInDb(id),
-        getAgyConversationStateSafe: (nativeId) => this.getAgyConversationStateSafe(nativeId),
+        getAgyConversationStateSafe: (nativeId, daemons) => this.getAgyConversationStateSafe(nativeId, daemons),
+        getAgyPendingInteractionSafe: (nativeId, daemons) => this.getAgyPendingInteractionSafe(nativeId, daemons),
       },
       opts,
     );
@@ -407,7 +444,7 @@ export class MeshBus {
     action: InteractionAction;
     interactionId?: string;
     message?: string;
-    answers?: Record<string, string | string[]> | string[];
+    answers?: InteractionAnswers;
     wait?: boolean;
     callerPid?: number;
     callerSessionId?: string;
@@ -439,6 +476,7 @@ export class MeshBus {
       takoHome: this.takoHome,
       targetSession,
       liveRow,
+      respondAgyUserInteraction: this.agyRpc?.respondUserInteraction ?? this.agyRpc?.respondAskQuestion,
       chatFn: (params) => this.chatSession(params),
     });
   }

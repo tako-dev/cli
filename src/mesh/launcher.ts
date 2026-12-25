@@ -18,6 +18,7 @@ import {
   resolveWorkBuddyNodeBinary,
 } from "./live-probe";
 import { spawnDetachedManagedRun, type ManagedWorkerSpawner } from "./managed-runs";
+import { validateMeshModelId } from "./protocol";
 import { diffNewPiSessionId, snapshotPiSessionFiles } from "./pi-launch-output";
 import { resolveCrossPlatformSpawn, spawnSafe } from "./spawn-safe";
 import { registerWorkBuddyDesktopSession } from "./workbuddy-desktop";
@@ -224,7 +225,9 @@ export function buildHeadlessLaunchCommand(
   model?: string,
   opts?: { allowSkipPermissions?: boolean; streamJson?: boolean },
 ): { cmd: string; args: string[]; sessionKeyPrefix: string; preAssignedId?: string } | null {
-  const modelArgs = model ? ["--model", model] : [];
+  const checkedModel = validateMeshModelId(model);
+  const safeModel = checkedModel.ok ? checkedModel.model : undefined;
+  const modelArgs = safeModel ? ["--model", safeModel] : [];
   const skipPerms = opts?.allowSkipPermissions === true;
   const streamJson = opts?.streamJson === true;
   switch (client) {
@@ -250,7 +253,7 @@ export function buildHeadlessLaunchCommand(
       const wb = resolveWorkBuddyCliEntry();
       if (!wb) return null;
       const sid = crypto.randomUUID();
-      const wbModel = resolveWorkBuddyEffectiveModel(model);
+      const wbModel = resolveWorkBuddyEffectiveModel(safeModel);
       const wbModelArgs = wbModel ? ["--model", wbModel] : [];
       const wbMcpPath = join(homedir(), ".workbuddy", "mcp.json");
       const wbMcpArgs = existsSync(wbMcpPath) ? ["--mcp-config", wbMcpPath] : [];
@@ -304,6 +307,18 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
   const baseCwd = resolve(req.cwd || process.cwd());
   const defaultMode: LaunchFormMode = ["claude-desktop", "dsh-tako"].includes(rawClient) ? "gui" : "headless";
   const mode: LaunchFormMode = req.mode ?? defaultMode;
+
+  const modelCheck = validateMeshModelId(req.model);
+  if (!modelCheck.ok) {
+    return {
+      ok: false,
+      client: normalizedClient || req.client,
+      mode,
+      cwd: baseCwd,
+      error: modelCheck.error,
+    };
+  }
+  const validatedModel = modelCheck.model;
 
   if (!ALLOWED_LAUNCH_CLIENTS.has(rawClient) && !UNSUPPORTED_HEADLESS_LAUNCH_CLIENTS.has(normalizedClient)) {
     return {
@@ -410,7 +425,7 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
 
   // Headless collaborator launch
   const useAsync = shouldUseAsyncManagedLaunch(req, worktreeCreated);
-  const spec = buildHeadlessLaunchCommand(normalizedClient, initialPrompt, req.model, {
+  const spec = buildHeadlessLaunchCommand(normalizedClient, initialPrompt, validatedModel, {
     allowSkipPermissions,
     streamJson: useAsync,
   });
@@ -433,7 +448,7 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
       client: normalizedClient,
       cwd: targetCwd,
       prompt: initialPrompt,
-      model: req.model,
+      model: validatedModel,
       cmd: spec.cmd,
       args: spec.args,
       sessionKeyPrefix: spec.sessionKeyPrefix,
@@ -510,7 +525,7 @@ export async function launchMeshSession(req: MeshLaunchRequest): Promise<MeshLau
           sessionId: spec.preAssignedId,
           cwd: targetCwd,
           prompt: initialPrompt,
-          model: req.model,
+          model: validatedModel,
         });
       }
       if (mode === "gui" && normalizedClient === "workbuddy" && process.platform === "darwin" && spec.preAssignedId) {

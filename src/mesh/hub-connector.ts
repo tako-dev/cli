@@ -46,6 +46,7 @@ export interface HubRemoteCommand {
   client?: string;
   cwd?: string;
   message?: string;
+  model?: string;
   wait?: boolean;
 }
 
@@ -223,6 +224,7 @@ export class MeshHubConnector {
               sessionId: target.sessionId,
               message: cmd.message,
               wait: cmd.wait !== false,
+              ...(cmd.model ? { model: cmd.model } : {}),
               callerSessionId: "hub:remote",
             });
             outcome = {

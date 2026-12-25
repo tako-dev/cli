@@ -2,7 +2,7 @@ import { createInterface } from "node:readline";
 import { MeshBus } from "./bus";
 import type { LiveSessionStatus } from "../sessions/types";
 import { ALLOWED_LAUNCH_CLIENTS, type LaunchFormMode } from "./launcher";
-import type { InteractionAction } from "./protocol";
+import type { InteractionAction, InteractionAnswers } from "./protocol";
 
 const ALLOWED_LAUNCH_MODES: ReadonlySet<string> = new Set(["headless", "terminal", "gui"]);
 const ALLOWED_INTERACT_ACTIONS: ReadonlySet<string> = new Set(["approve", "reject", "answer", "pause", "cancel"]);
@@ -110,6 +110,10 @@ export const TAKO_MESH_MCP_TOOLS = [
           minimum: 1000,
           maximum: 600000,
           default: 120000,
+        },
+        model: {
+          type: "string",
+          description: "Optional model identifier override for this turn.",
         },
       },
     },
@@ -267,6 +271,7 @@ export async function dispatchTakoMeshToolCall(
         message: String(args.message ?? ""),
         wait: args.wait !== false,
         timeoutMs: typeof args.timeout_ms === "number" ? args.timeout_ms : undefined,
+        model: typeof args.model === "string" ? args.model : undefined,
         callerPid,
       });
       return {
@@ -320,12 +325,12 @@ export async function dispatchTakoMeshToolCall(
           ],
         };
       }
-      let parsedAnswers: Record<string, string | string[]> | string[] | undefined;
+      let parsedAnswers: InteractionAnswers | undefined;
       if (typeof args.answers === "string" && args.answers.trim()) {
         try {
           const decoded = JSON.parse(args.answers);
           if (Array.isArray(decoded)) {
-            parsedAnswers = decoded.map((v) => String(v));
+            parsedAnswers = decoded.map((v) => (Array.isArray(v) ? v.map((item) => String(item)) : String(v)));
           } else if (decoded && typeof decoded === "object") {
             parsedAnswers = decoded as Record<string, string | string[]>;
           } else {

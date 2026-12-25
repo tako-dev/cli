@@ -354,3 +354,33 @@ export async function createAgyConversation(
   }
   return null;
 }
+
+export {
+  buildAgyAskQuestionInteractionPayload,
+  buildAgyUserInteractionPayload,
+  executeAgyAskQuestionInteraction,
+  executeAgyUserInteraction,
+  getAgyCascadeTrajectory,
+  getAgyPendingInteraction,
+  isMatchingAgyInteractionId,
+  matchAgyOptionId,
+  parseAgyTrajectoryAskQuestionStatus,
+  parseAgyTrajectoryInteractionStatus,
+  respondAgyAskQuestionInteraction,
+  respondAgyUserInteraction,
+  type AgyAskQuestionInteractResult,
+  type AgyAskQuestionItem,
+  type AgyAskQuestionOption,
+  type AgyAskQuestionResponseItem,
+  type AgyCascadeTrajectory,
+  type AgyHandleUserInteractionBody,
+  type AgyInteractionType,
+  type AgyPendingResolvedDetail,
+  type AgyPendingWaitingDetail,
+  type AgyTrajectoryAskQuestionStatus,
+  type AgyTrajectoryInteractionStatus,
+  type AgyTrajectoryStep,
+  type AgyUserInteractionResult,
+  type RespondAgyAskQuestionFn,
+  type RespondAgyUserInteractionFn,
+} from "./agy-interact";

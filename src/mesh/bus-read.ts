@@ -8,21 +8,21 @@ import type {
   LiveSessionStatus,
   UnifiedSession,
 } from "../sessions/types";
-import type { AgyLiveConversationState } from "./agy-rpc";
+import { resolveCandidateDaemons, type AgyLiveConversationState, type AgyTrajectoryAskQuestionStatus } from "./agy-rpc";
 import { resolveGitRepoInfo } from "./config";
 import { isLiveRecordAlive } from "./hook-events";
 import { readPendingInteraction } from "./interaction-bridge";
 import {
   detectRunningDesktopIdes,
-  discoverAgyLiveDaemons,
   discoverWorkBuddyLivePort,
+  type AgyLiveDaemon,
 } from "./live-probe";
 import {
   nativeAlignsWithManaged,
   readManagedRunTurns,
   resolveManagedRunAlias,
 } from "./managed-runs";
-import type { MeshSessionReadResult } from "./protocol";
+import { formatToolStepText, type MeshSessionReadResult } from "./protocol";
 import {
   resolveSessionRuntimeState,
   synthesizeLiveOnlySession,
@@ -38,13 +38,15 @@ export interface MeshReadSessionOptions {
 export interface MeshReadContext {
   takoHome?: string;
   hasCustomAgyGetState: boolean;
+  hasCustomAgyPendingInteraction: boolean;
   ensureFreshIndex: (force?: boolean) => Promise<void>;
   lookupSessionInDb: (sessionId: string) => {
     session: UnifiedSession | null;
     live: LiveSessionRecord | null;
     resolvedKey: string;
   };
-  getAgyConversationStateSafe: (nativeId: string) => Promise<AgyLiveConversationState | null>;
+  getAgyConversationStateSafe: (nativeId: string, daemons?: AgyLiveDaemon[]) => Promise<AgyLiveConversationState | null>;
+  getAgyPendingInteractionSafe: (nativeId: string, daemons?: AgyLiveDaemon[]) => Promise<AgyTrajectoryAskQuestionStatus | null>;
 }
 
 export async function executeMeshReadSession(
@@ -195,9 +197,20 @@ export async function executeMeshReadSession(
 
   const parser = SESSION_PARSERS[session.source];
   try {
-    const [tailRes, agyState, bridgeRecord] = await Promise.all([
+    const agyDaemons =
+      session.source === "agy" && (!ctx.hasCustomAgyGetState || !ctx.hasCustomAgyPendingInteraction)
+        ? resolveCandidateDaemons()
+        : [];
+    const shouldQueryAgyPending =
+      session.source === "agy" && (ctx.hasCustomAgyPendingInteraction || agyDaemons.length > 0);
+    const [tailRes, agyState, agyTrajectoryInteraction, bridgeRecord] = await Promise.all([
       tailIncrementalSessionMessages(session.source, session.sourcePath, parser, since),
-      session.source === "agy" ? ctx.getAgyConversationStateSafe(session.nativeId) : Promise.resolve(null),
+      session.source === "agy"
+        ? ctx.getAgyConversationStateSafe(session.nativeId, agyDaemons.length > 0 ? agyDaemons : undefined)
+        : Promise.resolve(null),
+      shouldQueryAgyPending
+        ? ctx.getAgyPendingInteractionSafe(session.nativeId, agyDaemons.length > 0 ? agyDaemons : undefined)
+        : Promise.resolve(null),
       readPendingInteraction(session.key, ctx.takoHome),
     ]);
 
@@ -213,7 +226,7 @@ export async function executeMeshReadSession(
 
     const hasAgyDaemon =
       session.source === "agy"
-        ? Boolean(agyState) || (!ctx.hasCustomAgyGetState && discoverAgyLiveDaemons().length > 0)
+        ? Boolean(agyState) || Boolean(agyTrajectoryInteraction) || agyDaemons.length > 0
         : false;
     const wbPort = session.source === "workbuddy" ? discoverWorkBuddyLivePort() : undefined;
     const gitInfo = resolveGitRepoInfo(session.cwd);
@@ -221,6 +234,7 @@ export async function executeMeshReadSession(
       session,
       live: live ?? undefined,
       agyState,
+      agyTrajectoryInteraction,
       runtimeHint,
       bridgeRecord,
       hasAgyDaemon,
@@ -291,13 +305,41 @@ export async function executeMeshReadSession(
       hasMore,
       ...(hasOlder !== undefined ? { hasOlder } : {}),
       ...(cursorReset ? { cursorReset: true } : {}),
-      turns: page.map((m) => ({
-        turn: m.ordinal,
-        role: m.role,
-        text: m.text,
-        timestamp: m.timestamp,
-        ...(m.tool ? { tool: m.tool } : {}),
-      })),
+      turns: (() => {
+        const lastWaitingIdx =
+          session.source === "agy" && agyTrajectoryInteraction?.state === "resolved"
+            ? page.reduce((acc, item, i) => (item.tool?.status === "waiting_approval" ? i : acc), -1)
+            : -1;
+        return page.map((m, idx) => {
+          if (
+            session.source === "agy" &&
+            agyTrajectoryInteraction?.state === "resolved" &&
+            m.tool?.status === "waiting_approval" &&
+            (m.tool.toolName === "ask_question" || idx === lastWaitingIdx)
+          ) {
+            const resolvedStatus = /CANCEL|INTERRUPT|HALT|ERROR|FAIL/i.test(
+              agyTrajectoryInteraction.lastAskStatus ?? "",
+            )
+              ? "error"
+              : "done";
+            const nextTool = { ...m.tool, status: resolvedStatus as "done" | "error" };
+            return {
+              turn: m.ordinal,
+              role: m.role,
+              text: formatToolStepText(nextTool),
+              timestamp: m.timestamp,
+              tool: nextTool,
+            };
+          }
+          return {
+            turn: m.ordinal,
+            role: m.role,
+            text: m.text,
+            timestamp: m.timestamp,
+            ...(m.tool ? { tool: m.tool } : {}),
+          };
+        });
+      })(),
     };
   } catch (err) {
     return {

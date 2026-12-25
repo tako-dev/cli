@@ -12,7 +12,7 @@ import type {
   SessionRuntimeHint,
   UnifiedSession,
 } from "../sessions/types";
-import type { AgyLiveConversationState } from "./agy-rpc";
+import type { AgyLiveConversationState, AgyTrajectoryAskQuestionStatus } from "./agy-rpc";
 import { resolveGitRepoInfo } from "./config";
 import { extractLiveMeta, isLiveRecordAlive, normalizeHookClientSource } from "./hook-events";
 import { readPendingInteraction, type InteractionBridgeRecord } from "./interaction-bridge";
@@ -27,6 +27,7 @@ export const ACTIVE_HINT_WINDOW_MS = 2 * 60_000;
 const AGY_SCHEDULE_HINT_WINDOW_MS = 30 * 60_000;
 const IDE_ONLINE_WINDOW_MS = 30 * 60_000;
 const MAX_ACTIVE_HINT_PARSE_PER_LIST = 20;
+const MAX_AGY_TRAJECTORY_CHECK_PER_LIST = 6;
 
 function sanitizeDisplayModel(model?: string): string | undefined {
   return stripInternalModelPrefixes(model);
@@ -155,6 +156,7 @@ export function resolveSessionRuntimeState(params: {
   session: UnifiedSession;
   live?: LiveSessionRecord;
   agyState?: AgyLiveConversationState | null;
+  agyTrajectoryInteraction?: AgyTrajectoryAskQuestionStatus | null;
   runtimeHint?: SessionRuntimeHint;
   bridgeRecord?: InteractionBridgeRecord | null;
   hasAgyDaemon: boolean;
@@ -176,6 +178,7 @@ export function resolveSessionRuntimeState(params: {
     session,
     live,
     agyState,
+    agyTrajectoryInteraction,
     runtimeHint,
     bridgeRecord,
     hasAgyDaemon,
@@ -190,7 +193,9 @@ export function resolveSessionRuntimeState(params: {
   const liveMeta = liveAlive ? extractLiveMeta(live) : {};
   const capabilities: string[] = [];
 
-  if (session.source === "agy" && (hasAgyDaemon || Boolean(agyState))) {
+  const effectiveHasAgyDaemon =
+    hasAgyDaemon || Boolean(agyState) || Boolean(agyTrajectoryInteraction);
+  if (session.source === "agy" && effectiveHasAgyDaemon) {
     capabilities.push("local_rpc");
   }
   if (resolveManagedPtySocket(session.key, takoHome)) {
@@ -220,11 +225,26 @@ export function resolveSessionRuntimeState(params: {
     !liveAlive &&
     bridgeRecord?.status !== "pending";
 
-  const pendingInteraction: PendingInteraction | undefined =
-    bridgeRecord?.status === "pending"
-      ? bridgeRecord.interaction
-      : liveMeta.pendingInteraction ??
-        (confirmedHostIdeOffline ? undefined : runtimeHint?.pendingInteraction);
+  const confirmedAgyOffline =
+    session.source === "agy" &&
+    !effectiveHasAgyDaemon &&
+    !liveAlive &&
+    bridgeRecord?.status !== "pending";
+
+  const fallbackPending =
+    liveMeta.pendingInteraction ??
+    (confirmedHostIdeOffline || confirmedAgyOffline ? undefined : runtimeHint?.pendingInteraction);
+
+  let pendingInteraction: PendingInteraction | undefined;
+  if (bridgeRecord?.status === "pending") {
+    pendingInteraction = bridgeRecord.interaction;
+  } else if (session.source === "agy" && agyTrajectoryInteraction?.state === "waiting") {
+    pendingInteraction = agyTrajectoryInteraction.pendingInteraction;
+  } else if (session.source === "agy" && agyTrajectoryInteraction?.state === "resolved") {
+    pendingInteraction = undefined;
+  } else {
+    pendingInteraction = fallbackPending;
+  }
 
   if (pendingInteraction?.canRespondRemotely) {
     capabilities.push("remote_interact");
@@ -250,21 +270,28 @@ export function resolveSessionRuntimeState(params: {
       status = "idle_online";
     }
   } else if (liveAlive && live) {
-    status = live.status;
+    // Never leak a stale `waiting_approval` from live_sessions once pendingInteraction has been cleared
+    // (e.g., AGY trajectory confirmed RESOLVED/CANCELED).
+    status =
+      live.status === "waiting_approval"
+        ? runtimeHint?.inFlightActivity && isFreshForInFlight
+          ? "running"
+          : "idle_online"
+        : live.status;
   } else if (confirmedHostIdeOffline) {
     status = "offline_resumable";
   } else if (session.source !== "agy" && runtimeHint?.hasActiveBackgroundTask && isFreshForInFlight) {
     status = "running";
-  } else if (session.source === "agy" && !hasAgyDaemon) {
+  } else if (session.source === "agy" && !effectiveHasAgyDaemon) {
     // Antigravity daemon is not running; never falsely keep dead/orphaned background timers marked running
     status = "offline_resumable";
-  } else if (runtimeHint?.inFlightActivity && isFreshForInFlight && (session.source !== "agy" || hasAgyDaemon)) {
+  } else if (runtimeHint?.inFlightActivity && isFreshForInFlight && (session.source !== "agy" || effectiveHasAgyDaemon)) {
     status = "running";
   } else if (session.source === "dsh-tako" && isDshSessionLocked(session.sourcePath)) {
     status = "idle_online";
   } else if (session.source === "workbuddy" && wbPort && now - session.updatedAt < IDE_ONLINE_WINDOW_MS) {
     status = "idle_online";
-  } else if (session.source === "agy" && hasAgyDaemon && now - session.updatedAt < 15 * 60_000) {
+  } else if (session.source === "agy" && effectiveHasAgyDaemon && now - session.updatedAt < 15 * 60_000) {
     status = "idle_online";
   } else if (hostIdeRunning && now - session.updatedAt < IDE_ONLINE_WINDOW_MS) {
     status = "idle_online";
@@ -297,6 +324,19 @@ export function resolveSessionRuntimeState(params: {
   } else {
     lastTurnSummary = liveMeta.lastTurnSummary ?? runtimeHint?.lastTurnSummary;
   }
+  if (
+    session.source === "agy" &&
+    agyTrajectoryInteraction?.state === "resolved" &&
+    lastTurnSummary?.stopReason === "waiting_approval"
+  ) {
+    const rawLast = agyTrajectoryInteraction.lastAskStatus ?? "";
+    const resolvedStopReason = /CANCEL|INTERRUPT|HALT/i.test(rawLast)
+      ? "cancelled"
+      : /ERROR|FAIL/i.test(rawLast)
+        ? "error"
+        : "completed";
+    lastTurnSummary = { ...lastTurnSummary, stopReason: resolvedStopReason };
+  }
 
   const gitBranch = runtimeHint?.gitBranch ?? liveMeta.gitBranch ?? gitBranchFromFs;
 
@@ -316,6 +356,8 @@ export async function buildMeshSessionViews(opts: {
   liveMap: Map<string, LiveSessionRecord>;
   agyLiveStates: Map<string, AgyLiveConversationState>;
   hasAgyDaemon: boolean;
+  hasCustomAgyPendingInteraction?: boolean;
+  getAgyPendingInteraction?: (nativeId: string) => Promise<AgyTrajectoryAskQuestionStatus | null>;
   wbPort?: number;
   runningIdes?: ReadonlySet<string>;
   selfSessionKey?: string;
@@ -404,6 +446,28 @@ export async function buildMeshSessionViews(opts: {
       }),
   ]);
 
+  // Targeted GetCascadeTrajectory verification: ONLY probe AGY sessions with a pendingInteraction
+  // candidate or an actively running daemon turn (never spam offline historical AGY sessions).
+  const agyInteractionMap = new Map<string, AgyTrajectoryAskQuestionStatus | null>();
+  if (opts.getAgyPendingInteraction && (opts.hasAgyDaemon || opts.hasCustomAgyPendingInteraction)) {
+    const agyVerifyTargets = candidates
+      .filter((c) => {
+        if (c.session.source !== "agy") return false;
+        const hintPending = hintMap.get(c.session.key)?.runtimeHint?.pendingInteraction;
+        const livePending = isLiveRecordAlive(c.live) ? extractLiveMeta(c.live).pendingInteraction : undefined;
+        return Boolean(hintPending || livePending || c.agyState?.runState === "RUN_STATE_RUNNING");
+      })
+      .slice(0, MAX_AGY_TRAJECTORY_CHECK_PER_LIST);
+    if (agyVerifyTargets.length > 0) {
+      await Promise.all(
+        agyVerifyTargets.map(async (c) => {
+          const liveInteraction = await opts.getAgyPendingInteraction!(c.session.nativeId).catch(() => null);
+          if (liveInteraction) agyInteractionMap.set(c.session.key, liveInteraction);
+        }),
+      );
+    }
+  }
+
   const gitCache = new Map<string, ReturnType<typeof resolveGitRepoInfo>>();
   const getGitInfo = (cwd?: string) => {
     if (!cwd) return {};
@@ -424,6 +488,7 @@ export async function buildMeshSessionViews(opts: {
       session: s,
       live: c.live,
       agyState: c.agyState,
+      agyTrajectoryInteraction: agyInteractionMap.get(s.key),
       runtimeHint: hintEntry?.runtimeHint,
       bridgeRecord: bridgeMap.get(s.key),
       hasAgyDaemon: opts.hasAgyDaemon,

@@ -1005,7 +1005,7 @@ describe("6. tako mesh interact CLI parsing, ask_question remote answer & MCP to
     expect(fromAnswersFlag.answers).toEqual({ "0": "方案 A" });
   });
 
-  it("delivers structured ask_question answers via chatSession for AGY sessions and registers tako_session_interact in MCP", async () => {
+  it("routes AGY ask_question answers through native HandleCascadeUserInteraction RPC (never chatSession) and registers tako_session_interact in MCP", async () => {
     expect(TAKO_MESH_MCP_TOOLS.some((t) => t.name === "tako_session_interact")).toBe(true);
 
     const dir = makeTmpDir("agy-interact-answer-");
@@ -1051,7 +1051,24 @@ describe("6. tako mesh interact CLI parsing, ask_question remote answer & MCP to
     );
     db.close();
 
-    const bus = new MeshBus({ dbPath: dbFile, takoHome: dir });
+    const rpcCalls: Array<{ nativeId: string; action: string; interactionId?: string; answers?: unknown; message?: string }> = [];
+    const bus = new MeshBus({
+      dbPath: dbFile,
+      takoHome: dir,
+      agyRpc: {
+        respondUserInteraction: async (params) => {
+          rpcCalls.push(params);
+          return {
+            ok: true,
+            driver: "local_rpc",
+            resolved: true,
+            interactionId: "agy-q-4",
+            stepIndex: 4,
+            interactionType: "askQuestion",
+          };
+        },
+      },
+    });
     (bus as any).lastRefreshAt = Date.now();
 
     const delivered: Array<{ sessionId: string; message: string; wait?: boolean }> = [];
@@ -1070,15 +1087,20 @@ describe("6. tako mesh interact CLI parsing, ask_question remote answer & MCP to
     expect(res).toMatchObject({
       ok: true,
       sessionId: `agy:${convId}`,
-      interactionId: "agy-q-3",
+      interactionId: "agy-q-4",
       action: "answer",
       driver: "local_rpc",
       resolved: true,
     });
-    expect(delivered).toHaveLength(1);
-    expect(delivered[0].message).toContain("A1 (首选框架？): Next.js");
-    expect(delivered[0].message).toContain("A2 (是否需要 PWA？): 需要");
-    expect(delivered[0].message).toContain("请直接按这个开干");
+    expect(delivered).toHaveLength(0);
+    expect(rpcCalls).toHaveLength(1);
+    expect(rpcCalls[0]).toMatchObject({
+      nativeId: convId,
+      action: "answer",
+      interactionId: "agy-q-3",
+      answers: ["Next.js", "需要"],
+      message: "请直接按这个开干",
+    });
 
     // Verify runMeshCommand(["interact", ...]) emits single-line JSON on error
     const logs: string[] = [];
