@@ -3,7 +3,7 @@ import {
   type LaunchFormMode,
   type MeshLaunchRequest,
 } from "./launcher";
-import type { InteractionAction } from "./protocol";
+import { validateMeshModelId, type InteractionAction, type InteractionAnswers } from "./protocol";
 
 export async function readStdinJsonPayload(): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -60,7 +60,11 @@ export function parseMeshLaunchArgs(
   let mode = typeof stdinObj.mode === "string" && stdinObj.mode.trim()
     ? (stdinObj.mode.trim() as LaunchFormMode)
     : undefined;
-  let model = typeof stdinObj.model === "string" ? stdinObj.model : undefined;
+  const stdinLaunchModel = validateMeshModelId(stdinObj.model);
+  if (!stdinLaunchModel.ok) {
+    throw new Error(stdinLaunchModel.error);
+  }
+  let model = stdinLaunchModel.model;
   let isolateWorktree =
     parseOptionalBool(stdinObj.isolateWorktree ?? stdinObj.isolate_worktree) ?? false;
   let name = typeof stdinObj.name === "string" ? stdinObj.name : undefined;
@@ -89,7 +93,11 @@ export function parseMeshLaunchArgs(
       i = r.nextIdx;
     } else if (a === "--model" || a.startsWith("--model=")) {
       const r = readFlagValue(args, i);
-      model = r.value.trim() ? r.value : undefined;
+      const checked = validateMeshModelId(r.value);
+      if (!checked.ok) {
+        throw new Error(checked.error);
+      }
+      model = checked.model;
       i = r.nextIdx;
     } else if (a === "--isolate-worktree") {
       isolateWorktree = true;
@@ -151,12 +159,24 @@ export function parseMeshLaunchArgs(
 export function parseMeshChatArgs(
   args: string[],
   stdinObj: Record<string, unknown> = {},
-): { sessionId: string; message: string; wait: boolean; timeoutMs?: number; noEnvelope?: boolean } {
+): {
+  sessionId: string;
+  message: string;
+  wait: boolean;
+  timeoutMs?: number;
+  noEnvelope?: boolean;
+  model?: string;
+} {
   let sessionId = String(stdinObj.session ?? stdinObj.sessionId ?? stdinObj.session_id ?? "");
   let message = String(stdinObj.message ?? "");
   let wait = parseOptionalBool(stdinObj.wait) ?? true;
   let timeoutMs = parseOptionalInt(stdinObj.timeoutMs ?? stdinObj.timeout_ms);
   let noEnvelope = parseOptionalBool(stdinObj.noEnvelope ?? stdinObj.no_envelope ?? stdinObj.raw);
+  const stdinModelCheck = validateMeshModelId(stdinObj.model);
+  if (!stdinModelCheck.ok) {
+    throw new Error(stdinModelCheck.error);
+  }
+  let model = stdinModelCheck.model;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -192,6 +212,14 @@ export function parseMeshChatArgs(
       const r = readFlagValue(args, i);
       timeoutMs = parseOptionalInt(r.value);
       i = r.nextIdx;
+    } else if (a === "--model" || a.startsWith("--model=") || a === "-m" || a.startsWith("-m=")) {
+      const r = readFlagValue(args, i);
+      const checked = validateMeshModelId(r.value);
+      if (!checked.ok) {
+        throw new Error(checked.error);
+      }
+      model = checked.model;
+      i = r.nextIdx;
     }
   }
 
@@ -201,6 +229,7 @@ export function parseMeshChatArgs(
     wait,
     timeoutMs,
     ...(noEnvelope !== undefined ? { noEnvelope } : {}),
+    ...(model !== undefined ? { model } : {}),
   };
 }
 
@@ -238,19 +267,38 @@ export function parseMeshReadArgs(
   return { sessionId, sinceTurn, limit, ...(fromStart !== undefined ? { fromStart } : {}) };
 }
 
-function parseOptionalAnswers(val: unknown): Record<string, string | string[]> | string[] | undefined {
-  if (val === undefined || val === null || val === "") return undefined;
+function normalizeParsedAnswerArray(arr: unknown[]): Array<string | string[]> {
+  return arr.map((v) => (Array.isArray(v) ? v.map((item) => String(item)) : String(v)));
+}
+
+function parseOptionalAnswers(
+  val: unknown,
+  opts?: { allowPlainString?: boolean },
+): InteractionAnswers | undefined {
+  if (val === undefined || val === null) return undefined;
   let parsed: unknown = val;
   if (typeof val === "string") {
-    parsed = JSON.parse(val);
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      if (opts?.allowPlainString && !trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+        return trimmed;
+      }
+      throw err;
+    }
+    if (typeof parsed === "string") {
+      return parsed.trim() || undefined;
+    }
   }
   if (Array.isArray(parsed)) {
-    return parsed.map((v) => String(v));
+    return normalizeParsedAnswerArray(parsed);
   }
   if (parsed && typeof parsed === "object") {
     return parsed as Record<string, string | string[]>;
   }
-  throw new Error("--answers 参数必须是合法的 JSON 对象或数组");
+  throw new Error("--answers 参数必须是合法的 JSON 对象、数组或字符串");
 }
 
 export function parseMeshInteractArgs(
@@ -261,7 +309,7 @@ export function parseMeshInteractArgs(
   action: InteractionAction | "";
   interactionId?: string;
   message?: string;
-  answers?: Record<string, string | string[]> | string[];
+  answers?: InteractionAnswers;
   wait?: boolean;
 } {
   let sessionId = String(stdinObj.session ?? stdinObj.sessionId ?? stdinObj.session_id ?? "");
@@ -273,7 +321,7 @@ export function parseMeshInteractArgs(
         ? stdinObj.interaction_id
         : undefined;
   let message = typeof stdinObj.message === "string" ? stdinObj.message : undefined;
-  let answers = parseOptionalAnswers(stdinObj.answers);
+  let answers = parseOptionalAnswers(stdinObj.answers, { allowPlainString: true });
   let wait = parseOptionalBool(stdinObj.wait);
 
   for (let i = 0; i < args.length; i++) {

@@ -4,7 +4,8 @@ import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { LiveSessionStatus, UnifiedSession } from "../sessions/types";
-import { probeAgyConversationOnDaemon, resolveCandidateDaemons } from "./agy-rpc";
+import { normalizeAgyModelId } from "../clients/agy-models";
+import { getAgyConversationState, probeAgyConversationOnDaemon, resolveCandidateDaemons } from "./agy-rpc";
 import { loadMeshConfig, resolveMeshDir } from "./config";
 import { buildCleanCrossClientEnv } from "./launcher";
 import {
@@ -15,7 +16,7 @@ import {
   resolveWorkBuddyNodeBinary,
   type AgyLiveDaemon,
 } from "./live-probe";
-import { stripInternalModelPrefixes } from "./protocol";
+import { sanitizeCliResumeModel, stripInternalModelPrefixes, validateMeshModelId } from "./protocol";
 import {
   encodeClaudeProjectDir,
   resolveEffectiveResumeCwd,
@@ -367,10 +368,13 @@ export function buildHeadlessResumeCommand(
       const wbHome = opts?.home ?? homedir();
       const wbEntry = opts?.workbuddyCliEntry ?? resolveWorkBuddyCliEntry();
       if (!wbEntry) return null;
-      const requestedWbModel =
-        opts?.preferredModel && stripInternalModelPrefixes(opts.preferredModel)
-          ? opts.preferredModel
-          : session.model;
+      const safePreferredWb =
+        opts?.preferredModel &&
+        validateMeshModelId(opts.preferredModel).ok &&
+        stripInternalModelPrefixes(opts.preferredModel)
+          ? opts.preferredModel.trim()
+          : undefined;
+      const requestedWbModel = safePreferredWb ?? session.model;
       const wbModel = resolveWorkBuddyEffectiveModel(requestedWbModel, wbHome);
       const wbModelArgs = wbModel ? ["--model", wbModel] : [];
       const wbMcpPath = join(wbHome, ".workbuddy", "mcp.json");
@@ -381,30 +385,32 @@ export function buildHeadlessResumeCommand(
         cwd,
       };
     }
-    case "codex":
+    case "codex": {
+      const codexModel = sanitizeCliResumeModel(opts?.preferredModel);
       return {
         cmd: "codex",
         args: [
-          "exec",
-          "resume",
-          "--skip-git-repo-check",
+          "exec", "resume", "--skip-git-repo-check",
           ...(skipPerms ? ["--dangerously-bypass-approvals-and-sandbox"] : []),
-          "--",
-          session.nativeId,
-          message,
+          ...(codexModel ? ["-m", codexModel] : []),
+          "--", session.nativeId, message,
         ],
         cwd,
       };
-    case "agy":
-      return { cmd: "agy", args: ["--conversation", session.nativeId, "-p", message], cwd };
-    case "grok":
-      return { cmd: "grok", args: ["--resume", session.nativeId, "-p", message], cwd };
+    }
+    case "agy": {
+      const rawAgy = sanitizeCliResumeModel(opts?.preferredModel);
+      const agyModel = rawAgy ? sanitizeCliResumeModel(normalizeAgyModelId(rawAgy)) : undefined;
+      return { cmd: "agy", args: ["--conversation", session.nativeId, ...(agyModel ? ["--model", agyModel] : []), "-p", message], cwd };
+    }
+    case "grok": {
+      const grokModel = sanitizeCliResumeModel(opts?.preferredModel);
+      return { cmd: "grok", args: ["--resume", session.nativeId, ...(grokModel ? ["-m", grokModel] : []), "-p", message], cwd };
+    }
     case "pi": {
-      const piSessionTarget =
-        session.sourcePath && existsSync(session.sourcePath)
-          ? session.sourcePath
-          : session.nativeId;
-      return { cmd: "pi", args: ["--session", piSessionTarget, "-p", message], cwd };
+      const piTarget = session.sourcePath && existsSync(session.sourcePath) ? session.sourcePath : session.nativeId;
+      const piModel = sanitizeCliResumeModel(opts?.preferredModel);
+      return { cmd: "pi", args: ["--session", piTarget, ...(piModel ? ["--model", piModel] : []), "-p", message], cwd };
     }
     case "traex":
       return isTraeCliSessionPath(session.sourcePath)
@@ -469,22 +475,32 @@ export async function deliverMessageToSession(opts: {
   timeoutMs?: number;
   takoHome?: string;
   preferredModel?: string;
+  explicitModel?: boolean;
+  tryWakeAgyFn?: typeof tryWakeAgyViaLocalRpc;
+  getAgyStateFn?: typeof getAgyConversationState;
 }): Promise<WakeDeliveryResult> {
-  const {
-    session,
-    message,
-    fromSession,
-    wait = true,
-    timeoutMs = 120_000,
-    takoHome,
-    preferredModel,
-  } = opts;
-  const isBusy = opts.liveStatus === "running" || opts.liveStatus === "waiting_approval";
+  const { session, message, fromSession, wait = true, timeoutMs = 120_000, takoHome, preferredModel } = opts;
+  let isBusy = opts.liveStatus === "running" || opts.liveStatus === "waiting_approval";
 
-  // P1: Local RPC wake for online Antigravity CLI / Desktop sessions
+  // P1: Local RPC wake for online Antigravity CLI / Desktop sessions.
+  // Skip SendUserCascadeMessage (cannot dynamically switch models) when caller explicitly requests
+  // a different model on an idle session, so P4 headless resume applies `--model`.
   if (session.source === "agy") {
-    const rpcResult = await tryWakeAgyViaLocalRpc(session.nativeId, message);
-    if (rpcResult) return rpcResult;
+    const rawPref = preferredModel ? sanitizeCliResumeModel(preferredModel) : undefined;
+    const normPref = rawPref ? normalizeAgyModelId(rawPref).toLowerCase() : undefined;
+    const rawSess = session.model ? stripInternalModelPrefixes(session.model) ?? session.model : undefined;
+    const normSess = rawSess ? normalizeAgyModelId(rawSess).toLowerCase() : undefined;
+    const wantsModelSwitch = Boolean(opts.explicitModel && normPref && normPref !== normSess);
+    if (wantsModelSwitch && !isBusy) {
+      const liveAgy = await (opts.getAgyStateFn ?? getAgyConversationState)(session.nativeId, { timeoutMs: 1200 }).catch(() => null);
+      if (liveAgy?.runState === "RUN_STATE_RUNNING" || liveAgy?.runState === "RUN_STATE_CANCELLING") {
+        isBusy = true;
+      }
+    }
+    if (!wantsModelSwitch || isBusy) {
+      const rpcResult = await (opts.tryWakeAgyFn ?? tryWakeAgyViaLocalRpc)(session.nativeId, message);
+      if (rpcResult) return rpcResult;
+    }
   }
 
   // P2: Managed PTY socket wake for idle terminal CLI sessions

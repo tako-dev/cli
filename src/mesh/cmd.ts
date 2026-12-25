@@ -257,6 +257,7 @@ export async function runMeshCommand(args: string[]): Promise<number> {
         wait: parsed.wait,
         timeoutMs: parsed.timeoutMs,
         noEnvelope: parsed.noEnvelope,
+        model: parsed.model,
         callerPid: process.ppid,
       });
       console.log(JSON.stringify(res));

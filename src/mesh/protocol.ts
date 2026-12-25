@@ -74,11 +74,16 @@ export interface SessionRuntimeHint {
 
 export type InteractionAction = "approve" | "reject" | "answer" | "pause" | "cancel";
 
+export type InteractionAnswers =
+  | Record<string, string | string[]>
+  | Array<string | string[]>
+  | string;
+
 export interface InteractionDecision {
   interactionId?: string;
   action: InteractionAction;
   message?: string;
-  answers?: Record<string, string | string[]> | string[];
+  answers?: InteractionAnswers;
   decidedAt?: number;
 }
 
@@ -118,6 +123,61 @@ export interface MeshSessionInteractResult {
   replyText?: string;
   queued?: boolean;
   error?: string;
+}
+
+export const MAX_MESH_MODEL_CHARS = 128;
+const SAFE_MESH_MODEL_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$/;
+
+/**
+ * Validates a user/dispatch-supplied model identifier to block CLI flag injection
+ * (leading `-`), path traversal (`..`, leading `/` or `.`, `//`), whitespace/newlines,
+ * control characters, and oversized strings.
+ */
+export function validateMeshModelId(
+  raw: unknown,
+): { ok: true; model?: string } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, model: undefined };
+  }
+  if (typeof raw !== "string") {
+    return { ok: false, error: "模型标识必须为字符串" };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, model: undefined };
+  }
+  if (trimmed.length > MAX_MESH_MODEL_CHARS) {
+    return { ok: false, error: `模型标识长度不能超过 ${MAX_MESH_MODEL_CHARS} 个字符` };
+  }
+  if (trimmed.startsWith("-")) {
+    return { ok: false, error: "模型标识不能以 '-' 开头" };
+  }
+  if (
+    trimmed.startsWith("/") ||
+    trimmed.startsWith(".") ||
+    trimmed.includes("..") ||
+    trimmed.includes("//")
+  ) {
+    return { ok: false, error: "模型标识包含非法路径片段" };
+  }
+  if (!SAFE_MESH_MODEL_ID_RE.test(trimmed)) {
+    return { ok: false, error: "模型标识包含非法字符" };
+  }
+  return { ok: true, model: trimmed };
+}
+
+/**
+ * Sanitizes an optional model identifier for passing to headless CLI `--model` / `-m` flags.
+ * Strips internal gateway channel prefixes and rejects synthetic/default/unsafe values.
+ */
+export function sanitizeCliResumeModel(
+  raw?: string,
+  opts?: { stripCustomLocal?: boolean },
+): string | undefined {
+  const stripped = stripInternalModelPrefixes(raw, opts);
+  if (!stripped || stripped.toLowerCase() === "default") return undefined;
+  const validated = validateMeshModelId(stripped);
+  return validated.ok ? validated.model : undefined;
 }
 
 export const INTERNAL_CHANNEL_MODEL_PREFIX_RE =

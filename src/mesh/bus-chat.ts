@@ -2,6 +2,7 @@ import { openSessionDatabase } from "../sessions";
 import type { LiveSessionStatus, UnifiedSession } from "../sessions/types";
 import { loadMeshConfig, resolveGitRepoInfo } from "./config";
 import { readManagedRunMeta, resolveManagedRunAlias } from "./managed-runs";
+import { validateMeshModelId } from "./protocol";
 import { deliverMessageToSession, type WakeDeliveryResult } from "./wakers";
 
 export interface MeshEnvelopeMeta {
@@ -39,6 +40,7 @@ export interface MeshChatSessionOptions {
   incomingChain?: string[];
   incomingHop?: number;
   noEnvelope?: boolean;
+  model?: string;
 }
 
 export interface MeshChatContext {
@@ -60,6 +62,15 @@ export async function executeMeshChatSession(
   ctx: MeshChatContext,
   opts: MeshChatSessionOptions,
 ): Promise<WakeDeliveryResult & { sessionId: string }> {
+  const explicitModelCheck = validateMeshModelId(opts.model);
+  if (!explicitModelCheck.ok) {
+    return {
+      ok: false,
+      sessionId: opts.sessionId,
+      driver: "headless_resume",
+      error: explicitModelCheck.error,
+    };
+  }
   const cfg = await loadMeshConfig(ctx.takoHome);
   const maxHops = cfg.maxHops ?? 3;
   const parsedEnv = parseMeshEnvelope(opts.message);
@@ -156,6 +167,7 @@ export async function executeMeshChatSession(
 
   if (wait && resolvedFromSession) ctx.activeSyncWaits.set(resolvedFromSession, targetKey);
   const preferredModel =
+    explicitModelCheck.model ??
     readManagedRunMeta(targetKey, ctx.takoHome)?.model ??
     (opts.sessionId !== targetKey ? readManagedRunMeta(opts.sessionId, ctx.takoHome)?.model : undefined);
   try {
@@ -169,6 +181,7 @@ export async function executeMeshChatSession(
         timeoutMs: opts.timeoutMs,
         takoHome: ctx.takoHome,
         preferredModel,
+        explicitModel: Boolean(explicitModelCheck.model),
       }),
     );
     if (res.ok) {
