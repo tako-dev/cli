@@ -58,7 +58,7 @@ export function formatRestorePersonalMessage(res: RestoreResult, forgotLease: bo
   if (res.unifiedSessionBackupRetained) {
     return "已保留当前个人统一登录，原统一会话备份仍在，本次未做无损恢复。";
   }
-  if (res.restoredCli || res.restoredHub || res.restoredAppStorage) {
+  if (res.restoredCli || res.restoredHub || res.restoredAppStorage || res.unifiedSessionRestored) {
     return "✓ 已无损恢复原有个人 Google 登录态与桌面配置。";
   }
   if (res.clearedPlaceholders > 0 || res.clearedCloudInstallationIds > 0 || res.clearedAppStorage) {

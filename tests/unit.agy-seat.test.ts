@@ -1402,6 +1402,7 @@ describe("agy 1.6.3 unified oauth token & CA env support", () => {
     expect(readFileSync(seeded.unifiedSessionPath, "utf8")).toBe(personalSession);
     expect(readFileSync(seeded.unifiedPath, "utf8")).toBe(seeded.personalUnified);
     expect(readUnifiedSessionBackup(stateDir2)).toBeNull();
+    expect(formatRestorePersonalMessage(retried, false)).toContain("无损恢复");
   });
 
   test("a second inject does not replace the personal session backup with bytes written during the seat", () => {
