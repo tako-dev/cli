@@ -3,14 +3,35 @@ import { existsSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { MeshBus } from "./bus";
+import {
+  parseMeshChatArgs,
+  parseMeshInteractArgs,
+  parseMeshLaunchArgs,
+  parseMeshReadArgs,
+  parseOptionalBool,
+  parseOptionalInt,
+  readStdinJsonPayload,
+} from "./cmd-args";
 import { loadMeshConfig, resolveMeshDir, saveMeshConfig } from "./config";
 import { MeshHubConnector } from "./hub-connector";
+import { waitForInteractionDecision } from "./interaction-bridge";
+import { runManagedLaunchWorker } from "./managed-runs";
 import { runTakoMeshMcpServer } from "./mcp-server";
+import type { InteractionDecision } from "./protocol";
+
+export {
+  parseMeshChatArgs,
+  parseMeshInteractArgs,
+  parseMeshLaunchArgs,
+  parseMeshReadArgs,
+  readStdinJsonPayload,
+};
 
 export interface MeshHookRunResult {
   queuedMessages: Array<{ id: string; from?: string; message: string; ts: number }>;
   backgroundSyncScheduled: boolean;
   stdout?: string;
+  interactionDecision?: InteractionDecision | null;
 }
 
 export function spawnDetachedHookHeartbeat(takoHome?: string): boolean {
@@ -59,11 +80,25 @@ async function readStdinBounded(timeoutMs = 500): Promise<string> {
   });
 }
 
+function buildClaudePermissionHookOutput(decision: InteractionDecision): string {
+  const behavior = decision.action === "approve" ? "allow" : "deny";
+  const decisionPayload: Record<string, unknown> = { behavior };
+  if (behavior === "deny" && decision.message && decision.message.trim()) {
+    decisionPayload.message = decision.message.trim();
+  }
+  return JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PermissionRequest",
+      decision: decisionPayload,
+    },
+  });
+}
+
 /**
- * Non-blocking lifecycle hook handler for SessionStart/Stop/PreInvocation events.
- * Records local live state, drains local mailbox messages, and schedules a detached
- * heartbeat-only background sync if a Hub is configured (never synchronously awaits
- * network I/O or executes remote chat commands inside client hooks).
+ * Lifecycle hook handler for SessionStart / UserPromptSubmit / PreToolUse / PostToolUse / PermissionRequest / Stop.
+ * Records local live state, drains local mailbox messages, optionally waits for remote approval decisions
+ * on PermissionRequest when --wait-decision or TAKO_MESH_HOOK_WAIT_MS > 0 is enabled, and schedules a detached
+ * heartbeat-only background sync if a Hub is configured.
  */
 export async function runMeshHook(opts: {
   bus: MeshBus;
@@ -72,6 +107,9 @@ export async function runMeshHook(opts: {
   hookPayload?: Record<string, any>;
   pid?: number;
   takoHome?: string;
+  waitDecision?: boolean;
+  waitTimeoutMs?: number;
+  pollIntervalMs?: number;
   scheduleBackgroundHeartbeat?: (takoHome?: string) => boolean;
 }): Promise<MeshHookRunResult> {
   const payload = opts.hookPayload ?? {};
@@ -82,12 +120,26 @@ export async function runMeshHook(opts: {
         ? payload.conversation_id
         : undefined;
   const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
-  const { queuedMessages } = await opts.bus.recordHookEvent({
+
+  const envWaitMs = parseOptionalInt(process.env.TAKO_MESH_HOOK_WAIT_MS) ?? 0;
+  const effectiveWaitMs =
+    opts.event === "PermissionRequest"
+      ? opts.waitDecision
+        ? opts.waitTimeoutMs ?? (envWaitMs > 0 ? envWaitMs : 120_000)
+        : envWaitMs > 0
+          ? envWaitMs
+          : 0
+      : 0;
+
+  const { queuedMessages, sessionKey, pendingInteraction } = await opts.bus.recordHookEvent({
     client: opts.client,
     event: opts.event,
     sessionId,
     cwd,
     pid: opts.pid ?? process.ppid,
+    payload,
+    canRespondRemotely: effectiveWaitMs > 0,
+    ...(effectiveWaitMs > 0 ? { waitTimeoutMs: effectiveWaitMs } : {}),
   });
 
   let backgroundSyncScheduled = false;
@@ -95,6 +147,29 @@ export async function runMeshHook(opts: {
   if (cfg.enabled && cfg.hub?.url) {
     const scheduler = opts.scheduleBackgroundHeartbeat ?? spawnDetachedHookHeartbeat;
     backgroundSyncScheduled = scheduler(opts.takoHome);
+  }
+
+  if (opts.event === "PermissionRequest" && effectiveWaitMs > 0 && sessionKey && pendingInteraction) {
+    const decision = await waitForInteractionDecision(
+      sessionKey,
+      pendingInteraction.id,
+      effectiveWaitMs,
+      opts.takoHome,
+      { pollIntervalMs: opts.pollIntervalMs },
+    );
+    if (decision) {
+      return {
+        queuedMessages,
+        backgroundSyncScheduled,
+        interactionDecision: decision,
+        stdout: buildClaudePermissionHookOutput(decision),
+      };
+    }
+    return {
+      queuedMessages,
+      backgroundSyncScheduled,
+      interactionDecision: null,
+    };
   }
 
   if (queuedMessages.length > 0) {
@@ -129,7 +204,118 @@ export async function runMeshCommand(args: string[]): Promise<number> {
     return 0;
   }
 
+  if (sub === "_run-worker") {
+    let runFile = "";
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (a === "--run-file" && args[i + 1]) {
+        runFile = args[++i];
+      } else if (a.startsWith("--run-file=")) {
+        runFile = a.slice("--run-file=".length);
+      }
+    }
+    if (!runFile) {
+      console.error("Missing required --run-file <path>");
+      return 1;
+    }
+    await runManagedLaunchWorker(runFile);
+    return 0;
+  }
+
   const bus = new MeshBus();
+
+  if (sub === "launch") {
+    try {
+      const subArgs = args.slice(1);
+      const stdinObj = subArgs.includes("--stdin-json") ? await readStdinJsonPayload() : {};
+      const req = parseMeshLaunchArgs(subArgs, stdinObj);
+      if (!req.client) {
+        console.log(JSON.stringify({ ok: false, error: "缺少必填参数 client" }));
+        return 1;
+      }
+      const res = await bus.launchSession(req);
+      console.log(JSON.stringify(res));
+      return res.ok ? 0 : 1;
+    } catch (err) {
+      console.log(JSON.stringify({ ok: false, error: (err as Error)?.message || String(err) }));
+      return 1;
+    }
+  }
+
+  if (sub === "chat") {
+    try {
+      const subArgs = args.slice(1);
+      const stdinObj = subArgs.includes("--stdin-json") ? await readStdinJsonPayload() : {};
+      const parsed = parseMeshChatArgs(subArgs, stdinObj);
+      if (!parsed.sessionId || !parsed.message) {
+        console.log(JSON.stringify({ ok: false, error: "缺少必填参数 session 或 message" }));
+        return 1;
+      }
+      const res = await bus.chatSession({
+        sessionId: parsed.sessionId,
+        message: parsed.message,
+        wait: parsed.wait,
+        timeoutMs: parsed.timeoutMs,
+        noEnvelope: parsed.noEnvelope,
+        model: parsed.model,
+        callerPid: process.ppid,
+      });
+      console.log(JSON.stringify(res));
+      return res.ok ? 0 : 1;
+    } catch (err) {
+      console.log(JSON.stringify({ ok: false, error: (err as Error)?.message || String(err) }));
+      return 1;
+    }
+  }
+
+  if (sub === "read") {
+    try {
+      const subArgs = args.slice(1);
+      const stdinObj = subArgs.includes("--stdin-json") ? await readStdinJsonPayload() : {};
+      const parsed = parseMeshReadArgs(subArgs, stdinObj);
+      if (!parsed.sessionId) {
+        console.log(JSON.stringify({ ok: false, error: "缺少必填参数 session" }));
+        return 1;
+      }
+      const res = await bus.readSession({
+        sessionId: parsed.sessionId,
+        sinceTurn: parsed.sinceTurn,
+        limit: parsed.limit,
+        fromStart: parsed.fromStart,
+      });
+      console.log(JSON.stringify(res));
+      return res.ok ? 0 : 1;
+    } catch (err) {
+      console.log(JSON.stringify({ ok: false, error: (err as Error)?.message || String(err) }));
+      return 1;
+    }
+  }
+
+  if (sub === "interact") {
+    try {
+      const subArgs = args.slice(1);
+      const stdinObj = subArgs.includes("--stdin-json") ? await readStdinJsonPayload() : {};
+      const parsed = parseMeshInteractArgs(subArgs, stdinObj);
+      if (!parsed.sessionId || !parsed.action) {
+        console.log(JSON.stringify({ ok: false, error: "缺少必填参数 session 或 action" }));
+        return 1;
+      }
+      const res = await bus.interactSession({
+        sessionId: parsed.sessionId,
+        action: parsed.action,
+        interactionId: parsed.interactionId,
+        message: parsed.message,
+        answers: parsed.answers,
+        wait: parsed.wait,
+        callerPid: process.ppid,
+      });
+      console.log(JSON.stringify(res));
+      return res.ok ? 0 : 1;
+    } catch (err) {
+      console.log(JSON.stringify({ ok: false, error: (err as Error)?.message || String(err) }));
+      return 1;
+    }
+  }
 
   if (sub === "whois") {
     let pid = process.ppid;
@@ -153,9 +339,19 @@ export async function runMeshCommand(args: string[]): Promise<number> {
     }
     console.log(`\nTako Mesh Sessions (${sessions.length}):\n`);
     for (const s of sessions) {
-      const badge = s.status === "running" ? "●" : s.status === "idle_online" ? "◉" : "○";
+      const badge =
+        s.status === "waiting_approval"
+          ? "▲"
+          : s.status === "running"
+            ? "●"
+            : s.status === "idle_online"
+              ? "◉"
+              : "○";
       const selfTag = s.isSelf ? " [SELF]" : "";
-      console.log(`  ${badge} ${s.sessionId.padEnd(44)} ${s.status.padEnd(18)} ${s.title ?? s.preview.slice(0, 50)}${selfTag}`);
+      const activitySuffix = s.currentActivity ? ` — ${s.currentActivity}` : "";
+      console.log(
+        `  ${badge} ${s.sessionId.padEnd(44)} ${s.status.padEnd(18)} ${s.title ?? s.preview.slice(0, 50)}${selfTag}${activitySuffix}`,
+      );
     }
     console.log("");
     return 0;
@@ -164,9 +360,22 @@ export async function runMeshCommand(args: string[]): Promise<number> {
   if (sub === "hook") {
     let client = "unknown";
     let event = "SessionStart";
+    let waitDecision = false;
+    let waitTimeoutMs: number | undefined;
     for (let i = 1; i < args.length; i++) {
-      if (args[i] === "--client" && args[i + 1]) client = args[++i];
-      else if (args[i] === "--event" && args[i + 1]) event = args[++i];
+      const a = args[i];
+      if (a === "--client" && args[i + 1]) client = args[++i];
+      else if (a.startsWith("--client=")) client = a.slice("--client=".length);
+      else if (a === "--event" && args[i + 1]) event = args[++i];
+      else if (a.startsWith("--event=")) event = a.slice("--event=".length);
+      else if (a === "--wait-decision") waitDecision = true;
+      else if (a.startsWith("--wait-decision=")) {
+        waitDecision = parseOptionalBool(a.slice("--wait-decision=".length)) ?? true;
+      } else if (a === "--wait-timeout-ms" && args[i + 1]) {
+        waitTimeoutMs = parseOptionalInt(args[++i]);
+      } else if (a.startsWith("--wait-timeout-ms=")) {
+        waitTimeoutMs = parseOptionalInt(a.slice("--wait-timeout-ms=".length));
+      }
     }
     let hookPayload: Record<string, any> = {};
     try {
@@ -179,10 +388,10 @@ export async function runMeshCommand(args: string[]): Promise<number> {
       event,
       hookPayload,
       pid: process.ppid,
+      waitDecision,
+      waitTimeoutMs,
     });
-    if (res.stdout) {
-      console.log(res.stdout);
-    }
+    if (res.stdout) console.log(res.stdout);
     return 0;
   }
 
@@ -194,12 +403,9 @@ export async function runMeshCommand(args: string[]): Promise<number> {
         executeCommands: !heartbeatOnly,
         timeoutMs: heartbeatOnly ? 3_000 : 10_000,
       });
-      if (!heartbeatOnly) {
-        console.log(JSON.stringify(res));
-      }
+      if (!heartbeatOnly) console.log(JSON.stringify(res));
       return res.ok ? 0 : 1;
     }
-    // Continuous lightweight daemon loop
     const cfg = await loadMeshConfig();
     const interval = Math.max(2_000, cfg.hub?.pollIntervalMs ?? 5_000);
     const pidFile = join(resolveMeshDir(), "meshd.pid");
@@ -221,6 +427,7 @@ export async function runMeshCommand(args: string[]): Promise<number> {
     const cfg = await loadMeshConfig();
     const sessions = await bus.listSessions({ limit: 20, callerPid: process.ppid });
     const onlineCount = sessions.filter((s) => s.status !== "offline_resumable").length;
+    const waitingCount = sessions.filter((s) => s.status === "waiting_approval").length;
     console.log(
       JSON.stringify(
         {
@@ -231,6 +438,7 @@ export async function runMeshCommand(args: string[]): Promise<number> {
           hubUrl: cfg.hub?.url,
           allowedGitOrgs: cfg.privacy?.allowedGitOrgs ?? [],
           onlineSessions: onlineCount,
+          waitingApprovalSessions: waitingCount,
           recentSessions: sessions.length,
         },
         null,
@@ -240,6 +448,8 @@ export async function runMeshCommand(args: string[]): Promise<number> {
     return 0;
   }
 
-  console.error(`Unknown mesh subcommand: ${sub}. Usage: tako mesh <status|list|whois|mcp|hook|hub-sync|daemon>`);
+  console.error(
+    `Unknown mesh subcommand: ${sub}. Usage: tako mesh <status|list|launch|chat|read|interact|whois|mcp|hook|hub-sync|daemon>`,
+  );
   return 1;
 }

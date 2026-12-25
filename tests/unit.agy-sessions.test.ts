@@ -10,6 +10,7 @@ import {
   parseAgySessionText,
   stripAgyUserEnvelope,
 } from "../src/sessions/adapters/agy";
+import { resolveSessionRuntimeState } from "../src/mesh/runtime-state";
 import { SessionDatabase } from "../src/sessions/database";
 import { discoverNativeSessions, readAgyConversationSummaries } from "../src/sessions/discovery";
 import { indexSessionCandidates } from "../src/sessions/indexer";
@@ -230,5 +231,232 @@ describe("Antigravity (agy) native session adapter & discovery", () => {
     } finally {
       indexDb.close();
     }
+  });
+
+  it("closes stale pending tool calls on next PLANNER_RESPONSE and tracks active AGY schedule timers through fire/kill/expiry", () => {
+    const convId = "11111111-2222-4333-8444-555555555555";
+    const transcriptPath = `/Users/demo/.gemini/antigravity-cli/brain/${convId}/.system_generated/logs/transcript.jsonl`;
+    const t0 = Date.parse("2026-12-24T13:07:00Z");
+
+    // 1. Previous PLANNER_RESPONSE emitted 2 tool calls but only 1 GENERIC arrived -> next PLANNER_RESPONSE MUST close stale tool #2
+    //    Then schedule tool registers an active 150s timer (task-8480) -> tool itself becomes done, while runtimeHint reports live countdown!
+    const activeLines = [
+      JSON.stringify({
+        step_index: 1,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        created_at: new Date(t0).toISOString(),
+        content: "<USER_REQUEST>推进 PR #450</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(t0 + 1000).toISOString(),
+        tool_calls: [
+          { name: "call_mcp_tool", args: { ServerName: "hq", ToolName: "ssh_exec" } },
+          { name: "call_mcp_tool", args: { ServerName: "hq", ToolName: "hq_call" } },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "GENERIC",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(t0 + 2000).toISOString(),
+        content: "Created At: 2026-12-24T13:07:02Z\nCompleted At: 2026-12-24T13:07:03Z\nok",
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(t0 + 5000).toISOString(),
+        content: "已设 150 秒后自动复查全量 CI。",
+        tool_calls: [
+          {
+            name: "schedule",
+            args: { DurationSeconds: "150", Prompt: "检查 Barrierml/hq PR #450 全部 CI" },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 5,
+        type: "GENERIC",
+        source: "MODEL",
+        status: "RUNNING",
+        created_at: new Date(t0 + 6000).toISOString(),
+        content: [
+          "Created At: 2026-12-24T13:07:06Z",
+          `Tool is running as a background task with task id: ${convId}/task-5`,
+          "Task Description: Timer: 2m 30s, Prompt: 检查 Barrierml/hq PR #450 全部 CI",
+        ].join("\n"),
+      }),
+      JSON.stringify({
+        step_index: 6,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(t0 + 8000).toISOString(),
+        content: "等待 CI 绿灯后自动合入。",
+      }),
+    ].join("\n");
+
+    const active = parseAgySessionText(activeLines, transcriptPath, "/work/hq", {
+      nowMs: t0 + 66_000, // 60s elapsed out of 150s -> 90s (1分30秒) remaining
+    });
+    expect(active).not.toBeNull();
+    // Both stale tools and the schedule registration tool itself MUST be done (zero stuck green running bubbles!)
+    const toolTurns = active!.messages.filter((m) => m.role === "tool");
+    expect(toolTurns.every((m) => m.tool?.status === "done")).toBe(true);
+    // Runtime hint detects the active timer with remaining countdown
+    expect(active!.runtimeHint?.hasActiveBackgroundTask).toBe(true);
+    expect(active!.runtimeHint?.inFlightActivity).toContain("定时等待中");
+    expect(active!.runtimeHint?.inFlightActivity).toContain("1 分 30 秒后触发");
+    expect(active!.runtimeHint?.inFlightActivity).toContain("检查 Barrierml/hq PR #450");
+
+    // 2. Once SYSTEM_MESSAGE with sender=<taskId> arrives, timer is cleared
+    const firedLines = [
+      activeLines,
+      JSON.stringify({
+        step_index: 7,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: new Date(t0 + 156_000).toISOString(),
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${convId}/task-5 content=检查 Barrierml/hq PR #450\n</SYSTEM_MESSAGE>`,
+      }),
+      JSON.stringify({
+        step_index: 8,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(t0 + 160_000).toISOString(),
+        content: "已合入 PR #450。",
+      }),
+    ].join("\n");
+
+    const fired = parseAgySessionText(firedLines, transcriptPath, "/work/hq", {
+      nowMs: t0 + 161_000,
+    });
+    expect(fired!.runtimeHint?.hasActiveBackgroundTask).toBeUndefined();
+    expect(fired!.runtimeHint?.inFlightActivity).toBeUndefined();
+
+    // 3. Expired timer (past fireAtMs + 45s grace without firing) is not falsely reported active
+    const expired = parseAgySessionText(activeLines, transcriptPath, "/work/hq", {
+      nowMs: t0 + 300_000,
+    });
+    expect(expired!.runtimeHint?.hasActiveBackgroundTask).toBeUndefined();
+    expect(expired!.runtimeHint?.inFlightActivity).toBeUndefined();
+
+    // 4. manage_task(Action="kill") clears active timer immediately
+    const killedLines = [
+      activeLines,
+      JSON.stringify({
+        step_index: 7,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(t0 + 20_000).toISOString(),
+        tool_calls: [{ name: "manage_task", args: { Action: "kill", TaskId: `${convId}/task-5` } }],
+      }),
+    ].join("\n");
+    const killed = parseAgySessionText(killedLines, transcriptPath, "/work/hq", {
+      nowMs: t0 + 30_000,
+    });
+    expect(killed!.runtimeHint?.hasActiveBackgroundTask).toBeUndefined();
+
+    // 5. Cron stays active after ordinary firing notification, but clears on explicit "was canceled" / "finished"
+    const cronBase = [
+      JSON.stringify({
+        step_index: 1,
+        type: "USER_INPUT",
+        created_at: new Date(t0).toISOString(),
+        content: "<USER_REQUEST>巡检服务</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        created_at: new Date(t0 + 1000).toISOString(),
+        tool_calls: [{ name: "schedule", args: { CronExpression: "*/5 * * * *", Prompt: "健康巡检" } }],
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "GENERIC",
+        source: "MODEL",
+        status: "RUNNING",
+        created_at: new Date(t0 + 2000).toISOString(),
+        content: `Created At: 2026-12-24T13:07:02Z\nTool is running as a background task with task id: ${convId}/task-cron\nTask Description: Cron: */5 * * * *, Prompt: 健康巡检`,
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: new Date(t0 + 302_000).toISOString(),
+        content: `[Message] sender=${convId}/task-cron content=健康巡检`,
+      }),
+    ].join("\n");
+    const cronStillAlive = parseAgySessionText(cronBase, transcriptPath, "/work/hq", {
+      nowMs: t0 + 310_000,
+    });
+    expect(cronStillAlive!.runtimeHint?.hasActiveBackgroundTask).toBe(true);
+    expect(cronStillAlive!.runtimeHint?.inFlightActivity).toContain("周期定时中（*/5 * * * *）");
+
+    const cronCanceled = parseAgySessionText(
+      [
+        cronBase,
+        JSON.stringify({
+          step_index: 5,
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          created_at: new Date(t0 + 320_000).toISOString(),
+          content: `Task id "${convId}/task-cron" was canceled with result: max iterations reached`,
+        }),
+      ].join("\n"),
+      transcriptPath,
+      "/work/hq",
+      { nowMs: t0 + 325_000 },
+    );
+    expect(cronCanceled!.runtimeHint?.hasActiveBackgroundTask).toBeUndefined();
+
+    // 6. tailOnly slice containing only an orphan background GENERIC still yields runtimeHint (never null)
+    const orphanGeneric = JSON.stringify({
+      step_index: 99,
+      type: "GENERIC",
+      source: "MODEL",
+      status: "RUNNING",
+      created_at: new Date(t0 + 1000).toISOString(),
+      content: `Created At: 2026-12-24T13:07:01Z\nTool is running as a background task with task id: ${convId}/task-orphan\nTask Description: Timer: 2m, Prompt: 尾窗孤立定时`,
+    });
+    const orphanParsed = parseAgySessionText(orphanGeneric, transcriptPath, "/work/hq", {
+      tailOnly: true,
+      nowMs: t0 + 31_000,
+    });
+    expect(orphanParsed).not.toBeNull();
+    expect(orphanParsed!.runtimeHint?.hasActiveBackgroundTask).toBe(true);
+    expect(orphanParsed!.runtimeHint?.inFlightActivity).toContain("1 分 30 秒后触发");
+
+    // 7. resolveSessionRuntimeState NEVER marks a dead AGY session (hasAgyDaemon=false) as running even with a cron hint
+    const deadResolved = resolveSessionRuntimeState({
+      session: cronStillAlive!.session,
+      agyState: null,
+      runtimeHint: cronStillAlive!.runtimeHint,
+      hasAgyDaemon: false,
+      fileMtimeMs: t0 + 310_000,
+    });
+    expect(deadResolved.status).toBe("offline_resumable");
+
+    // Alive AGY daemon (RUN_STATE_IDLE) WITH active background timer resolves cleanly to running
+    const aliveTimerResolved = resolveSessionRuntimeState({
+      session: active!.session,
+      agyState: { runState: "RUN_STATE_IDLE" },
+      runtimeHint: active!.runtimeHint,
+      hasAgyDaemon: true,
+      fileMtimeMs: t0 + 8000,
+    });
+    expect(aliveTimerResolved.status).toBe("running");
+    expect(aliveTimerResolved.currentActivity).toContain("定时等待中");
   });
 });

@@ -101,6 +101,8 @@ export interface CarpoolPlanItem {
   default_max_seats: number;
   single_seat_price_cny: number;
   per_seat_pro_units: number;
+  min_purchase_seats?: number;
+  max_purchase_seats?: number;
   duration_days: number;
 }
 
@@ -122,10 +124,54 @@ export interface CarpoolVehicleCard {
   reserved_seats: number;
   available_seats: number;
   remaining_quota_pct: number;
+  max_devices?: number;
+  total_units?: number;
+  sold_units?: number;
+  available_units?: number;
+  min_purchase_units?: number;
+  unit_seat_price_cny?: number;
+  max_carpoolers?: number;
+  active_carpoolers?: number;
+  my_purchased_units?: number;
   quota_known: boolean;
   window_5h_pct: number;
+  window_5h_reset_at?: string;
   window_7d_pct: number;
+  window_7d_reset_at?: string;
+  claude_5h_pct?: number;
+  claude_7d_pct?: number;
+  my_share_pct?: number;
+  my_usable_5h_pct?: number;
+  my_usable_7d_pct?: number;
   reset_at?: string;
+}
+
+export interface SeatAccessResponse {
+  allowed: boolean;
+  userId?: number;
+}
+
+export interface PoolSummary {
+  provider: string;
+  unit_price_cny: number;
+  min_purchase_seats: number;
+  seats_per_account: number;
+  max_devices_per_account_30d: number;
+  purchasable: boolean;
+  max_purchasable_seats: number;
+  terms?: string[];
+}
+
+export interface MySeatSummary {
+  total_seats: number;
+  active_subscriptions: number;
+  monthly_devices_used: number;
+  monthly_devices_limit: number;
+  usable_5h_pct: number;
+  usable_7d_pct: number;
+  has_active_lease: boolean;
+  auto_switch_enabled: boolean;
+  has_bound_pool: boolean;
 }
 
 export interface CarpoolHallResponse {
@@ -140,6 +186,8 @@ export interface CarpoolHallResponse {
   };
   plans: CarpoolPlanItem[];
   vehicles: CarpoolVehicleCard[];
+  pool_summary?: Record<string, PoolSummary>;
+  my_summary?: MySeatSummary | Record<string, MySeatSummary>;
   active_leases?: SeatLeaseSummary[];
 }
 
@@ -507,4 +555,35 @@ export async function releaseSeatByReceipt(
   });
   if (!resp.ok) throw await parseError(resp);
   return (await resp.json()) as ReleaseSeatResponse;
+}
+
+export async function checkSeatAccess(
+  gatewayUrl: string,
+  takoToken: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<SeatAccessResponse> {
+  const token = takoToken.trim();
+  if (!token) return { allowed: false };
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const resp = await fetchFn(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/carpool/access`, {
+        method: "GET",
+        redirect: "manual",
+        headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+      });
+      if (!resp.ok) return { allowed: false };
+      const body = (await resp.json()) as { ok?: boolean; allowed?: boolean; user_id?: number };
+      return {
+        allowed: Boolean(body?.ok && body?.allowed),
+        userId: typeof body?.user_id === "number" ? body.user_id : undefined,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return { allowed: false };
+  }
 }

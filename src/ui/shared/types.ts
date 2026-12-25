@@ -30,6 +30,8 @@ export type LauncherResult =
       resume?: boolean;
       /** 被恢复会话的模型 id。 */
       resumeModelId?: string;
+      /** 跳过代理服务商注入，清空网关环境变量直连本机个人号（Antigravity 本地直连模式）。 */
+      directPersonal?: boolean;
     }
   | { type: "agent" }
   | { type: "stats" }
@@ -38,11 +40,22 @@ export type LauncherResult =
   | { type: "providers"; clientId?: string; rekeyProviderId?: string }
   | { type: "client-versions"; clientId?: string }
   | { type: "provider-login"; tool: "claude" | "codex" }
+  | { type: "seats"; projectPath?: string }
+  | {
+      type: "seat-launch";
+      client: "cli" | "hub";
+      accountCode?: string;
+      projectPath?: string;
+      restoreOnExit?: boolean;
+      args?: string[];
+      selectedOptionIds?: string[];
+    }
   | { type: "exit" };
 
 export type OptionRow =
   | { kind: "flag"; opt: LaunchOption }
   | { kind: "group"; group: string; title: string }
+  | { kind: "seat-mode"; title: string }
   | { kind: "provider"; title: string };
 
 export interface LauncherLoadResult {

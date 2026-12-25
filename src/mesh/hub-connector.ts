@@ -10,6 +10,34 @@ import {
   resolveMeshDir,
   type TakoMeshConfig,
 } from "./config";
+import type { PendingInteraction, ToolStepMeta } from "./protocol";
+
+function sanitizePendingInteractionForUplink(p: PendingInteraction): PendingInteraction {
+  return {
+    ...p,
+    summary: redactSecretsForUplink(p.summary),
+    ...(p.command ? { command: redactSecretsForUplink(p.command) } : {}),
+    ...(p.diffPreview ? { diffPreview: redactSecretsForUplink(p.diffPreview) } : {}),
+    ...(Array.isArray(p.questions)
+      ? {
+          questions: p.questions.map((q) => ({
+            ...q,
+            question: redactSecretsForUplink(q.question),
+            options: q.options.map((opt) => redactSecretsForUplink(opt)),
+          })),
+        }
+      : {}),
+  };
+}
+
+function sanitizeToolStepForUplink(tool: ToolStepMeta): ToolStepMeta {
+  return {
+    ...tool,
+    summary: redactSecretsForUplink(tool.summary),
+    ...(tool.argsPreview ? { argsPreview: redactSecretsForUplink(tool.argsPreview) } : {}),
+    ...(tool.outputPreview ? { outputPreview: redactSecretsForUplink(tool.outputPreview) } : {}),
+  };
+}
 
 export interface HubRemoteCommand {
   command_id: string;
@@ -18,6 +46,7 @@ export interface HubRemoteCommand {
   client?: string;
   cwd?: string;
   message?: string;
+  model?: string;
   wait?: boolean;
 }
 
@@ -92,6 +121,10 @@ export class MeshHubConnector {
         ...s,
         title: s.title ? redactSecretsForUplink(s.title) : undefined,
         preview: redactSecretsForUplink(s.preview),
+        ...(s.currentActivity ? { currentActivity: redactSecretsForUplink(s.currentActivity) } : {}),
+        ...(s.pendingInteraction
+          ? { pendingInteraction: sanitizePendingInteractionForUplink(s.pendingInteraction) }
+          : {}),
       }));
   }
 
@@ -191,6 +224,7 @@ export class MeshHubConnector {
               sessionId: target.sessionId,
               message: cmd.message,
               wait: cmd.wait !== false,
+              ...(cmd.model ? { model: cmd.model } : {}),
               callerSessionId: "hub:remote",
             });
             outcome = {
@@ -209,7 +243,16 @@ export class MeshHubConnector {
             const res = await this.bus.readSession({ sessionId: target.sessionId, limit: 10 });
             outcome = {
               ok: res.ok,
-              turns: res.turns.map((t) => ({ ...t, text: redactSecretsForUplink(t.text) })),
+              ...(res.status ? { status: res.status } : {}),
+              ...(res.currentActivity ? { current_activity: redactSecretsForUplink(res.currentActivity) } : {}),
+              ...(res.pendingInteraction
+                ? { pending_interaction: sanitizePendingInteractionForUplink(res.pendingInteraction) }
+                : {}),
+              turns: res.turns.map((t) => ({
+                ...t,
+                text: redactSecretsForUplink(t.text),
+                ...(t.tool ? { tool: sanitizeToolStepForUplink(t.tool) } : {}),
+              })),
               next_turn: res.nextTurn,
               error: res.error,
             };

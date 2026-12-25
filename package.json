@@ -1,6 +1,6 @@
 {
   "name": "tako-cli",
-  "version": "0.3.83",
+  "version": "0.3.92",
   "description": "Tako CLI — unified launcher for AI coding tools (Claude Code, Codex, Pi, Antigravity (agy), Grok Build) with multi-agent session management",
   "type": "module",
   "homepage": "https://github.com/tako-dev/cli#readme",
@@ -63,7 +63,6 @@
   "license": "MIT",
   "dependencies": {
     "@inkjs/ui": "^2.0.0",
-    "@openpanel/sdk": "^1.0.4",
     "ink": "^6.6.0",
     "qrcode-terminal": "^0.12.0",
     "react": "^19.2.3",

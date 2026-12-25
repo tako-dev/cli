@@ -11,6 +11,7 @@ import { getGroupSelection } from "../../shared/launch-options";
 import type { OptionRow } from "../../shared/types";
 import type { LauncherClientData } from "../../shared/types";
 import type { LauncherFocus } from "../launcher-keys";
+import { formatAgySeatSummary, type AgySeatMode, type AgySeatModeState } from "../../../clients/agy-seat/mode";
 
 export const CLIENT_STYLE: Record<string, { icon: string; color: string }> = {
   "claude-code": { icon: "✦", color: "yellow" },
@@ -36,7 +37,13 @@ function balanceColor(balanceUsd: number): string {
   return balanceUsd > 5 ? "green" : balanceUsd > 1 ? "yellow" : "red";
 }
 
-export function ProviderBadge({ provider, zh }: { provider: Provider | undefined; zh: boolean }) {
+export function ProviderBadge({ provider, agyMode, zh }: { provider: Provider | undefined; agyMode?: AgySeatMode; zh: boolean }) {
+  if (agyMode === "cloud") {
+    return <Text color="cyan" bold>☁ {zh ? "云端坐席" : "Cloud Seat"}</Text>;
+  }
+  if (agyMode === "local") {
+    return <Text color="green">👤 {zh ? "本地个人号" : "Local Google"}</Text>;
+  }
   if (!provider) {
     return <Text color="yellow">⚠ {zh ? "未绑定" : "no provider"}</Text>;
   }
@@ -184,6 +191,7 @@ export function LauncherOptionsSection({
   color,
   currentProv,
   provName,
+  agySeat,
   zh,
 }: {
   optionRows: OptionRow[];
@@ -194,6 +202,7 @@ export function LauncherOptionsSection({
   color: string;
   currentProv: Provider | undefined;
   provName: string;
+  agySeat?: AgySeatModeState;
   zh: boolean;
 }) {
   return (
@@ -245,6 +254,37 @@ export function LauncherOptionsSection({
             </Box>
           );
         }
+        if (row.kind === "seat-mode" && agySeat) {
+          const view = formatAgySeatSummary(agySeat, zh);
+          const isCloud = agySeat.mode === "cloud";
+          const badgeColor = view.needsPurchase ? "yellow" : isCloud ? "cyan" : agySeat.mode === "local" ? "green" : "magenta";
+          return (
+            <Box key="seat-mode-entry" flexDirection="column">
+              <Box paddingLeft={1}>
+                <Box flexGrow={1} gap={1}>
+                  <Text color={focused ? badgeColor : undefined} bold={focused}>
+                    {focused ? "▸" : " "}
+                  </Text>
+                  <Text bold={focused} color={focused ? badgeColor : undefined}>
+                    {row.title}:
+                  </Text>
+                  <Text color={badgeColor} bold={isCloud || focused}>
+                    {view.badge}
+                  </Text>
+                  <Text dimColor>⇄</Text>
+                </Box>
+                <Text color={view.needsPurchase ? "yellow" : undefined} dimColor={!view.needsPurchase}>
+                  {view.detail}
+                </Text>
+              </Box>
+              {agySeat.notice && (
+                <Box paddingLeft={3}>
+                  <Text color="yellow">{agySeat.notice}</Text>
+                </Box>
+              )}
+            </Box>
+          );
+        }
         return (
           <Box key="provider-entry" paddingLeft={1}>
             <Box flexGrow={1} gap={1}>
@@ -273,10 +313,18 @@ export function LauncherOptionsSection({
 export function LauncherFooter({
   focus,
   resumeUnsupported,
+  agyModeActive = false,
+  showProvider = true,
+  seatAllowed = false,
+  seatCloudActive = false,
   zh,
 }: {
   focus: LauncherFocus;
   resumeUnsupported: boolean;
+  agyModeActive?: boolean;
+  showProvider?: boolean;
+  seatAllowed?: boolean;
+  seatCloudActive?: boolean;
   zh: boolean;
 }) {
   return (
@@ -305,8 +353,14 @@ export function LauncherFooter({
           <Text dimColor bold>/</Text><Text dimColor>{zh ? "搜会话" : "sessions"}</Text>
           <Text dimColor>│</Text>
           <Text dimColor bold>m</Text><Text dimColor>{zh ? "模型" : "model"}</Text>
-          <Text dimColor>│</Text>
-          <Text dimColor bold>p</Text><Text dimColor>{zh ? "服务商" : "provider"}</Text>
+          {showProvider && (<><Text dimColor>│</Text><Text dimColor bold>p</Text><Text dimColor>{zh ? "服务商" : "provider"}</Text></>)}
+          {agyModeActive && (
+            <>
+              <Text dimColor>│</Text>
+              <Text color="cyan" bold>e</Text><Text color="cyan">{zh ? "切模式" : "mode"}</Text>
+              {seatAllowed && seatCloudActive && (<><Text dimColor>│</Text><Text color="cyan" bold>o</Text><Text color="cyan">{zh ? "购席" : "buy"}</Text></>)}
+            </>
+          )}
           <Text dimColor>│</Text>
           <Text dimColor bold>v</Text><Text dimColor>{zh ? "版本" : "version"}</Text>
           <Text dimColor>│</Text>
@@ -323,8 +377,14 @@ export function LauncherFooter({
           <Text dimColor bold>←→</Text><Text dimColor>{zh ? "切换工具" : "tool"}</Text>
           <Text dimColor>│</Text>
           <Text dimColor bold>m</Text><Text dimColor>{zh ? "模型" : "model"}</Text>
-          <Text dimColor>│</Text>
-          <Text dimColor bold>p</Text><Text dimColor>{zh ? "服务商" : "provider"}</Text>
+          {showProvider && (<><Text dimColor>│</Text><Text dimColor bold>p</Text><Text dimColor>{zh ? "服务商" : "provider"}</Text></>)}
+          {agyModeActive && (
+            <>
+              <Text dimColor>│</Text>
+              <Text color="cyan" bold>e</Text><Text color="cyan">{zh ? "切模式" : "mode"}</Text>
+              {seatAllowed && seatCloudActive && (<><Text dimColor>│</Text><Text color="cyan" bold>o</Text><Text color="cyan">{zh ? "购席" : "buy"}</Text></>)}
+            </>
+          )}
           <Text dimColor>│</Text>
           <Text dimColor bold>v</Text><Text dimColor>{zh ? "版本" : "version"}</Text>
           <Text dimColor>│</Text>

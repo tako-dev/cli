@@ -17,9 +17,10 @@ import { LanguageSelectView } from "./views/LanguageSelectView";
 import { KeySetupGuide, shouldShowKeyGuide, dismissKeyGuide, type GuideAction } from "./views/KeySetupGuide";
 import { ClientVersionView } from "./views/ClientVersionView";
 import { AgentsView } from "./views/AgentsView";
+import { SeatMenuView } from "./views/SeatMenuView";
 import { setLogHandler, resetLogHandler } from "../../logger";
 
-type View = "launcher" | "providers" | "stats" | "config" | "language" | "key-guide" | "client-versions" | "agents";
+type View = "launcher" | "providers" | "stats" | "config" | "language" | "key-guide" | "client-versions" | "agents" | "seats";
 
 interface LogEntry { id?: number; text: string; type: "info" | "warn" | "error" | "success" | "spin" }
 
@@ -33,6 +34,7 @@ interface AppProps {
 function App({ onLaunch, onExit, initialView = "launcher", initialSessionSearch = false }: AppProps) {
   const [view, setView] = useState<View>(initialView);
   const [providerNav, setProviderNav] = useState<{ clientId?: string; rekeyProviderId?: string }>({});
+  const [seatProjectPath, setSeatProjectPath] = useState<string | undefined>(undefined);
   const [versionNav, setVersionNav] = useState<{ clientId?: string; returnTo: View }>({
     returnTo: "providers",
   });
@@ -109,6 +111,11 @@ function App({ onLaunch, onExit, initialView = "launcher", initialSessionSearch 
             onResult={(result) => {
               switch (result.type) {
                 case "launch": onLaunch(result); break;
+                case "seats":
+                  setSeatProjectPath(result.projectPath);
+                  setView("seats");
+                  break;
+                case "seat-launch": onLaunch(result); break;
                 case "agent": setView("agents"); break;
                 case "providers":
                   setProviderNav({
@@ -150,6 +157,14 @@ function App({ onLaunch, onExit, initialView = "launcher", initialSessionSearch 
         );
       case "agents":
         return <AgentsView onDone={goBack} />;
+      case "seats":
+        return (
+          <SeatMenuView
+            projectPath={seatProjectPath}
+            onBack={goBack}
+            onLaunch={(action) => onLaunch({ type: "seat-launch", ...action })}
+          />
+        );
       case "client-versions":
         return (
           <ClientVersionView

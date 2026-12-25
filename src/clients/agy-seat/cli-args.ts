@@ -76,7 +76,8 @@ export function printSeatHelp(): void {
   console.log(`Tako Antigravity 云端席位模式（tako agy seat）
 
 用法:
-  tako agy seat [start] [cli|hub|ide] [选项] [-- <客户端参数...>]
+  tako agy seat                                           # 交互式云端坐席 TUI 选车面板（TTY）
+  tako agy seat start [cli|hub|ide] [选项] [-- <客户端参数...>]
   tako agy --seat [--restore-on-exit] [--release-on-exit] [-- <agy 参数...>]
   tako agy seat bridge [--client cli|hub|ide] [--json] [--restore-on-exit] [--release-on-exit]
   tako agy seat carpool [--provider all|gemini|gpt] [--json]

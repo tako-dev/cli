@@ -1,82 +1,82 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { openSessionDatabase, refreshSessionIndex } from "../sessions";
-import { tailIncrementalSessionMessages } from "../sessions/indexer";
-import { SESSION_PARSERS } from "../sessions/registry";
-import type { LiveSessionRecord, LiveSessionStatus, UnifiedSession } from "../sessions/types";
+import type {
+  LiveSessionRecord,
+  LiveSessionStatus,
+  NativeSessionSource,
+  PendingInteraction,
+  UnifiedSession,
+} from "../sessions/types";
+import {
+  fetchAgyLiveStates,
+  getAgyConversationState,
+  getAgyPendingInteraction,
+  resolveCandidateDaemons,
+  type AgyLiveConversationState,
+  type AgyTrajectoryAskQuestionStatus,
+  type RespondAgyUserInteractionFn,
+} from "./agy-rpc";
+import {
+  executeMeshChatSession,
+  formatMeshEnvelope,
+  parseMeshEnvelope,
+  type MeshEnvelopeMeta,
+} from "./bus-chat";
+import { executeMeshReadSession } from "./bus-read";
 import { loadMeshConfig, resolveGitRepoInfo } from "./config";
+import {
+  executeSessionInteraction,
+  isLiveRecordAlive,
+  recordMeshHookEvent,
+} from "./hook-events";
 import { launchMeshSession, type MeshLaunchRequest, type MeshLaunchResult } from "./launcher";
 import {
-  discoverAgyLiveDaemons,
+  listRecentCompletedManagedRuns,
+  resolveManagedRunAlias,
+} from "./managed-runs";
+import {
   discoverWorkBuddyLivePort,
   inspectCallerProcessChain,
-  isDshSessionLocked,
-  isProcessAlive,
   matchCallerToSession,
-  resolveManagedPtySocket,
+  type AgyLiveDaemon,
 } from "./live-probe";
-import { deliverMessageToSession, drainHookMailboxMessages, type WakeDeliveryResult } from "./wakers";
+import type {
+  InteractionAction,
+  InteractionAnswers,
+  MeshSessionInteractResult,
+  MeshSessionReadResult,
+} from "./protocol";
+import {
+  buildMeshSessionViews,
+  synthesizeLiveOnlySession,
+  type MeshSessionView,
+} from "./runtime-state";
+import type { WakeDeliveryResult } from "./wakers";
 
-export interface MeshSessionView {
-  sessionId: string;
-  nativeId: string;
-  client: string;
-  formFactor: "cli" | "ide";
-  status: LiveSessionStatus;
-  title?: string;
-  cwd?: string;
-  gitOrg?: string;
-  gitRepo?: string;
-  model?: string;
-  updatedAt: number;
-  preview: string;
-  isSelf?: boolean;
-  capabilities: string[];
-}
+export type { MeshSessionView, MeshEnvelopeMeta };
+export { formatMeshEnvelope, parseMeshEnvelope };
 
-export interface MeshEnvelopeMeta {
-  fromSession?: string;
-  hopCount: number;
-  callChain: string[];
-}
-
-const ENVELOPE_HEADER_RE = /^\[TakoMesh\s+from=([^\s\]]+)\s+hop=(\d+)\s+chain=([^\s\]]+)\]\r?\n/;
-
-export function parseMeshEnvelope(text: string): { meta: MeshEnvelopeMeta; body: string } {
-  const m = text.match(ENVELOPE_HEADER_RE);
-  if (!m) {
-    return { meta: { hopCount: 0, callChain: [] }, body: text };
-  }
-  const fromSession = m[1] === "none" ? undefined : m[1];
-  const hopCount = Number.parseInt(m[2], 10) || 0;
-  const callChain =
-    m[3] && m[3] !== "root"
-      ? m[3]
-          .split(",")
-          .map((s) => s.trim())
-          .filter((s) => Boolean(s) && s !== "root")
-      : [];
-  return {
-    meta: { fromSession, hopCount, callChain },
-    body: text.slice(m[0].length),
-  };
-}
-
-export function formatMeshEnvelope(body: string, meta: MeshEnvelopeMeta): string {
-  const chainStr = meta.callChain.join(",") || "root";
-  return `[TakoMesh from=${meta.fromSession || "none"} hop=${meta.hopCount} chain=${chainStr}]\n${body}`;
+export interface MeshBusAgyRpcHooks {
+  fetchLiveStates?: () => Promise<Map<string, AgyLiveConversationState>>;
+  getConversationState?: (nativeId: string) => Promise<AgyLiveConversationState | null>;
+  getPendingInteraction?: (nativeId: string) => Promise<AgyTrajectoryAskQuestionStatus | null>;
+  respondUserInteraction?: RespondAgyUserInteractionFn;
+  respondAskQuestion?: RespondAgyUserInteractionFn;
 }
 
 export class MeshBus {
   private readonly dbPath: string;
   private readonly takoHome?: string;
+  private readonly agyRpc?: MeshBusAgyRpcHooks;
   private readonly sessionLocks = new Map<string, Promise<unknown>>();
   /** Tracks synchronous caller -> target waits to detect and short-circuit A<->B cycle deadlocks. */
   private readonly activeSyncWaits = new Map<string, string>();
   private lastRefreshAt = 0;
 
-  constructor(opts?: { dbPath?: string; takoHome?: string }) {
+  constructor(opts?: { dbPath?: string; takoHome?: string; agyRpc?: MeshBusAgyRpcHooks }) {
     this.takoHome = opts?.takoHome;
+    this.agyRpc = opts?.agyRpc;
     const base = opts?.takoHome || process.env.TAKO_HOME?.trim() || join(homedir(), ".tako");
     this.dbPath = opts?.dbPath ?? join(base, "session-index", "sessions.db");
   }
@@ -84,9 +84,7 @@ export class MeshBus {
   private async withSessionMutex<T>(sessionKey: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.sessionLocks.get(sessionKey) ?? Promise.resolve();
     let release!: () => void;
-    const gate = new Promise<void>((r) => {
-      release = r;
-    });
+    const gate = new Promise<void>((r) => { release = r; });
     const next = prev.then(() => gate, () => gate);
     this.sessionLocks.set(sessionKey, next);
     await prev.catch(() => {});
@@ -94,9 +92,7 @@ export class MeshBus {
       return await fn();
     } finally {
       release();
-      if (this.sessionLocks.get(sessionKey) === next) {
-        this.sessionLocks.delete(sessionKey);
-      }
+      if (this.sessionLocks.get(sessionKey) === next) this.sessionLocks.delete(sessionKey);
     }
   }
 
@@ -136,50 +132,102 @@ export class MeshBus {
     if (!force && now - this.lastRefreshAt < 3_000) return;
     const db = openSessionDatabase(this.dbPath);
     try {
-      await refreshSessionIndex(db);
+      await refreshSessionIndex(db, { lockWaitMs: force ? 5_000 : 300 });
       this.lastRefreshAt = Date.now();
+    } catch (err) {
+      const msg = (err as Error)?.message ?? "";
+      if (
+        msg.includes("busy in another process") ||
+        msg.includes("database is locked") ||
+        msg.includes("SQLITE_BUSY")
+      ) {
+        this.lastRefreshAt = Date.now();
+        return;
+      }
+      throw err;
     } finally {
       db.close();
     }
   }
 
-  private computeLiveStatus(
-    session: UnifiedSession,
-    liveMap: Map<string, LiveSessionRecord>,
-    hasAgyDaemon: boolean,
-    wbPort?: number,
-  ): { status: LiveSessionStatus; formFactor: "cli" | "ide"; capabilities: string[] } {
-    const live = liveMap.get(session.key);
-    const liveAlive = live && (!live.pid || isProcessAlive(live.pid)) && Date.now() - live.heartbeatAt < 10 * 60_000;
-    const capabilities: string[] = [];
+  private async fetchAgyLiveStatesSafe(
+    candidateIds?: string[],
+    daemons?: AgyLiveDaemon[],
+  ): Promise<Map<string, AgyLiveConversationState>> {
+    try {
+      if (this.agyRpc?.fetchLiveStates) return await this.agyRpc.fetchLiveStates();
+      return await fetchAgyLiveStates({
+        timeoutMs: 1500,
+        ...(daemons ? { daemons } : {}),
+        ...(candidateIds && candidateIds.length > 0 ? { candidateIds } : {}),
+      });
+    } catch {
+      return new Map();
+    }
+  }
 
-    if (session.source === "agy" && hasAgyDaemon) capabilities.push("local_rpc");
-    if (resolveManagedPtySocket(session.key, this.takoHome)) capabilities.push("pty_socket");
-    if (session.resumeCapability === "direct" || session.source === "workbuddy" || session.source === "traex") {
-      capabilities.push("headless_resume");
+  private async getAgyConversationStateSafe(
+    nativeId: string,
+    daemons?: AgyLiveDaemon[],
+  ): Promise<AgyLiveConversationState | null> {
+    try {
+      if (this.agyRpc?.getConversationState) return await this.agyRpc.getConversationState(nativeId);
+      return await getAgyConversationState(nativeId, {
+        timeoutMs: 1500,
+        ...(daemons && daemons.length > 0 ? { daemons } : {}),
+      });
+    } catch {
+      return null;
     }
+  }
 
-    const formFactor: "cli" | "ide" =
-      live?.formFactor ??
-      (session.source === "workbuddy" ||
-      session.source === "dsh-tako" ||
-      /[\\/]\.gemini[\\/]antigravity[\\/]brain[\\/]/i.test(session.sourcePath)
-        ? "ide"
-        : "cli");
+  private async getAgyPendingInteractionSafe(
+    nativeId: string,
+    daemons?: AgyLiveDaemon[],
+  ): Promise<AgyTrajectoryAskQuestionStatus | null> {
+    try {
+      if (this.agyRpc?.getPendingInteraction) return await this.agyRpc.getPendingInteraction(nativeId);
+      return await getAgyPendingInteraction(nativeId, {
+        timeoutMs: 1500,
+        ...(daemons && daemons.length > 0 ? { daemons } : {}),
+      });
+    } catch {
+      return null;
+    }
+  }
 
-    if (liveAlive) {
-      return { status: live.status, formFactor, capabilities };
+  private lookupSessionInDb(sessionId: string): {
+    session: UnifiedSession | null;
+    live: LiveSessionRecord | null;
+    resolvedKey: string;
+  } {
+    const aliased = resolveManagedRunAlias(sessionId, this.takoHome);
+    const primaryId = aliased ?? sessionId;
+    const db = openSessionDatabase(this.dbPath);
+    try {
+      const all = db.listSessions();
+      const findSession = (id: string) =>
+        db.getSession(id) ?? all.find((s) => s.nativeId === id) ?? null;
+      const findLive = (id: string) => {
+        let row = db.getLiveSession(id);
+        if (!row && !id.includes(":")) {
+          row =
+            db
+              .listLiveSessions()
+              .find((r) => r.sessionKey === id || r.sessionKey.endsWith(`:${id}`)) ?? null;
+        }
+        return row;
+      };
+
+      let session = findSession(primaryId);
+      if (!session && aliased) session = findSession(sessionId);
+      let live = findLive(session?.key ?? primaryId);
+      if (!live && aliased) live = findLive(sessionId);
+      const resolvedKey = session?.key ?? live?.sessionKey ?? primaryId;
+      return { session, live, resolvedKey };
+    } finally {
+      db.close();
     }
-    if (session.source === "dsh-tako" && isDshSessionLocked(session.sourcePath)) {
-      return { status: "idle_online", formFactor: "ide", capabilities };
-    }
-    if (session.source === "workbuddy" && wbPort && Date.now() - session.updatedAt < 30 * 60_000) {
-      return { status: "idle_online", formFactor: "ide", capabilities };
-    }
-    if (session.source === "agy" && hasAgyDaemon && Date.now() - session.updatedAt < 15 * 60_000) {
-      return { status: "idle_online", formFactor, capabilities };
-    }
-    return { status: "offline_resumable", formFactor, capabilities };
   }
 
   async listSessions(opts?: {
@@ -193,54 +241,114 @@ export class MeshBus {
   }): Promise<MeshSessionView[]> {
     await this.ensureFreshIndex(opts?.forceRefresh);
     const db = openSessionDatabase(this.dbPath);
+    let all: UnifiedSession[] = [];
+    let liveRows: LiveSessionRecord[] = [];
     try {
-      const all = db.listSessions();
-      const liveRows = db.listLiveSessions();
-      const liveMap = new Map(liveRows.map((r) => [r.sessionKey, r]));
-      const hasAgyDaemon = discoverAgyLiveDaemons().length > 0;
-      const wbPort = discoverWorkBuddyLivePort();
-
-      const caller = opts?.callerPid ? inspectCallerProcessChain(opts.callerPid) : undefined;
-      const selfSession = caller ? matchCallerToSession(caller, all, liveMap) : undefined;
-
-      const q = opts?.query?.trim().toLowerCase();
-      const cwdFilter = opts?.cwd?.trim().toLowerCase();
-      const clientFilter = opts?.client?.trim().toLowerCase();
-      const limit = Math.min(Math.max(opts?.limit ?? 30, 1), 200);
-
-      const views: MeshSessionView[] = [];
-      for (const s of all) {
-        if (clientFilter && s.source !== clientFilter) continue;
-        if (cwdFilter && !(s.cwd ?? "").toLowerCase().includes(cwdFilter)) continue;
-        if (q) {
-          const hay = `${s.title ?? ""} ${s.preview ?? ""} ${s.projectName ?? ""} ${s.cwd ?? ""}`.toLowerCase();
-          if (!hay.includes(q)) continue;
-        }
-        const { status, formFactor, capabilities } = this.computeLiveStatus(s, liveMap, hasAgyDaemon, wbPort);
-        if (opts?.status && status !== opts.status) continue;
-        const gitInfo = resolveGitRepoInfo(s.cwd);
-        views.push({
-          sessionId: s.key,
-          nativeId: s.nativeId,
-          client: s.source,
-          formFactor,
-          status,
-          title: s.title,
-          cwd: s.cwd,
-          gitOrg: gitInfo.gitOrg,
-          gitRepo: gitInfo.gitRepo,
-          model: s.model,
-          updatedAt: s.updatedAt,
-          preview: s.preview,
-          ...(selfSession?.key === s.key ? { isSelf: true } : {}),
-          capabilities,
-        });
-        if (views.length >= limit) break;
-      }
-      return views;
+      all = db.listSessions();
+      liveRows = db.listLiveSessions();
     } finally {
       db.close();
     }
+
+    const liveMap = new Map(liveRows.map((r) => [r.sessionKey, r]));
+    const clientFilter = opts?.client?.trim().toLowerCase();
+    const shouldQueryAgy =
+      (!clientFilter || clientFilter === "agy") &&
+      (Boolean(this.agyRpc?.fetchLiveStates) || all.some((s) => s.source === "agy"));
+
+    const agyDaemons =
+      shouldQueryAgy && (!this.agyRpc?.fetchLiveStates || !this.agyRpc?.getPendingInteraction)
+        ? resolveCandidateDaemons()
+        : [];
+    const now = Date.now();
+    const recentAgyIds = all
+      .filter((s) => s.source === "agy" && now - s.updatedAt < 15 * 60_000)
+      .slice(0, 8)
+      .map((s) => s.nativeId);
+    const agyLiveStates =
+      shouldQueryAgy && (Boolean(this.agyRpc?.fetchLiveStates) || agyDaemons.length > 0)
+        ? await this.fetchAgyLiveStatesSafe(
+            agyDaemons.length > 1 && recentAgyIds.length > 0 ? recentAgyIds : undefined,
+            agyDaemons.length > 0 ? agyDaemons : undefined,
+          )
+        : new Map<string, AgyLiveConversationState>();
+    const hasAgyDaemon = agyDaemons.length > 0 || agyLiveStates.size > 0;
+    const wbPort = discoverWorkBuddyLivePort();
+
+    const seenKeys = new Set(all.map((s) => s.key));
+    const combinedSessions: UnifiedSession[] = [...all];
+    const aliveLiveKeys = new Set(
+      liveRows.filter((r) => isLiveRecordAlive(r)).map((r) => r.sessionKey),
+    );
+    for (const live of liveRows) {
+      if (!isLiveRecordAlive(live) || seenKeys.has(live.sessionKey)) continue;
+      const aliasedKey = resolveManagedRunAlias(live.sessionKey, this.takoHome);
+      if (aliasedKey && aliasedKey !== live.sessionKey) {
+        if (seenKeys.has(aliasedKey) || aliveLiveKeys.has(aliasedKey)) continue;
+        const canonicalLive: LiveSessionRecord = { ...live, sessionKey: aliasedKey };
+        if (!isLiveRecordAlive(liveMap.get(aliasedKey))) {
+          liveMap.set(aliasedKey, canonicalLive);
+        }
+        combinedSessions.unshift(synthesizeLiveOnlySession(canonicalLive));
+        seenKeys.add(aliasedKey);
+        seenKeys.add(live.sessionKey);
+        continue;
+      }
+      combinedSessions.unshift(synthesizeLiveOnlySession(live));
+      seenKeys.add(live.sessionKey);
+    }
+    // Keep recently finished managed runs (e.g. grok/pi without native transcripts or pre-index sessions)
+    // visible in listSessions so they don't vanish immediately when the worker exits.
+    for (const run of listRecentCompletedManagedRuns(this.takoHome)) {
+      const canonicalKey = run.aliasedSessionKey ?? run.sessionKey;
+      if (seenKeys.has(canonicalKey)) continue;
+      const colonIdx = canonicalKey.indexOf(":");
+      const sourceStr = colonIdx > 0 ? canonicalKey.slice(0, colonIdx) : run.client;
+      const nativeId = colonIdx > 0 ? canonicalKey.slice(colonIdx + 1) : canonicalKey;
+      combinedSessions.unshift({
+        key: canonicalKey,
+        nativeId,
+        source: sourceStr as NativeSessionSource,
+        title: run.title,
+        cwd: run.cwd,
+        updatedAt: run.endedAt ?? run.updatedAt,
+        model: run.model,
+        userMessageCount: 1,
+        assistantMessageCount: run.status === "done" ? 1 : 0,
+        preview: run.error ?? run.title,
+        sourcePath: "",
+        resumeCapability:
+          sourceStr === "claude" ||
+          sourceStr === "agy" ||
+          sourceStr === "codex" ||
+          sourceStr === "grok" ||
+          sourceStr === "pi"
+            ? "direct"
+            : "unsupported",
+      });
+      seenKeys.add(canonicalKey);
+    }
+
+    const caller = opts?.callerPid ? inspectCallerProcessChain(opts.callerPid) : undefined;
+    const selfSession = caller ? matchCallerToSession(caller, combinedSessions, liveMap) : undefined;
+
+    return buildMeshSessionViews({
+      sessions: combinedSessions,
+      liveMap,
+      agyLiveStates,
+      hasAgyDaemon,
+      hasCustomAgyPendingInteraction: Boolean(this.agyRpc?.getPendingInteraction),
+      getAgyPendingInteraction: (nativeId) =>
+        this.getAgyPendingInteractionSafe(nativeId, agyDaemons.length > 0 ? agyDaemons : undefined),
+      wbPort,
+      selfSessionKey: selfSession?.key,
+      clientFilter,
+      cwdFilter: opts?.cwd?.trim().toLowerCase(),
+      statusFilter: opts?.status,
+      query: opts?.query?.trim().toLowerCase(),
+      limit: Math.min(Math.max(opts?.limit ?? 30, 1), 200),
+      takoHome: this.takoHome,
+    });
   }
 
   async whois(callerPid = process.ppid): Promise<{
@@ -275,10 +383,12 @@ export class MeshBus {
   }
 
   async launchSession(req: MeshLaunchRequest): Promise<MeshLaunchResult> {
-    const result = await launchMeshSession({ ...req, takoHome: req.takoHome ?? this.takoHome });
-    if (result.ok) {
-      await this.ensureFreshIndex(true);
-    }
+    const result = await launchMeshSession({
+      ...req,
+      takoHome: req.takoHome ?? this.takoHome,
+      dbPath: req.dbPath ?? this.dbPath,
+    });
+    if (result.ok && !result.async) await this.ensureFreshIndex(true);
     return result;
   }
 
@@ -291,181 +401,84 @@ export class MeshBus {
     callerSessionId?: string;
     incomingChain?: string[];
     incomingHop?: number;
+    noEnvelope?: boolean;
+    model?: string;
   }): Promise<WakeDeliveryResult & { sessionId: string }> {
-    const cfg = await loadMeshConfig(this.takoHome);
-    const maxHops = cfg.maxHops ?? 3;
-    const parsedEnv = parseMeshEnvelope(opts.message);
-    const callerIdentity = opts.callerSessionId
-      ? { sessionId: opts.callerSessionId }
-      : opts.callerPid
-        ? await this.whois(opts.callerPid)
-        : { sessionId: parsedEnv.meta.fromSession };
-
-    const fromSession = callerIdentity.sessionId ?? parsedEnv.meta.fromSession;
-    const hopCount = (opts.incomingHop ?? parsedEnv.meta.hopCount) + 1;
-    if (hopCount > maxHops) {
-      return {
-        ok: false,
-        sessionId: opts.sessionId,
-        driver: "headless_resume",
-        error: `Mesh max hop limit (${maxHops}) exceeded to prevent infinite agent ping-pong.`,
-      };
-    }
-
-    const wait = opts.wait !== false;
-    await this.ensureFreshIndex(false);
-    const db = openSessionDatabase(this.dbPath);
-    let targetSession: UnifiedSession | null = null;
-    let resolvedFromSession = fromSession;
-    let liveStatus: LiveSessionStatus | undefined;
-    try {
-      const allSessions = db.listSessions();
-      targetSession =
-        db.getSession(opts.sessionId) ??
-        allSessions.find((s) => s.nativeId === opts.sessionId) ??
-        null;
-      if (resolvedFromSession && !resolvedFromSession.includes(":")) {
-        const matchedFrom = allSessions.find((s) => s.nativeId === resolvedFromSession);
-        if (matchedFrom) resolvedFromSession = matchedFrom.key;
-      }
-      if (targetSession) {
-        const live = db.getLiveSession(targetSession.key);
-        liveStatus = live?.status;
-      }
-    } finally {
-      db.close();
-    }
-
-    if (!targetSession) {
-      return {
-        ok: false,
-        sessionId: opts.sessionId,
-        driver: "headless_resume",
-        error: `Session '${opts.sessionId}' not found in local Tako Mesh index.`,
-      };
-    }
-
-    const targetKey = targetSession.key;
-    const incomingChain = (opts.incomingChain ?? parsedEnv.meta.callChain).filter((s) => Boolean(s) && s !== "root");
-    if (wait || incomingChain.length > 0) {
-      const cycleErr = this.checkSyncWaitCycle(
-        wait ? resolvedFromSession : undefined,
-        targetKey,
-        incomingChain,
-        targetSession.nativeId,
-      );
-      if (cycleErr) {
-        return {
-          ok: false,
-          sessionId: targetKey,
-          driver: "headless_resume",
-          error: cycleErr,
-        };
-      }
-    }
-
-    const chain = [...incomingChain];
-    if (resolvedFromSession && !chain.includes(resolvedFromSession)) chain.push(resolvedFromSession);
-    const wrappedMessage = formatMeshEnvelope(parsedEnv.body, {
-      fromSession: resolvedFromSession,
-      hopCount,
-      callChain: chain,
-    });
-
-    if (wait && resolvedFromSession) {
-      this.activeSyncWaits.set(resolvedFromSession, targetKey);
-    }
-    try {
-      const res = await this.withSessionMutex(targetKey, () =>
-        deliverMessageToSession({
-          session: targetSession!,
-          liveStatus,
-          message: wrappedMessage,
-          fromSession: resolvedFromSession,
-          wait,
-          timeoutMs: opts.timeoutMs,
-          takoHome: this.takoHome,
-        }),
-      );
-      if (res.ok) {
-        await this.ensureFreshIndex(true);
-      }
-      return { ...res, sessionId: targetKey };
-    } finally {
-      if (wait && resolvedFromSession) {
-        this.activeSyncWaits.delete(resolvedFromSession);
-      }
-    }
+    return executeMeshChatSession(
+      {
+        dbPath: this.dbPath,
+        takoHome: this.takoHome,
+        activeSyncWaits: this.activeSyncWaits,
+        ensureFreshIndex: (force) => this.ensureFreshIndex(force),
+        whois: (callerPid) => this.whois(callerPid),
+        checkSyncWaitCycle: (caller, target, chain, nativeId) =>
+          this.checkSyncWaitCycle(caller, target, chain, nativeId),
+        withSessionMutex: (key, fn) => this.withSessionMutex(key, fn),
+      },
+      opts,
+    );
   }
 
   async readSession(opts: {
     sessionId: string;
     sinceTurn?: number;
     limit?: number;
-  }): Promise<{
-    ok: boolean;
+    fromStart?: boolean;
+  }): Promise<MeshSessionReadResult> {
+    return executeMeshReadSession(
+      {
+        takoHome: this.takoHome,
+        hasCustomAgyGetState: Boolean(this.agyRpc?.getConversationState),
+        hasCustomAgyPendingInteraction: Boolean(this.agyRpc?.getPendingInteraction),
+        ensureFreshIndex: (force) => this.ensureFreshIndex(force),
+        lookupSessionInDb: (id) => this.lookupSessionInDb(id),
+        getAgyConversationStateSafe: (nativeId, daemons) => this.getAgyConversationStateSafe(nativeId, daemons),
+        getAgyPendingInteractionSafe: (nativeId, daemons) => this.getAgyPendingInteractionSafe(nativeId, daemons),
+      },
+      opts,
+    );
+  }
+
+  async interactSession(opts: {
     sessionId: string;
-    title?: string;
-    cwd?: string;
-    nextTurn: number;
-    hasMore?: boolean;
-    turns: Array<{ turn: number; role: string; text: string; timestamp?: number }>;
-    error?: string;
-  }> {
-    await this.ensureFreshIndex(false);
-    const db = openSessionDatabase(this.dbPath);
-    let session: UnifiedSession | null = null;
-    try {
-      session =
-        db.getSession(opts.sessionId) ??
-        db.listSessions().find((s) => s.nativeId === opts.sessionId) ??
-        null;
-    } finally {
-      db.close();
-    }
-
-    if (!session) {
-      return { ok: false, sessionId: opts.sessionId, nextTurn: 0, turns: [], error: `Session '${opts.sessionId}' not found.` };
-    }
-
-    const parser = SESSION_PARSERS[session.source];
-    const since = Math.max(0, opts.sinceTurn ?? 0);
-    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 100);
-    try {
-      const { messages, nextOrdinal } = await tailIncrementalSessionMessages(
-        session.source,
-        session.sourcePath,
-        parser,
-        since,
-      );
-      const page = messages.slice(0, limit);
-      const hasMore = messages.length > page.length;
-      const computedNextTurn =
-        page.length > 0 ? page[page.length - 1].ordinal + 1 : Math.max(since, nextOrdinal);
-      const sliced = page.map((m) => ({
-        turn: m.ordinal,
-        role: m.role,
-        text: m.text,
-        timestamp: m.timestamp,
-      }));
-      return {
-        ok: true,
-        sessionId: session.key,
-        title: session.title,
-        cwd: session.cwd,
-        nextTurn: computedNextTurn,
-        hasMore,
-        turns: sliced,
-      };
-    } catch (err) {
+    action: InteractionAction;
+    interactionId?: string;
+    message?: string;
+    answers?: InteractionAnswers;
+    wait?: boolean;
+    callerPid?: number;
+    callerSessionId?: string;
+  }): Promise<MeshSessionInteractResult> {
+    if (
+      opts.action !== "approve" &&
+      opts.action !== "reject" &&
+      opts.action !== "answer" &&
+      opts.action !== "pause" &&
+      opts.action !== "cancel"
+    ) {
       return {
         ok: false,
-        sessionId: session.key,
-        nextTurn: since,
-        turns: [],
-        error: (err as Error).message,
+        sessionId: opts.sessionId,
+        action: opts.action,
+        error: `Unsupported interaction action '${String(opts.action)}'. Expected approve, reject, answer, pause, or cancel.`,
       };
     }
+
+    let { session: targetSession, live: liveRow } = this.lookupSessionInDb(opts.sessionId);
+    if (!targetSession && !liveRow) {
+      await this.ensureFreshIndex(true);
+      ({ session: targetSession, live: liveRow } = this.lookupSessionInDb(opts.sessionId));
+    }
+
+    return executeSessionInteraction({
+      ...opts,
+      dbPath: this.dbPath,
+      takoHome: this.takoHome,
+      targetSession,
+      liveRow,
+      respondAgyUserInteraction: this.agyRpc?.respondUserInteraction ?? this.agyRpc?.respondAskQuestion,
+      chatFn: (params) => this.chatSession(params),
+    });
   }
 
   async recordHookEvent(opts: {
@@ -474,39 +487,19 @@ export class MeshBus {
     sessionId?: string;
     cwd?: string;
     pid?: number;
-  }): Promise<{ queuedMessages: Array<{ id: string; from?: string; message: string; ts: number }> }> {
-    const db = openSessionDatabase(this.dbPath);
-    try {
-      const key = opts.sessionId
-        ? opts.sessionId.includes(":")
-          ? opts.sessionId
-          : `${opts.client === "claude-code" ? "claude" : opts.client}:${opts.sessionId}`
-        : undefined;
-      if (key) {
-        const git = resolveGitRepoInfo(opts.cwd);
-        const status: LiveSessionStatus =
-          opts.event === "Stop" || opts.event === "AfterAgent"
-            ? "idle_online"
-            : "running";
-        db.upsertLiveSession({
-          sessionKey: key,
-          clientId: opts.client,
-          formFactor: opts.client === "workbuddy" ? "ide" : "cli",
-          pid: opts.pid ?? process.ppid,
-          cwd: opts.cwd,
-          gitRemote: git.gitRemote,
-          gitOrg: git.gitOrg,
-          status,
-          heartbeatAt: Date.now(),
-        });
-        if (status === "idle_online") {
-          const queuedMessages = await drainHookMailboxMessages(key, this.takoHome);
-          return { queuedMessages };
-        }
-      }
-      return { queuedMessages: [] };
-    } finally {
-      db.close();
-    }
+    payload?: Record<string, any>;
+    canRespondRemotely?: boolean;
+    waitTimeoutMs?: number;
+  }): Promise<{
+    queuedMessages: Array<{ id: string; from?: string; message: string; ts: number }>;
+    sessionKey?: string;
+    pendingInteraction?: PendingInteraction;
+    status?: LiveSessionStatus;
+  }> {
+    return recordMeshHookEvent({
+      ...opts,
+      dbPath: this.dbPath,
+      takoHome: this.takoHome,
+    });
   }
 }

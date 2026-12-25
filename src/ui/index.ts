@@ -17,6 +17,31 @@ export async function main(): Promise<void> {
 
     if (!result) break; // exit
 
+    // seat-launch — Ink 已 unmount，按选定云端坐席启动 agy
+    if (result.type === "seat-launch") {
+      const prevCwd = process.cwd();
+      try {
+        if (result.projectPath) process.chdir(result.projectPath);
+      } catch {
+        // ignore missing directory
+      }
+      try {
+        const { runAgySeatCommand } = await import("../clients/agy-seat");
+        const seatArgs = ["start", result.client];
+        if (result.accountCode) seatArgs.push("--account", result.accountCode);
+        if (result.restoreOnExit) seatArgs.push("--restore-on-exit");
+        if (result.args && result.args.length > 0) seatArgs.push("--", ...result.args);
+        await runAgySeatCommand(seatArgs);
+      } finally {
+        try {
+          process.chdir(prevCwd);
+        } catch {
+          // ignore
+        }
+      }
+      continue;
+    }
+
     // launch — Ink 已 unmount，处理启动
     if (result.type !== "launch") continue;
 

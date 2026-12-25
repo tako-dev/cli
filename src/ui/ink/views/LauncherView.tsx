@@ -42,6 +42,8 @@ import {
   useLauncherSessionSearch,
 } from "./LauncherSessionPane";
 import { normalizeSessionSearchInput } from "../../../sessions/input";
+import { useSeatWhitelistAccess } from "./SeatMenuView";
+import { buildAgyOptionRows, useAgySeatMode } from "../../../clients/agy-seat/mode";
 import type { LaunchOption } from "../../../clients";
 
 export type { LauncherResult } from "../../shared/types";
@@ -120,7 +122,14 @@ function LauncherViewInner({
     () => getClientLaunchOptions(current.client, currentProv),
     [current.client.id, currentProv?.id, currentProv?.type],
   );
-  const optionRows = React.useMemo(() => buildOptionRows(options, zh), [options, zh]);
+  const isAgy = current.client.id === "agy";
+  const seatAllowed = useSeatWhitelistAccess();
+  const agySeat = useAgySeatMode(isAgy, seatAllowed);
+  const showProvider = !(isAgy && agySeat.mode !== "proxy");
+  const optionRows = React.useMemo(() => {
+    const rows = buildOptionRows(options, zh);
+    return isAgy ? buildAgyOptionRows(rows, agySeat.mode, zh) : rows;
+  }, [options, zh, isAgy, agySeat.mode]);
   const provName = currentProv?.name || (zh ? "未配置" : "N/A");
 
   const [quota, setQuota] = useState<OfficialQuota | null>(null);
@@ -145,6 +154,7 @@ function LauncherViewInner({
     setEnabled(buildInitialEnabled(clients[clientIdx]?.launchOptions ?? [], clients[clientIdx]?.lastSelectedOptionIds ?? []));
   }, [clientIdx]);
 
+  useEffect(() => { if (optionIdx >= optionRows.length && optionRows.length > 0) setOptionIdx(optionRows.length - 1); }, [optionIdx, optionRows.length]);
   useEffect(() => {
     setEnabled((prev) => enabledWithProviderDefaultModel(
       prev,
@@ -355,7 +365,9 @@ function LauncherViewInner({
     if (input === "s") { onResult({ type: "stats" }); return; }
     if (input === "c") { onResult({ type: "config" }); return; }
     if (input === "l") { onResult({ type: "language" }); return; }
-    if (input === "p") { setPickerIdx(provIdx); setPickingProvider(true); return; }
+    if (input === "p" && showProvider) { setPickerIdx(provIdx); setPickingProvider(true); return; }
+    if (input === "e" && isAgy) { agySeat.toggleMode(); return; }
+    if (input === "o" && isAgy && seatAllowed) { agySeat.openPurchasePage(); return; }
     if (input === "v") { onResult({ type: "client-versions", clientId: current.client.id }); return; }
     if (input === "m") { openGroupPicker("model"); return; }
     if (input === "i" && isInstalled === false) { void triggerInstall(false); return; }
@@ -399,6 +411,7 @@ function LauncherViewInner({
           else next.add(row.opt.id);
           return next;
         });
+      } else if (row.kind === "seat-mode") { agySeat.toggleMode();
       } else if (row.kind === "group") {
         openGroupPicker(row.group);
       } else {
@@ -411,6 +424,7 @@ function LauncherViewInner({
     if (key.return) {
       if (focus === "options" && optionRows.length > 0) {
         const row = optionRows[optionIdx];
+        if (row.kind === "seat-mode") { agySeat.toggleMode(); return; }
         if (row.kind === "group") { openGroupPicker(row.group); return; }
         if (row.kind === "provider") { setPickerIdx(provIdx); setPickingProvider(true); return; }
       }
@@ -420,12 +434,16 @@ function LauncherViewInner({
       }
       const project = projects[projectIdx];
       const selected = selectedArgs({ launchOptions: options, enabled });
-      onResult({ type: "launch", clientId: current.client.id, projectPath: project.path, ...selected });
+      if (isAgy && seatAllowed && agySeat.mode === "cloud") {
+        if (agySeat.loaded && agySeat.totalSeats <= 0) { agySeat.showNeedSeatNotice(zh); return; }
+        onResult({ type: "seat-launch", client: "cli", projectPath: project.path, restoreOnExit: true, args: selected.args, selectedOptionIds: selected.selectedOptionIds }); return;
+      }
+      onResult({ type: "launch", clientId: current.client.id, projectPath: project.path, ...selected, ...(isAgy && agySeat.mode === "local" ? { directPersonal: true } : {}) });
     }
   }, [
     installingClient, focus, clientIdx, projectIdx, optionIdx, provIdx, provs, current, projects,
     options, optionRows, enabled, clients, onResult, zh, pickingGroup, pickingProvider, pickerIdx,
-    pickCounts, modelQuery, openGroupPicker, enterSearchFocus, triggerInstall, isInstalled, sessionSearch,
+    pickCounts, modelQuery, openGroupPicker, enterSearchFocus, triggerInstall, isInstalled, sessionSearch, isAgy, seatAllowed, showProvider, agySeat,
   ]));
 
   return (
@@ -437,7 +455,7 @@ function LauncherViewInner({
             <Text bold>🐙 Tako</Text>
             <Text dimColor>v{VERSION}</Text>
             <Text dimColor>│</Text>
-            <ProviderBadge provider={currentProv} zh={zh} />
+            <ProviderBadge provider={currentProv} agyMode={isAgy ? agySeat.mode : undefined} zh={zh} />
           </Box>
           <Box>
             {provMsg && <Text color={provMsg.startsWith("✗") || provMsg.startsWith("⚠") ? "yellow" : "green"}>{provMsg}</Text>}
@@ -539,6 +557,7 @@ function LauncherViewInner({
                 color={cs.color}
                 currentProv={currentProv}
                 provName={provName}
+                agySeat={isAgy ? agySeat : undefined}
                 zh={zh}
               />
             )}
@@ -549,7 +568,7 @@ function LauncherViewInner({
       <LauncherFooter
         focus={focus}
         resumeUnsupported={sessionSearch.sessionResults[sessionSearch.sessionIdx]?.session.resumeCapability !== "direct"}
-        zh={zh}
+        agyModeActive={isAgy} showProvider={showProvider} seatAllowed={isAgy && seatAllowed} seatCloudActive={isAgy && seatAllowed && agySeat.mode === "cloud"} zh={zh}
       />
     </Box>
   );

@@ -2,20 +2,23 @@ import { createInterface } from "node:readline";
 import { MeshBus } from "./bus";
 import type { LiveSessionStatus } from "../sessions/types";
 import { ALLOWED_LAUNCH_CLIENTS, type LaunchFormMode } from "./launcher";
+import type { InteractionAction, InteractionAnswers } from "./protocol";
 
 const ALLOWED_LAUNCH_MODES: ReadonlySet<string> = new Set(["headless", "terminal", "gui"]);
+const ALLOWED_INTERACT_ACTIONS: ReadonlySet<string> = new Set(["approve", "reject", "answer", "pause", "cancel"]);
 
 export const TAKO_MESH_MCP_TOOLS = [
   {
     name: "tako_session_list",
     description:
-      "List local AI coding sessions across all CLI and Desktop IDE tools (Claude Code, Codex, Antigravity/agy, WorkBuddy, Grok, Pi, Trae, DSH Tako), showing online/resumable status and marking your own session with isSelf=true.",
+      "List local AI coding sessions across all CLI and Desktop IDE tools (Claude Code, Codex, Antigravity/agy, WorkBuddy, Grok, Pi, Trae, DSH Tako, Cursor, VS Code, Cline, Roo Code, Windsurf, Kiro), showing online/resumable status and marking your own session with isSelf=true.",
     inputSchema: {
       type: "object",
       properties: {
         client: {
           type: "string",
-          description: "Optional filter by client source (agy, claude, workbuddy, codex, grok, pi, traex, dsh-tako).",
+          description:
+            "Optional filter by client source (agy, claude, workbuddy, codex, grok, pi, traex, dsh-tako, cursor, vscode, cline, roo, windsurf, kiro).",
         },
         cwd: {
           type: "string",
@@ -23,7 +26,7 @@ export const TAKO_MESH_MCP_TOOLS = [
         },
         status: {
           type: "string",
-          enum: ["running", "idle_online", "offline_resumable"],
+          enum: ["running", "waiting_approval", "idle_online", "offline_resumable"],
           description: "Optional filter by session status.",
         },
         query: {
@@ -108,13 +111,17 @@ export const TAKO_MESH_MCP_TOOLS = [
           maximum: 600000,
           default: 120000,
         },
+        model: {
+          type: "string",
+          description: "Optional model identifier override for this turn.",
+        },
       },
     },
   },
   {
     name: "tako_session_read",
     description:
-      "Read normalized conversation turns from a local CLI or IDE session incrementally by turn cursor.",
+      "Read normalized conversation turns (including structured tool calls, live status, pending interactions, and last turn summary) from a local CLI or IDE session incrementally by turn cursor.",
     inputSchema: {
       type: "object",
       required: ["session_id"],
@@ -127,13 +134,57 @@ export const TAKO_MESH_MCP_TOOLS = [
           type: "integer",
           minimum: 0,
           default: 0,
-          description: "Return turns with ordinal >= since_turn.",
+          description: "Return turns with ordinal >= since_turn. When 0 (default), returns the latest tail window unless from_start=true.",
         },
         limit: {
           type: "integer",
           minimum: 1,
           maximum: 100,
           default: 20,
+        },
+        from_start: {
+          type: "boolean",
+          default: false,
+          description: "When true with since_turn=0, paginate forward from the oldest turn instead of returning the latest tail window.",
+        },
+      },
+    },
+  },
+  {
+    name: "tako_session_interact",
+    description:
+      "Respond remotely to a session's pending approval request (approve/reject), interactive ask_question prompt (answer), or gracefully pause/cancel a running session (pause/cancel).",
+    inputSchema: {
+      type: "object",
+      required: ["session_id", "action"],
+      properties: {
+        session_id: {
+          type: "string",
+          description: "Target sessionId from tako_session_list.",
+        },
+        action: {
+          type: "string",
+          enum: ["approve", "reject", "answer", "pause", "cancel"],
+          description: "Interaction decision: approve, reject, answer, pause, or cancel.",
+        },
+        interaction_id: {
+          type: "string",
+          description: "Optional pendingInteraction.id for optimistic concurrency validation.",
+        },
+        message: {
+          type: "string",
+          description: "Optional reason (for approve/reject) or freeform reply text (for answer).",
+        },
+        answers: {
+          type: "string",
+          description:
+            "Optional JSON-encoded object/array of answers (or plain answer text) for ask_question interactions.",
+        },
+        wait: {
+          type: "boolean",
+          default: false,
+          description:
+            "For ask_question remote answers delivered via chat, whether to wait synchronously for the next reply.",
         },
       },
     },
@@ -220,6 +271,7 @@ export async function dispatchTakoMeshToolCall(
         message: String(args.message ?? ""),
         wait: args.wait !== false,
         timeoutMs: typeof args.timeout_ms === "number" ? args.timeout_ms : undefined,
+        model: typeof args.model === "string" ? args.model : undefined,
         callerPid,
       });
       return {
@@ -233,6 +285,71 @@ export async function dispatchTakoMeshToolCall(
         sessionId: String(args.session_id ?? ""),
         sinceTurn: typeof args.since_turn === "number" ? args.since_turn : undefined,
         limit: typeof args.limit === "number" ? args.limit : undefined,
+        fromStart: typeof args.from_start === "boolean" ? args.from_start : undefined,
+      });
+      return {
+        isError: !res.ok,
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    }
+
+    if (toolName === "tako_session_interact") {
+      const sessionId = typeof args.session_id === "string" ? args.session_id.trim() : "";
+      if (!sessionId) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ ok: false, error: "Missing required non-empty 'session_id'." }, null, 2),
+            },
+          ],
+        };
+      }
+      const action = typeof args.action === "string" ? args.action.trim() : "";
+      if (!ALLOWED_INTERACT_ACTIONS.has(action)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: false,
+                  error: `Invalid interaction action '${action}'. Allowed actions: approve, reject, answer, pause, cancel`,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+      let parsedAnswers: InteractionAnswers | undefined;
+      if (typeof args.answers === "string" && args.answers.trim()) {
+        try {
+          const decoded = JSON.parse(args.answers);
+          if (Array.isArray(decoded)) {
+            parsedAnswers = decoded.map((v) => (Array.isArray(v) ? v.map((item) => String(item)) : String(v)));
+          } else if (decoded && typeof decoded === "object") {
+            parsedAnswers = decoded as Record<string, string | string[]>;
+          } else {
+            parsedAnswers = [args.answers.trim()];
+          }
+        } catch {
+          parsedAnswers = [args.answers.trim()];
+        }
+      } else if (Array.isArray(args.answers) || (args.answers && typeof args.answers === "object")) {
+        parsedAnswers = args.answers;
+      }
+      const res = await bus.interactSession({
+        sessionId,
+        action: action as InteractionAction,
+        interactionId: typeof args.interaction_id === "string" ? args.interaction_id : undefined,
+        message: typeof args.message === "string" ? args.message : undefined,
+        answers: parsedAnswers,
+        wait: typeof args.wait === "boolean" ? args.wait : undefined,
+        callerPid,
       });
       return {
         isError: !res.ok,
@@ -294,7 +411,7 @@ export async function runTakoMeshMcpServer(opts?: {
           capabilities: { tools: {} },
           serverInfo: { name: "tako-mesh", version: process.env.VERSION || "0.4.0" },
           instructions:
-            "Tako Mesh connects all local CLI and Desktop IDE AI sessions on this machine. Use tako_session_list, tako_session_read, tako_session_launch, and tako_session_chat to collaborate across tools.",
+            "Tako Mesh connects all local CLI and Desktop IDE AI sessions on this machine. Use tako_session_list, tako_session_read, tako_session_launch, tako_session_chat, and tako_session_interact to inspect, collaborate, and respond to pending approvals or questions across tools.",
         },
       });
       continue;

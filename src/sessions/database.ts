@@ -289,7 +289,8 @@ export class SessionDatabase {
     this.secureFiles();
   }
 
-  upsertLiveSession(record: LiveSessionRecord): void {
+  upsertLiveSession(record: LiveSessionRecord, opts?: { clearPid?: boolean }): void {
+    const clearPid = opts?.clearPid === true;
     this.db
       .query(
         `INSERT INTO live_sessions(
@@ -299,8 +300,8 @@ export class SessionDatabase {
         ON CONFLICT(session_key) DO UPDATE SET
           client_id=excluded.client_id,
           form_factor=excluded.form_factor,
-          pid=coalesce(excluded.pid, live_sessions.pid),
-          ppid=coalesce(excluded.ppid, live_sessions.ppid),
+          pid=${clearPid ? "NULL" : "coalesce(excluded.pid, live_sessions.pid)"},
+          ppid=${clearPid ? "NULL" : "coalesce(excluded.ppid, live_sessions.ppid)"},
           cwd=coalesce(excluded.cwd, live_sessions.cwd),
           git_remote=coalesce(excluded.git_remote, live_sessions.git_remote),
           git_org=coalesce(excluded.git_org, live_sessions.git_org),
@@ -314,8 +315,8 @@ export class SessionDatabase {
         record.sessionKey,
         record.clientId,
         record.formFactor,
-        record.pid ?? null,
-        record.ppid ?? null,
+        clearPid ? null : (record.pid ?? null),
+        clearPid ? null : (record.ppid ?? null),
         record.cwd ?? null,
         record.gitRemote ?? null,
         record.gitOrg ?? null,
