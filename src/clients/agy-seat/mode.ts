@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { useCallback, useEffect, useState } from "react";
 import { CONFIG_PATH } from "../../config";
+import type { OptionRow } from "../../ui/shared/types";
 import {
   getCarpoolHall,
   resolveSeatCredentials,
@@ -11,6 +12,31 @@ import {
 } from "./gateway-client";
 
 export const SEAT_PURCHASE_URL = "https://tako.shiroha.tech/seats";
+
+export type AgySeatMode = "proxy" | "cloud" | "local";
+
+export const AGY_DIRECT_UNSET_ENV_KEYS = [
+  "AGY_LLM_GATEWAY_URL",
+  "AGY_LLM_GATEWAY_API_KEY",
+  "AGY_LLM_GATEWAY_MODELS",
+  "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+  "WIRE_PROTOCOL",
+  "AGY_AUTO_COMPACT_THRESHOLD_TOKENS",
+  "GOOGLE_GEMINI_BASE_URL",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "AICODE_ENDPOINT_URL",
+] as const;
+
+export function collectAgyDirectUnsetKeys(
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const keys = new Set<string>(AGY_DIRECT_UNSET_ENV_KEYS);
+  for (const k of Object.keys(env)) {
+    if (k.startsWith("AGY_LLM_GATEWAY_")) keys.add(k);
+  }
+  return [...keys];
+}
 
 export function resolveMySeatSummary(
   raw: MySeatSummary | Record<string, MySeatSummary> | undefined | null,
@@ -24,10 +50,33 @@ export function resolveMySeatSummary(
   return bucket && typeof bucket === "object" ? bucket : null;
 }
 
-export type AgySeatMode = "local" | "cloud";
+export function normalizeAgySeatMode(raw: unknown, seatAllowed = true): AgySeatMode {
+  if (raw === "cloud") return seatAllowed ? "cloud" : "proxy";
+  if (raw === "local") return "local";
+  return "proxy";
+}
+
+export function nextAgySeatMode(current: AgySeatMode, seatAllowed: boolean): AgySeatMode {
+  if (seatAllowed) {
+    if (current === "proxy") return "cloud";
+    if (current === "cloud") return "local";
+    return "proxy";
+  }
+  return current === "proxy" ? "local" : "proxy";
+}
+
+export function buildAgyOptionRows(
+  rows: OptionRow[],
+  mode: AgySeatMode,
+  zh: boolean,
+): OptionRow[] {
+  const filtered = mode === "proxy" ? rows : rows.filter((r) => r.kind !== "provider");
+  return [{ kind: "seat-mode", title: zh ? "运行模式" : "Run Mode" }, ...filtered];
+}
 
 export interface AgySeatModeState {
   mode: AgySeatMode;
+  seatAllowed: boolean;
   loaded: boolean;
   totalSeats: number;
   window5hPct: number;
@@ -45,13 +94,16 @@ export interface AgySeatModeState {
   showNeedSeatNotice: (zh: boolean) => void;
 }
 
-export function getSavedAgySeatMode(configPath: string = CONFIG_PATH): AgySeatMode {
+export function getSavedAgySeatMode(
+  configPath: string = CONFIG_PATH,
+  seatAllowed = true,
+): AgySeatMode {
   try {
-    if (!existsSync(configPath)) return "local";
+    if (!existsSync(configPath)) return "proxy";
     const parsed = JSON.parse(readFileSync(configPath, "utf8")) as { agySeatMode?: unknown };
-    return parsed?.agySeatMode === "cloud" ? "cloud" : "local";
+    return normalizeAgySeatMode(parsed?.agySeatMode, seatAllowed);
   } catch {
-    return "local";
+    return "proxy";
   }
 }
 
@@ -104,13 +156,27 @@ export function formatAgySeatSummary(
     | "quotaKnown"
     | "devicesUsed"
     | "deviceLimit"
-  >,
+  > & { seatAllowed?: boolean },
   zh: boolean,
 ): { badge: string; detail: string; needsPurchase: boolean } {
+  const allowCloud = state.seatAllowed !== false;
+  if (state.mode === "proxy" || (state.mode === "cloud" && !allowCloud)) {
+    return {
+      badge: zh ? "🐙 Tako 代理（按量）" : "🐙 Tako Proxy (Pay-as-you-go)",
+      detail: allowCloud
+        ? zh
+          ? "Space / e 切云端坐席 · 本地号"
+          : "Space / e: Cloud / Local"
+        : zh
+          ? "Space / e 切本地个人号直连"
+          : "Space / e: Local Direct",
+      needsPurchase: false,
+    };
+  }
   if (state.mode === "local") {
     return {
-      badge: zh ? "👤 本地个人号" : "👤 Local Account",
-      detail: zh ? "Space / e 切至云端坐席" : "Space / e for Cloud Seat",
+      badge: zh ? "👤 本地个人号（清网关直连）" : "👤 Local Google (Direct)",
+      detail: zh ? "直连本机 Google 账号 · 不走 Tako 余额" : "Direct local Google login · no proxy",
       needsPurchase: false,
     };
   }
@@ -151,15 +217,17 @@ export function formatAgySeatSummary(
   };
 }
 
-export function useAgySeatMode(enabled: boolean): AgySeatModeState {
-  const [mode, setModeState] = useState<AgySeatMode>(() => getSavedAgySeatMode());
+export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeState {
+  const [rawMode, setRawMode] = useState<AgySeatMode>(() => getSavedAgySeatMode(CONFIG_PATH, true));
   const [loaded, setLoaded] = useState(false);
   const [mySummary, setMySummary] = useState<MySeatSummary | null>(null);
   const [poolSummary, setPoolSummary] = useState<PoolSummary | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const mode = normalizeAgySeatMode(rawMode, seatAllowed);
+
   useEffect(() => {
-    if (!enabled) return;
+    if (!isAgy || !seatAllowed) return;
     let cancelled = false;
     try {
       const creds = resolveSeatCredentials({});
@@ -183,24 +251,29 @@ export function useAgySeatMode(enabled: boolean): AgySeatModeState {
     return () => {
       cancelled = true;
     };
-  }, [enabled]);
+  }, [isAgy, seatAllowed]);
 
-  const setMode = useCallback((next: AgySeatMode) => {
-    setModeState(next);
-    persistAgySeatMode(next);
-    setNotice(null);
-  }, []);
+  const setMode = useCallback(
+    (next: AgySeatMode) => {
+      const safe = normalizeAgySeatMode(next, seatAllowed);
+      setRawMode(safe);
+      persistAgySeatMode(safe);
+      setNotice(null);
+    },
+    [seatAllowed],
+  );
 
   const toggleMode = useCallback((): AgySeatMode => {
-    let nextMode: AgySeatMode = "local";
-    setModeState((prev) => {
-      nextMode = prev === "cloud" ? "local" : "cloud";
+    let nextMode: AgySeatMode = "proxy";
+    setRawMode((prev) => {
+      const cur = normalizeAgySeatMode(prev, seatAllowed);
+      nextMode = nextAgySeatMode(cur, seatAllowed);
       persistAgySeatMode(nextMode);
       return nextMode;
     });
     setNotice(null);
     return nextMode;
-  }, []);
+  }, [seatAllowed]);
 
   const openPurchasePage = useCallback(() => {
     openExternalUrl(SEAT_PURCHASE_URL);
@@ -210,13 +283,14 @@ export function useAgySeatMode(enabled: boolean): AgySeatModeState {
   const showNeedSeatNotice = useCallback((zh: boolean) => {
     setNotice(
       zh
-        ? `尚未开通云端坐席，请按 o 打开网页购买（${SEAT_PURCHASE_URL}）或按 e 切回本地个人号`
-        : `No active cloud seats. Press o to purchase (${SEAT_PURCHASE_URL}) or e for local mode.`,
+        ? `尚未开通云端坐席，请按 o 打开网页购买（${SEAT_PURCHASE_URL}）或按 e 切换其他运行模式`
+        : `No active cloud seats. Press o to purchase (${SEAT_PURCHASE_URL}) or e to switch run mode.`,
     );
   }, []);
 
   return {
     mode,
+    seatAllowed,
     loaded,
     totalSeats: mySummary?.total_seats ?? 0,
     window5hPct: mySummary?.usable_5h_pct ?? -1,

@@ -45,8 +45,10 @@ export async function handleLaunchResult(
 
   track("menu_action", { action: "launch", client_id: result.clientId });
 
-  const providerContext = await selectProviderForClient(result.clientId);
-  if (!providerContext) {
+  const providerContext = result.directPersonal
+    ? undefined
+    : await selectProviderForClient(result.clientId);
+  if (!result.directPersonal && !providerContext) {
     log.warn(t("cli.noProvider") || "未配置可用的服务商");
     return false;
   }
@@ -64,7 +66,8 @@ export async function handleLaunchResult(
     selectedOptionIds: result.selectedOptionIds,
     resume: result.resume,
     resumeModelId: result.resumeModelId,
-    providerContext,
+    providerContext: providerContext ?? undefined,
+    directPersonal: result.directPersonal,
     relaunchTakoOnWindows: useWindowsHandoff,
   });
 

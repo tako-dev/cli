@@ -30,6 +30,7 @@ export async function main(): Promise<void> {
         const seatArgs = ["start", result.client];
         if (result.accountCode) seatArgs.push("--account", result.accountCode);
         if (result.restoreOnExit) seatArgs.push("--restore-on-exit");
+        if (result.args && result.args.length > 0) seatArgs.push("--", ...result.args);
         await runAgySeatCommand(seatArgs);
       } finally {
         try {

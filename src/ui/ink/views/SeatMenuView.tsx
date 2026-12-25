@@ -18,6 +18,7 @@ import {
 } from "../../../clients/agy-seat/gateway-client";
 import {
   formatAgySeatSummary,
+  nextAgySeatMode,
   resolveMySeatSummary,
   getSavedAgySeatMode,
   openExternalUrl,
@@ -57,19 +58,25 @@ export function buildSeatMenuItems(
   const myGem = resolveMySeatSummary(hall?.my_summary, "gemini");
   const hasSeats = (myGem?.total_seats ?? 0) > 0 || hasActiveLease;
 
+  const nextMode = nextAgySeatMode(mode, true);
+  const nextLabel =
+    nextMode === "cloud"
+      ? zh
+        ? "☁ 切换为云端坐席模式（自动高额度）"
+        : "☁ Switch to Cloud Seat Mode (Auto Best)"
+      : nextMode === "local"
+        ? zh
+          ? "👤 切换为本地个人号模式（清网关直连）"
+          : "👤 Switch to Local Google Mode (Direct)"
+        : zh
+          ? "🐙 切换回 Tako 代理模式（按量计费）"
+          : "🐙 Switch to Tako Proxy Mode (Pay-as-you-go)";
   const items: SeatMenuItem[] = [
     {
       id: "toggle-mode",
-      label:
-        mode === "cloud"
-          ? zh
-            ? "👤 切换回本地个人号模式"
-            : "👤 Switch to Local Account Mode"
-          : zh
-            ? "☁ 切换为云端坐席模式（自动高额度）"
-            : "☁ Switch to Cloud Seat Mode (Auto Best)",
-      hint: zh ? "保存至默认配置" : "saved to config",
-      accent: mode === "cloud" ? "yellow" : "cyan",
+      label: nextLabel,
+      hint: zh ? "代理 → 云端 → 本地 · 写入配置" : "proxy → cloud → local · saved",
+      accent: nextMode === "cloud" ? "cyan" : nextMode === "local" ? "green" : "magenta",
     },
   ];
 
@@ -209,7 +216,7 @@ export function SeatMenuView({
   const runAction = useCallback(
     async (id: SeatMenuItem["id"]) => {
       if (id === "toggle-mode") {
-        const next: AgySeatMode = mode === "cloud" ? "local" : "cloud";
+        const next = nextAgySeatMode(mode, true);
         setMode(next);
         persistAgySeatMode(next);
         setNotice(
@@ -217,9 +224,13 @@ export function SeatMenuView({
             ? zh
               ? "已切换为云端坐席模式，下次在主界面启动 Antigravity 将自动领高额度席位"
               : "Switched to Cloud Seat mode"
-            : zh
-              ? "已切换回本地个人号模式"
-              : "Switched back to Local Account mode",
+            : next === "local"
+              ? zh
+                ? "已切换为本地个人号模式（启动时清空 Tako 网关变量直连本机 Google 账号）"
+                : "Switched to Local Google Direct mode"
+              : zh
+                ? "已切换回 Tako 代理模式（走服务商按量计费网关）"
+                : "Switched to Tako Proxy mode",
         );
         return;
       }

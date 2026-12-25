@@ -9,6 +9,7 @@ import { join } from "path";
 // import type 不引入运行时依赖，不会和 launcher/index.ts 对本模块的 import 形成循环。
 export type { LaunchOptions } from "./launcher";
 import type { LaunchOptions } from "./launcher";
+import { collectAgyDirectUnsetKeys } from "./clients/agy-seat/mode";
 
 /**
  * 启动客户端。
@@ -27,7 +28,8 @@ export async function launchClient(
     const providerContext = options?.providerContext;
     const isWindows = process.platform === "win32";
 
-    if (!providerContext) {
+    const directPersonal = Boolean(options?.directPersonal);
+    if (!directPersonal && !providerContext) {
       return { success: false, error: "未选择服务商" };
     }
 
@@ -54,13 +56,19 @@ export async function launchClient(
       }
     }
 
-    const clientEnvVars = client.getEnvVars(providerContext);
+    const clientEnvVars = directPersonal || !providerContext ? {} : client.getEnvVars(providerContext);
     const extraEnv = { ...clientEnvVars, ...(options?.envVars ?? {}) };
+    const effectiveUnset = directPersonal
+      ? [...new Set([...(client.unsetEnvVars ?? []), ...collectAgyDirectUnsetKeys(process.env)])]
+      : [...(client.unsetEnvVars ?? [])];
     const env: Record<string, string | undefined> = { ...process.env };
-    for (const key of client.unsetEnvVars ?? []) {
+    for (const key of effectiveUnset) {
       delete env[key];
     }
     Object.assign(env, extraEnv);
+    if (directPersonal) {
+      console.log("\n👤 [当前模式：本地个人号直连] 已清理 Tako 网关变量，使用本机 Google 登录态启动\n");
+    }
 
     const needsNode = client.runtime === "node";
     const needsBun =
@@ -91,7 +99,7 @@ export async function launchClient(
             command,
             cwd: workingDir,
             env: extraEnv,
-            unsetEnv: client.unsetEnvVars,
+            unsetEnv: effectiveUnset,
             cleanupFiles,
           },
         );
@@ -120,7 +128,7 @@ export async function launchClient(
             command,
             cwd: workingDir,
             env: extraEnv,
-            unsetEnv: client.unsetEnvVars,
+            unsetEnv: effectiveUnset,
             relaunchCommand,
             cleanupFiles,
           },
