@@ -11,6 +11,7 @@ import { getGroupSelection } from "../../shared/launch-options";
 import type { OptionRow } from "../../shared/types";
 import type { LauncherClientData } from "../../shared/types";
 import type { LauncherFocus } from "../launcher-keys";
+import { formatAgySeatSummary, type AgySeatModeState } from "../../../clients/agy-seat/mode";
 
 export const CLIENT_STYLE: Record<string, { icon: string; color: string }> = {
   "claude-code": { icon: "✦", color: "yellow" },

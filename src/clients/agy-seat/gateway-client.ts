@@ -187,7 +187,7 @@ export interface CarpoolHallResponse {
   plans: CarpoolPlanItem[];
   vehicles: CarpoolVehicleCard[];
   pool_summary?: Record<string, PoolSummary>;
-  my_summary?: Record<string, MySeatSummary>;
+  my_summary?: MySeatSummary | Record<string, MySeatSummary>;
   active_leases?: SeatLeaseSummary[];
 }
 

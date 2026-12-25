@@ -18,6 +18,7 @@ import {
 } from "../../../clients/agy-seat/gateway-client";
 import {
   formatAgySeatSummary,
+  resolveMySeatSummary,
   getSavedAgySeatMode,
   openExternalUrl,
   persistAgySeatMode,
@@ -53,7 +54,7 @@ export function buildSeatMenuItems(
   zh: boolean,
 ): SeatMenuItem[] {
   const hasActiveLease = Boolean(status?.active && status.lease);
-  const myGem = hall?.my_summary?.gemini;
+  const myGem = resolveMySeatSummary(hall?.my_summary, "gemini");
   const hasSeats = (myGem?.total_seats ?? 0) > 0 || hasActiveLease;
 
   const items: SeatMenuItem[] = [
@@ -190,7 +191,7 @@ export function SeatMenuView({
     if (cursor >= items.length) setCursor(Math.max(0, items.length - 1));
   }, [cursor, items.length]);
 
-  const myGem = hall?.my_summary?.gemini;
+  const myGem = resolveMySeatSummary(hall?.my_summary, "gemini");
   const summaryView = formatAgySeatSummary(
     {
       mode,
@@ -236,17 +237,26 @@ export function SeatMenuView({
         setError(null);
         setNotice(null);
         try {
-          const proof = readSwitchProof(creds.homeDir, creds.stateDir);
+          const proof = readSwitchProof({
+            homeDir: creds.homeDir,
+            stateDir: creds.stateDir,
+            gatewayUrl: creds.gatewayUrl,
+            takoToken: creds.token,
+          });
           const switched = await switchSeat(creds.gatewayUrl, creds.token, {
             provider: "gemini",
             account_code: "auto",
             client_kind: "agy-cli",
-            device_fingerprint: buildDeviceFingerprint(creds.homeDir),
+            device_fingerprint: proof.deviceFingerprint || buildDeviceFingerprint(creds.homeDir),
             lease_token: proof.leaseToken,
-            from_account_code: proof.receipt.account_code,
+            from_account_code: proof.accountCode,
             auto_switch: true,
           });
-          verifySwitchReceipt(switched, proof.receipt.account_code);
+          verifySwitchReceipt(switched, {
+            provider: "gemini",
+            expectedLeaseId: proof.leaseId,
+            fromAccountCode: proof.accountCode,
+          });
           setNotice(
             switched.switched
               ? zh
