@@ -4,12 +4,13 @@ import {
   classifyStopLevel1,
   containsAny,
   evaluateStopGuard,
+  resolveJudgeEndpointWith,
   sha256Prefix,
   type Level1Verdict,
   type TranscriptSummary,
 } from "./stop-guard-core";
 
-export { classifyStopLevel1, type Level1Verdict, type TranscriptSummary };
+export { classifyStopLevel1, resolveJudgeEndpointWith, type Level1Verdict, type TranscriptSummary };
 
 const TRANSCRIPT_TAIL_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -84,6 +85,9 @@ export function parseTranscriptText(raw: string): TranscriptSummary {
   for (let i = 0; i < steps.length; i++) {
     if (steps[i].type === "USER_INPUT") lastUserIdx = i;
   }
+  const rawStepIdx = steps[lastUserIdx]?.step_index;
+  const lastUserStepIndex =
+    typeof rawStepIdx === "number" && Number.isFinite(rawStepIdx) ? rawStepIdx : lastUserIdx;
 
   const summary: TranscriptSummary = {
     lastReply: "",
@@ -93,6 +97,8 @@ export function parseTranscriptText(raw: string): TranscriptSummary {
     lastExitCode: null,
     lastErrorSig: "",
     recentTools: [],
+    lastUserStepIndex,
+    lastModel: "",
   };
 
   for (const st of steps.slice(lastUserIdx)) {
@@ -103,6 +109,7 @@ export function parseTranscriptText(raw: string): TranscriptSummary {
         for (const tc of tcs) {
           recordToolName(summary, String((tc as Record<string, unknown>)?.name ?? ""));
         }
+        summary.lastReply = "";
         continue;
       }
       if (typeof st.content === "string" && st.content.trim()) {
@@ -124,7 +131,7 @@ export function parseTranscriptText(raw: string): TranscriptSummary {
 
 export function parseClaudeTranscriptText(
   raw: string,
-  fallbackReply = "",
+  authoritativeReply = "",
 ): { lastUserInput: string; summary: TranscriptSummary } {
   const entries: Record<string, unknown>[] = [];
   for (const line of raw.split(/\r?\n/)) {
@@ -173,38 +180,51 @@ export function parseClaudeTranscriptText(
   }
 
   const summary: TranscriptSummary = {
-    lastReply: fallbackReply,
+    lastReply: "",
     turnToolCalls: 0,
     hadWriteTools: false,
     hadReadTools: false,
     lastExitCode: null,
     lastErrorSig: "",
     recentTools: [],
+    lastUserStepIndex: lastUserIdx,
+    lastModel: "",
   };
+  let transcriptLastReply = "";
 
   for (const item of entries.slice(lastUserIdx)) {
     const msg = item.message as Record<string, unknown> | undefined;
     const content = msg?.content;
-    if (item.type === "assistant" && Array.isArray(content)) {
-      const textParts: string[] = [];
-      let hadToolUse = false;
-      for (const block of content) {
-        const b = block as Record<string, unknown>;
-        if (b?.type === "tool_use") {
-          hadToolUse = true;
-          summary.turnToolCalls += 1;
-          recordToolName(summary, String(b.name ?? ""));
-        } else if (b?.type === "text" && typeof b.text === "string" && b.text.trim()) {
-          textParts.push(b.text);
-        }
+    if (item.type === "assistant") {
+      if (typeof msg?.model === "string" && msg.model.trim()) {
+        summary.lastModel = msg.model.trim();
       }
-      if (!hadToolUse && textParts.length > 0) {
-        summary.lastReply = textParts.join("\n");
+      if (Array.isArray(content)) {
+        const textParts: string[] = [];
+        let hadToolUse = false;
+        for (const block of content) {
+          const b = block as Record<string, unknown>;
+          if (b?.type === "tool_use") {
+            hadToolUse = true;
+            summary.turnToolCalls += 1;
+            recordToolName(summary, String(b.name ?? ""));
+          } else if (b?.type === "text" && typeof b.text === "string" && b.text.trim()) {
+            textParts.push(b.text);
+          }
+        }
+        if (hadToolUse) {
+          // Real Claude Code JSONL splits ['text'] and ['tool_use'] across lines;
+          // a subsequent tool_use invalidates earlier narration as a stop reply.
+          transcriptLastReply = "";
+        } else if (textParts.length > 0) {
+          transcriptLastReply = textParts.join("\n");
+        }
       }
     } else if (item.type === "user" && Array.isArray(content)) {
       for (const block of content) {
         const b = block as Record<string, unknown>;
         if (b?.type === "tool_result") {
+          transcriptLastReply = "";
           if (b.is_error === true) {
             summary.lastExitCode = 1;
             summary.lastErrorSig = sha256Prefix(JSON.stringify(b.content ?? ""), 12);
@@ -216,6 +236,9 @@ export function parseClaudeTranscriptText(
       }
     }
   }
+
+  // Authoritative stdin `last_assistant_message` always wins when non-empty.
+  summary.lastReply = authoritativeReply.trim() ? authoritativeReply : transcriptLastReply;
   return { lastUserInput, summary };
 }
 
@@ -262,6 +285,7 @@ export async function evaluateStopHookInput(
     return { decision: "allow" };
   }
   const rawTranscript = input.transcriptPath ? await readTailUtf8(input.transcriptPath) : "";
+  const summary = parseTranscriptText(rawTranscript);
   const stateDir = input.artifactDirectoryPath?.trim()
     ? join(input.artifactDirectoryPath.trim(), "scratch")
     : undefined;
@@ -270,10 +294,11 @@ export async function evaluateStopHookInput(
     sessionId: input.conversationId ?? "",
     stateDir,
     executionNum: typeof input.executionNum === "number" ? input.executionNum : 0,
+    turnNonce: `agy-step:${summary.lastUserStepIndex}`,
     lastUserInput: input.lastUserInput ?? "",
     modelName: input.modelName,
     nativeClaudeFastAllow: false,
-    summary: parseTranscriptText(rawTranscript),
+    summary,
     env: opts?.env,
     judgeFn: opts?.judgeFn,
   });
@@ -293,21 +318,27 @@ export async function evaluateClaudeStopHookInput(
     ) => Promise<{ shouldContinue: boolean; reason: string } | null>;
   },
 ): Promise<ClaudeStopHookOutput> {
+  const env = opts?.env ?? process.env;
   const rawTranscript = input.transcript_path ? await readTailUtf8(input.transcript_path) : "";
   const { lastUserInput, summary } = parseClaudeTranscriptText(
     rawTranscript,
     input.last_assistant_message ?? "",
   );
-  const turnSeed = input.prompt_id?.trim() ? `${input.prompt_id}:${lastUserInput}` : lastUserInput;
+  const turnNonce = input.prompt_id?.trim()
+    ? input.prompt_id.trim()
+    : `cc-user:${summary.lastUserStepIndex}`;
+  const resolvedModel =
+    input.model?.trim() || summary.lastModel || env.ANTHROPIC_MODEL?.trim() || "";
   const decision = await evaluateStopGuard({
     disableEnvKey: "TAKO_CLAUDE_STOP_GUARD",
     sessionId: `cc:${input.session_id ?? ""}`,
     stateDir: opts?.stateDir,
-    lastUserInput: turnSeed,
-    modelName: input.model,
+    turnNonce,
+    lastUserInput,
+    modelName: resolvedModel,
     nativeClaudeFastAllow: true,
     summary,
-    env: opts?.env,
+    env,
     judgeFn: opts?.judgeFn,
   });
   return decision.shouldContinue && decision.reason

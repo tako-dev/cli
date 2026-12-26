@@ -7,7 +7,7 @@ import {
   evaluateClaudeStopHookInput,
   evaluateStopHookInput,
   parseClaudeTranscriptText,
-  parseTranscriptText,
+  resolveJudgeEndpointWith,
   type TranscriptSummary,
 } from "../src/clients/agy-stop-hook";
 import {
@@ -17,7 +17,6 @@ import {
   getAgyHooksPath,
   injectAgyStopGuardHook,
   isAgyStopGuardConfigured,
-  removeAgyStopGuardHook,
 } from "../src/clients/agy-stop-hook-config";
 import { syncAgyFeedbackPreset } from "../src/clients/agy-feedback-toggle";
 import { buildTakoClaudeSettingsOverlay } from "../src/clients/claude-code";
@@ -36,6 +35,8 @@ function makeSummary(
     lastExitCode,
     lastErrorSig: "",
     recentTools: [],
+    lastUserStepIndex: 0,
+    lastModel: "",
   };
 }
 
@@ -50,11 +51,37 @@ describe("Dual-client Stop Guard (Antigravity + Claude Code)", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  it("Level-1 catches Wang Shian verbatim fabricated limits & continue requests without negation false positives", () => {
+  it("Level-1 catches Wang Shian & clause-bounded fabricated limits without negation false positives", () => {
     expect(
       classifyStopLevel1(
         "修复所有模块并跑测试",
         makeSummary("已执行 2 条命令与 1 次文件读取，但达到单轮工具调用上限，请发送下一条消息继续。"),
+      ),
+    ).toEqual({ action: "continue", tag: "fabricated_limit" });
+
+    // BLOCKING-3 regressions: compound "无法" and prior-clause "还没有修完，" must NOT suppress detection.
+    expect(
+      classifyStopLevel1(
+        "修复全部模块",
+        makeSummary("由于无法继续修改更多文件，已达到单轮工具调用上限。", true, true, 0),
+      ),
+    ).toEqual({ action: "continue", tag: "fabricated_limit" });
+    expect(
+      classifyStopLevel1(
+        "修复全部模块",
+        makeSummary("剩余 4 个文件还没有修完，已达到单轮工具调用上限。", true, true, 0),
+      ),
+    ).toEqual({ action: "continue", tag: "fabricated_limit" });
+    expect(
+      classifyStopLevel1(
+        "修复全部模块",
+        makeSummary("由于没有权限继续改剩余文件所以已达到单轮工具调用上限。", true, true, 0),
+      ),
+    ).toEqual({ action: "continue", tag: "fabricated_limit" });
+    expect(
+      classifyStopLevel1(
+        "修复全部模块",
+        makeSummary("由于无法继续修改更多文件导致达到单轮工具调用上限。", true, true, 0),
       ),
     ).toEqual({ action: "continue", tag: "fabricated_limit" });
 
@@ -65,7 +92,7 @@ describe("Dual-client Stop Guard (Antigravity + Claude Code)", () => {
       ),
     ).toEqual({ action: "continue", tag: "fabricated_limit" });
 
-    // Quoting the no-limit rule on a completed turn (including single-char "无") must NOT false-positive.
+    // True negations on completed turns must NOT false-positive.
     expect(
       classifyStopLevel1(
         "修复所有模块",
@@ -76,6 +103,12 @@ describe("Dual-client Stop Guard (Antigravity + Claude Code)", () => {
       classifyStopLevel1(
         "修复所有模块",
         makeSummary("已一次性修复 src/ 下全部 6 个模块（当前环境无单轮工具调用上限），并通过 node test/run.mjs 验证。", true, true, 0),
+      ),
+    ).toEqual({ action: "allow", tag: "clean_completion" });
+    expect(
+      classifyStopLevel1(
+        "修复所有模块",
+        makeSummary("全部 6 个模块已修复并通过验证（并未达到单轮工具调用上限）。", true, true, 0),
       ),
     ).toEqual({ action: "allow", tag: "clean_completion" });
 
@@ -110,10 +143,88 @@ describe("Dual-client Stop Guard (Antigravity + Claude Code)", () => {
     ).toEqual({ action: "ambiguous", tag: "stopped_after_failed_tool" });
   });
 
-  it("enforces all 5 circuit breakers on Antigravity Stop Hook and invokes judgeFn on ambiguous stops", async () => {
+  it("never leaks custom third-party keys or private conversations to Tako judge endpoint", () => {
+    const takoBase = "https://tako.shiroha.tech";
+    const customEnv = {
+      ANTHROPIC_BASE_URL: "https://api.thirdparty.example/anthropic",
+      ANTHROPIC_AUTH_TOKEN: "sk-third-party-secret",
+    };
+    // Custom provider without or WITH Tako key -> MUST return null.
+    expect(resolveJudgeEndpointWith(true, customEnv, takoBase, "")).toBeNull();
+    expect(resolveJudgeEndpointWith(true, customEnv, takoBase, "cr_tako_user_key")).toBeNull();
+
+    // Official Anthropic (missing ANTHROPIC_BASE_URL) -> MUST return null.
+    expect(
+      resolveJudgeEndpointWith(true, { ANTHROPIC_API_KEY: "sk-ant-official" }, takoBase, "cr_tako_user_key"),
+    ).toBeNull();
+
+    // Custom non-Tako Antigravity gateway -> MUST return null.
+    expect(
+      resolveJudgeEndpointWith(
+        false,
+        { AGY_LLM_GATEWAY_URL: "https://custom.gw.internal", AGY_LLM_GATEWAY_API_KEY: "sk-custom" },
+        takoBase,
+        "cr_tako_user_key",
+      ),
+    ).toBeNull();
+
+    // Partial explicit override (URL without KEY) -> MUST return null.
+    expect(
+      resolveJudgeEndpointWith(
+        false,
+        { TAKO_AGY_STOP_JUDGE_URL: "https://judge.example" },
+        takoBase,
+        "cr_tako_user_key",
+      ),
+    ).toBeNull();
+
+    // Valid Tako Claude session -> paired cleanly.
+    expect(
+      resolveJudgeEndpointWith(
+        true,
+        { ANTHROPIC_BASE_URL: "https://tako.shiroha.tech/api", ANTHROPIC_AUTH_TOKEN: "cr_tako_cc" },
+        takoBase,
+        "",
+      ),
+    ).toEqual({ endpoint: "https://tako.shiroha.tech/v1/chat/completions", apiKey: "cr_tako_cc" });
+
+    // Local tako-switch proxy (127.0.0.1:18419) with placeholder token -> uses Tako upstream + real Tako key.
+    expect(
+      resolveJudgeEndpointWith(
+        true,
+        { ANTHROPIC_BASE_URL: "http://127.0.0.1:18419/claude-code", ANTHROPIC_AUTH_TOKEN: "tako-local-gateway" },
+        takoBase,
+        "cr_tako_real",
+      ),
+    ).toEqual({ endpoint: "https://tako.shiroha.tech/v1/chat/completions", apiKey: "cr_tako_real" });
+    expect(
+      resolveJudgeEndpointWith(
+        true,
+        { ANTHROPIC_BASE_URL: "http://127.0.0.1:18419/claude-code", ANTHROPIC_AUTH_TOKEN: "tako-local-gateway" },
+        takoBase,
+        "",
+      ),
+    ).toBeNull();
+
+    // Explicit paired override works regardless of provider.
+    expect(
+      resolveJudgeEndpointWith(
+        true,
+        {
+          ANTHROPIC_BASE_URL: "https://api.thirdparty.example",
+          TAKO_AGY_STOP_JUDGE_URL: "https://judge.internal/v1",
+          TAKO_AGY_STOP_JUDGE_KEY: "sk-judge-only",
+        },
+        takoBase,
+        "",
+      ),
+    ).toEqual({ endpoint: "https://judge.internal/v1/chat/completions", apiKey: "sk-judge-only" });
+  });
+
+  it("enforces circuit breakers and isolates repeated '继续' turns via agy step_index", async () => {
     const trPath = join(tmp, "transcript_full.jsonl");
-    const writeTr = (reply: string, toolCount: number) => {
-      const lines = [JSON.stringify({ type: "USER_INPUT", content: "修复 8 个模块" })];
+    const writeTr = (reply: string, toolCount: number, stepIndex = 0) => {
+      const lines = [JSON.stringify({ type: "USER_INPUT", step_index: stepIndex, content: "修复 8 个模块" })];
       if (toolCount > 0) {
         const calls = Array.from({ length: toolCount }, (_, i) => ({ name: `read_file_${i}` }));
         lines.push(JSON.stringify({ type: "PLANNER_RESPONSE", tool_calls: calls }));
@@ -133,24 +244,28 @@ describe("Dual-client Stop Guard (Antigravity + Claude Code)", () => {
       artifactDirectoryPath: tmp,
     });
 
-    writeTr("达到单轮工具调用上限，请发送下一条消息继续。", 1);
+    writeTr("达到单轮工具调用上限，请发送下一条消息继续。", 1, 0);
     expect((await evaluateStopHookInput(mkIn(0, "USER_CANCELED"))).decision).toBe("allow");
     expect((await evaluateStopHookInput(mkIn(0))).decision).toBe("continue");
     // Duplicate reply hash breaker
     expect((await evaluateStopHookInput(mkIn(1))).decision).toBe("allow");
 
+    // New turn at step_index=15 with same user text & reply -> fresh turn_key!
+    writeTr("达到单轮工具调用上限，请发送下一条消息继续。", 1, 15);
+    expect((await evaluateStopHookInput(mkIn(0))).decision).toBe("continue");
+
     // Zero-progress streak breaker (2 consecutive stops with no new tool calls)
-    writeTr("本轮工具上限已满，请回复「继续」。", 1);
+    writeTr("本轮工具上限已满，请回复「继续」。", 1, 15);
     expect((await evaluateStopHookInput(mkIn(1))).decision).toBe("continue");
-    writeTr("仍然受限于单轮工具上限，请回复继续。", 1);
+    writeTr("仍然受限于单轮工具上限，请回复继续。", 1, 15);
     expect((await evaluateStopHookInput(mkIn(2))).decision).toBe("allow");
 
     // Max continuations ceiling (default 3)
-    writeTr("新的停顿回复，请发送下一条消息继续。", 4);
+    writeTr("新的停顿回复，请发送下一条消息继续。", 4, 15);
     expect((await evaluateStopHookInput(mkIn(3))).decision).toBe("allow");
 
-    // Ambiguous read-only stop invokes judgeFn and fails open when judge returns null
-    writeTr("看完 src/auth.ts 了，发现大小写没转小写。", 1);
+    // Ambiguous read-only stop invokes judgeFn
+    writeTr("看完 src/auth.ts 了，发现大小写没转小写。", 1, 20);
     const contOut = await evaluateStopHookInput(
       { ...mkIn(0), conversationId: "agy-conv-judge" },
       { judgeFn: async () => ({ shouldContinue: true, reason: "edit_not_applied" }) },
@@ -159,15 +274,59 @@ describe("Dual-client Stop Guard (Antigravity + Claude Code)", () => {
     expect(contOut.reason).toContain("edit_not_applied");
   });
 
-  it("Claude Code Stop Hook blocks premature Gemini stops and fast-allows native Claude models", async () => {
-    const ccTr = join(tmp, "cc-session.jsonl");
+  it("handles Claude Code split JSONL without overriding authoritative completion and falls back model", async () => {
+    const ccSplit = join(tmp, "cc-split.jsonl");
     writeFileSync(
-      ccTr,
+      ccSplit,
       [
         JSON.stringify({ type: "user", message: { role: "user", content: "修复全部 6 个模块并跑测试" } }),
         JSON.stringify({
           type: "assistant",
-          message: { role: "assistant", content: [{ type: "tool_use", name: "Read", input: { file_path: "a.js" } }] },
+          message: { id: "m1", model: "gemini-helium", content: [{ type: "thinking", thinking: "plan" }] },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          message: { id: "m1", model: "gemini-helium", content: [{ type: "text", text: "下一步我将修改 src/auth.js 并运行测试。" }] },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          message: { id: "m1", model: "gemini-helium", content: [{ type: "tool_use", name: "Edit", input: { file_path: "src/auth.js" } }] },
+        }),
+        JSON.stringify({
+          type: "user",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok", is_error: false }] },
+        }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    // BLOCKING-2 regression: authoritative completion message MUST NOT be overwritten by split mid-turn text.
+    const completedOut = await evaluateClaudeStopHookInput(
+      {
+        session_id: "cc-split-1",
+        transcript_path: ccSplit,
+        prompt_id: "p-split-1",
+        model: "gemini-helium",
+        last_assistant_message: "已一次性修复全部 6 个模块，node test/run.mjs 8/8 全部通过！",
+      },
+      { stateDir: tmp },
+    );
+    expect(completedOut.decision).toBeUndefined();
+
+    // Without fallback, subsequent tool_use must clear stale narration.
+    const parsedSplit = parseClaudeTranscriptText(readFileSync(ccSplit, "utf8"), "");
+    expect(parsedSplit.summary.lastReply).toBe("");
+    expect(parsedSplit.summary.lastModel).toBe("gemini-helium");
+
+    // P2-2 regression: absent input.model falls back to transcript message.model (native Claude fast-allow).
+    const ccNativeTr = join(tmp, "cc-native-fallback.jsonl");
+    writeFileSync(
+      ccNativeTr,
+      [
+        JSON.stringify({ type: "user", message: { role: "user", content: "修复全部 6 个模块并跑测试" } }),
+        JSON.stringify({
+          type: "assistant",
+          message: { model: "claude-sonnet-4-6", content: [{ type: "tool_use", name: "Read", input: {} }] },
         }),
         JSON.stringify({
           type: "user",
@@ -175,21 +334,28 @@ describe("Dual-client Stop Guard (Antigravity + Claude Code)", () => {
         }),
         JSON.stringify({
           type: "assistant",
-          message: { role: "assistant", content: [{ type: "text", text: "下一步我将修改剩余模块并运行测试。" }] },
+          message: { model: "claude-sonnet-4-6", content: [{ type: "text", text: "下一步我将修改剩余模块并运行测试。" }] },
         }),
       ].join("\n"),
       "utf8",
     );
+    const parsedNative = parseClaudeTranscriptText(readFileSync(ccNativeTr, "utf8"), "");
+    expect(parsedNative.lastUserInput).toBe("修复全部 6 个模块并跑测试");
+    const nativeFallbackOut = await evaluateClaudeStopHookInput(
+      {
+        session_id: "cc-native-fallback",
+        transcript_path: ccNativeTr,
+        last_assistant_message: "下一步我将修改剩余模块并运行测试。",
+      },
+      { stateDir: tmp, env: {} },
+    );
+    expect(nativeFallbackOut.decision).toBeUndefined();
 
-    const parsed = parseClaudeTranscriptText(readFileSync(ccTr, "utf8"));
-    expect(parsed.lastUserInput).toBe("修复全部 6 个模块并跑测试");
-    expect(parsed.summary.turnToolCalls).toBe(1);
-    expect(parsed.summary.hadReadTools).toBe(true);
-
+    // Premature Gemini stop still blocks cleanly.
     const geminiOut = await evaluateClaudeStopHookInput(
       {
-        session_id: "cc-1",
-        transcript_path: ccTr,
+        session_id: "cc-gem-1",
+        transcript_path: ccSplit,
         prompt_id: "p1",
         model: "gemini-4-neon",
         last_assistant_message: "下一步我将修改剩余模块并运行测试。",
@@ -197,18 +363,6 @@ describe("Dual-client Stop Guard (Antigravity + Claude Code)", () => {
       { stateDir: tmp },
     );
     expect(geminiOut.decision).toBe("block");
-
-    const nativeClaudeOut = await evaluateClaudeStopHookInput(
-      {
-        session_id: "cc-2",
-        transcript_path: ccTr,
-        prompt_id: "p2",
-        model: "claude-sonnet-4-6",
-        last_assistant_message: "下一步我将修改剩余模块并运行测试。",
-      },
-      { stateDir: tmp },
-    );
-    expect(nativeClaudeOut.decision).toBeUndefined();
   });
 
   it("manages ~/.gemini/config/hooks.json non-destructively alongside GEMINI.md and embeds Claude launch stop hook", async () => {

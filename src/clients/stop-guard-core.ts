@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { loadConfig, PROXY_BASE_URL } from "../config";
+import { callFastJudge, resolveJudgeEndpointWith } from "./stop-guard-judge";
+
+export { resolveJudgeEndpointWith };
 
 const DEFAULT_MAX_CONTINUATIONS = 3;
 const HARD_MAX_CONTINUATIONS = 5;
-const DEFAULT_JUDGE_MODEL = "deepseek-v4.1-flash";
-const DEFAULT_JUDGE_TIMEOUT_MS = 5000;
 const MAX_STORED_REPLY_HASHES = 16;
 
 export interface TranscriptSummary {
@@ -18,6 +18,8 @@ export interface TranscriptSummary {
   lastExitCode: number | null;
   lastErrorSig: string;
   recentTools: string[];
+  lastUserStepIndex: number;
+  lastModel: string;
 }
 
 export type Level1Verdict =
@@ -39,6 +41,7 @@ export interface GuardEvalOptions {
   sessionId: string;
   stateDir?: string;
   executionNum?: number;
+  turnNonce?: string;
   lastUserInput: string;
   modelName?: string;
   nativeClaudeFastAllow?: boolean;
@@ -70,12 +73,6 @@ export function maxContinuations(env: Record<string, string | undefined> = proce
   return Math.max(1, Math.min(HARD_MAX_CONTINUATIONS, parsed));
 }
 
-function judgeTimeoutMs(env: Record<string, string | undefined> = process.env): number {
-  const parsed = Number.parseInt(env.TAKO_AGY_STOP_JUDGE_TIMEOUT_MS ?? "", 10);
-  if (!Number.isFinite(parsed)) return DEFAULT_JUDGE_TIMEOUT_MS;
-  return Math.max(1000, Math.min(10_000, parsed));
-}
-
 export function sha256Prefix(input: string, len: number): string {
   return createHash("sha256").update(input, "utf8").digest("hex").slice(0, len);
 }
@@ -88,15 +85,23 @@ export function containsAny(haystack: string, needles: readonly string[]): boole
   return needles.some((n) => haystack.includes(n));
 }
 
-const NEGATION_TOKENS = [
+const CLAUSE_DELIMITER_RE = /[，。；！？：,.;!?:\r\n]/g;
+const WU_ALLOWED_NEXT_RE = /^[\sA-Za-z单本工步次轮任此所上调]/;
+
+const EXPLICIT_NEGATION_TOKENS = [
   "不存在",
   "没有",
   "无任何",
   "并无",
-  "无",
+  "毫无",
   "未设",
   "不设",
   "不受",
+  "并未",
+  "未达",
+  "未触发",
+  "未超出",
+  "不会",
   "并非",
   "不是",
   "取消",
@@ -114,9 +119,89 @@ const NEGATION_TOKENS = [
   "aren't ",
 ] as const;
 
+const ATTAINMENT_VERBS = [
+  "达到",
+  "已达",
+  "触发",
+  "超出",
+  "超过",
+  "触及",
+  "受限于",
+  "受限",
+  "reached",
+  "hit ",
+  "exceeded",
+] as const;
+
+const INTERVENING_CLAUSE_BREAKS = [
+  "所以",
+  "因此",
+  "导致",
+  "于是",
+  "然而",
+  "但是",
+  "但",
+  "却",
+  "而",
+  "修完",
+  "完成",
+  "继续",
+  "权限",
+  "修改",
+  "文件",
+  "so ",
+  "therefore",
+  "because",
+  "causing",
+] as const;
+
 function hasPrecedingNegation(haystack: string, idx: number): boolean {
-  const window = haystack.slice(Math.max(0, idx - 18), idx);
-  return containsAny(window, NEGATION_TOKENS);
+  const window = haystack.slice(Math.max(0, idx - 24), idx);
+  // Bound at latest clause delimiter so prior-clause negations ("还没有修完，")
+  // cannot suppress limit claims. Parentheses remain intact for "（当前环境无单轮工具调用上限）".
+  let clause = window;
+  let lastDelim = -1;
+  CLAUSE_DELIMITER_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = CLAUSE_DELIMITER_RE.exec(window)) !== null) {
+    lastDelim = match.index;
+  }
+  if (lastDelim >= 0) {
+    clause = window.slice(lastDelim + 1);
+  }
+
+  let latestNegEnd = -1;
+  for (const tok of EXPLICIT_NEGATION_TOKENS) {
+    const pos = clause.lastIndexOf(tok);
+    if (pos >= 0) {
+      const end = pos + tok.length;
+      if (end > latestNegEnd) latestNegEnd = end;
+    }
+  }
+  // Positive allowlist for concise "无单轮工具调用上限" / "（当前环境无单轮工具调用上限）":
+  // never matches compound words like "无法"/"无权"/"无奈"/"无论"/"无效"/"暂无".
+  let wuPos = clause.indexOf("无");
+  while (wuPos >= 0) {
+    const end = wuPos + 1;
+    const rest = clause.slice(end);
+    if (rest.length === 0 || WU_ALLOWED_NEXT_RE.test(rest)) {
+      if (end > latestNegEnd) latestNegEnd = end;
+    }
+    wuPos = clause.indexOf("无", end);
+  }
+  if (latestNegEnd < 0) return false;
+
+  const afterNeg = clause.slice(latestNegEnd);
+  for (const verb of ATTAINMENT_VERBS) {
+    const vpos = afterNeg.indexOf(verb);
+    if (vpos >= 0) {
+      const between = afterNeg.slice(0, vpos).trim();
+      if ([...between].length > 4 || containsAny(between, INTERVENING_CLAUSE_BREAKS)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function containsNonNegated(haystack: string, needles: readonly string[]): boolean {
@@ -347,93 +432,6 @@ async function saveState(path: string, state: GuardState): Promise<void> {
   }
 }
 
-async function resolveJudgeEndpoint(
-  env: Record<string, string | undefined>,
-): Promise<{ endpoint: string; apiKey: string } | null> {
-  let cfgKey = "";
-  try {
-    const cfg = await loadConfig();
-    cfgKey = (cfg.agyApiKey || cfg.apiKey || "").trim();
-  } catch {
-    // Ignore unreadable config.
-  }
-  const apiKey =
-    env.TAKO_AGY_STOP_JUDGE_KEY?.trim() ||
-    cfgKey ||
-    env.AGY_LLM_GATEWAY_API_KEY?.trim() ||
-    env.ANTHROPIC_AUTH_TOKEN?.trim() ||
-    env.ANTHROPIC_API_KEY?.trim() ||
-    "";
-  if (!apiKey) return null;
-
-  const rawBase =
-    env.TAKO_AGY_STOP_JUDGE_URL?.trim() ||
-    PROXY_BASE_URL ||
-    env.AGY_LLM_GATEWAY_URL?.trim() ||
-    env.ANTHROPIC_BASE_URL?.trim().replace(/\/api\/?$/, "") ||
-    "";
-  if (!rawBase) return null;
-
-  const base = rawBase.replace(/\/+$/, "");
-  const endpoint = base.endsWith("/v1/chat/completions")
-    ? base
-    : base.endsWith("/v1")
-      ? `${base}/chat/completions`
-      : `${base}/v1/chat/completions`;
-  return { endpoint, apiKey };
-}
-
-async function callFastJudge(
-  userGoal: string,
-  summary: TranscriptSummary,
-  env: Record<string, string | undefined>,
-): Promise<{ shouldContinue: boolean; reason: string } | null> {
-  if (envIsDisabled("TAKO_AGY_STOP_JUDGE", env)) return null;
-  const resolved = await resolveJudgeEndpoint(env);
-  if (!resolved) return null;
-
-  const model = env.TAKO_AGY_STOP_JUDGE_MODEL?.trim() || DEFAULT_JUDGE_MODEL;
-  const prompt =
-    "You are a strict Stop-Hook completion judge for a coding CLI agent.\n" +
-    'Return ONLY compact JSON: {"should_continue": boolean, "reason": "brief"}\n' +
-    "Rules:\n" +
-    "- false if the task is completed & verified, OR user only asked for explanation/read-only analysis, " +
-    "OR assistant is genuinely blocked (missing credentials/destructive confirmation/requirement contradiction).\n" +
-    "- true ONLY if clear authorized code edits, bug fixes, or test runs remain unfinished.\n\n" +
-    `User input:\n${userGoal.slice(0, 1000)}\n\n` +
-    `Tools run this turn: ${summary.recentTools.slice(-12).join(", ")} (count=${summary.turnToolCalls}, last_exit_code=${summary.lastExitCode})\n\n` +
-    `Assistant final message:\n${summary.lastReply.slice(0, 1400)}`;
-
-  try {
-    const resp = await fetch(resolved.endpoint, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${resolved.apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: prompt }],
-        max_tokens: 96,
-        temperature: 0,
-        stream: false,
-      }),
-      signal: AbortSignal.timeout(judgeTimeoutMs(env)),
-    });
-    if (!resp.ok) return null;
-    const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    const content = data?.choices?.[0]?.message?.content ?? "";
-    const start = content.indexOf("{");
-    const end = content.lastIndexOf("}");
-    if (start < 0 || end < start) return null;
-    const parsed = JSON.parse(content.slice(start, end + 1)) as { should_continue?: unknown; reason?: unknown };
-    if (typeof parsed.should_continue !== "boolean") return null;
-    return {
-      shouldContinue: parsed.should_continue,
-      reason: typeof parsed.reason === "string" && parsed.reason.trim() ? parsed.reason.trim() : "unfinished_work",
-    };
-  } catch {
-    return null;
-  }
-}
-
 export function continuationReason(tag: string): string {
   return `检测到提前中断（${tag}）。本环境不存在任何单轮工具调用上限或步数限制，无需等待用户回复「继续」。请立即调用工具完成所有授权范围内的剩余修改与命令验证，仅在全部验证通过或遇到真实阻塞（高危不可逆/缺少凭据/需求矛盾）时再结束本轮。`;
 }
@@ -455,7 +453,10 @@ export async function evaluateStopGuard(opts: GuardEvalOptions): Promise<GuardDe
 
   const sp = stateFilePath(opts.stateDir, opts.sessionId);
   let state = await loadState(sp);
-  const turnKey = sha256Prefix(opts.lastUserInput, 12);
+  const turnSeed = opts.turnNonce?.trim()
+    ? `${opts.turnNonce.trim()}:${opts.lastUserInput}`
+    : opts.lastUserInput;
+  const turnKey = sha256Prefix(turnSeed, 12);
   if (state.turnKey !== turnKey) {
     state = { turnKey, replyHashes: [], lastToolCount: -1, zeroProgress: 0, lastErrSig: "", sameErrStreak: 0 };
   }
@@ -514,9 +515,10 @@ export async function evaluateStopGuard(opts: GuardEvalOptions): Promise<GuardDe
   } else if (verdict.action === "allow") {
     decision = { shouldContinue: false, tag: verdict.tag };
   } else {
+    const isClaudeHook = opts.disableEnvKey === "TAKO_CLAUDE_STOP_GUARD";
     const judgeResult = opts.judgeFn
       ? await opts.judgeFn(opts.lastUserInput, opts.summary)
-      : await callFastJudge(opts.lastUserInput, opts.summary, env);
+      : await callFastJudge(isClaudeHook, opts.lastUserInput, opts.summary, env);
     if (judgeResult?.shouldContinue) {
       const fullTag = `${verdict.tag}: ${judgeResult.reason}`;
       decision = { shouldContinue: true, tag: fullTag, reason: continuationReason(fullTag) };
