@@ -12,6 +12,7 @@ import {
 } from "../src/clients/agy-stop-hook";
 import {
   AGY_STOP_GUARD_HOOK_KEY,
+  buildAgyStopHookCommand,
   buildClaudeStopHookCommand,
   getAgyHooksPath,
   injectAgyStopGuardHook,
@@ -221,7 +222,12 @@ describe("Dual-client Stop Guard (Antigravity + Claude Code)", () => {
       "utf8",
     );
 
-    await injectAgyStopGuardHook({ geminiDir, backupDir, exePath: "/usr/local/bin/tako" });
+    await injectAgyStopGuardHook({
+      geminiDir,
+      backupDir,
+      exePath: "/usr/local/bin/tako",
+      platform: "darwin",
+    });
     expect(await isAgyStopGuardConfigured({ geminiDir, backupDir })).toBe(true);
     const afterInject = JSON.parse(readFileSync(hooksPath, "utf8"));
     expect(afterInject["user-lint"]).toBeDefined();
@@ -235,6 +241,18 @@ describe("Dual-client Stop Guard (Antigravity + Claude Code)", () => {
 
     const ccCmd = buildClaudeStopHookCommand({ exePath: "/usr/local/bin/tako", platform: "darwin" });
     expect(ccCmd).toBe("'/usr/local/bin/tako' claude stop-hook");
+    expect(
+      buildAgyStopHookCommand({
+        exePath: "C:\\Users\\First Last\\.tako\\bin\\tako.cmd",
+        platform: "win32",
+      }),
+    ).toBe("C:\\Users\\First^ Last\\.tako\\bin\\tako.cmd agy stop-hook");
+    expect(
+      buildClaudeStopHookCommand({
+        exePath: "C:\\Users\\First Last\\.tako\\bin\\tako.cmd",
+        platform: "win32",
+      }),
+    ).toBe("C:\\Users\\First^ Last\\.tako\\bin\\tako.cmd claude stop-hook");
     const overlay = buildTakoClaudeSettingsOverlay({ ANTHROPIC_API_KEY: "k" }, undefined, ccCmd);
     expect((overlay.hooks as any).Stop[0].hooks[0].command).toBe(ccCmd);
   });
