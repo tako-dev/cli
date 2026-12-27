@@ -87,6 +87,7 @@ export function printSeatHelp(): void {
   tako agy seat release [--lease-token <ya29.tako-seat...>] [--json]
   tako agy seat inspect-personal [--json]
   tako agy seat restore-personal [--forget-lease] [--claim-untraced] [--json]
+  tako agy seat shim [status|install|restore] [--bin <PATH>] [--json]
 
 选项:
   --gateway <URL>      覆盖席位网关地址（默认 https://seat.shiroha.tech）

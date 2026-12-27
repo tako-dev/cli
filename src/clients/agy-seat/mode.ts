@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CONFIG_PATH } from "../../config";
 import type { OptionRow } from "../../ui/shared/types";
 import {
@@ -10,6 +10,7 @@ import {
   type MySeatSummary,
   type PoolSummary,
 } from "./gateway-client";
+import { syncAgySeatShimForMode, type AgyShimResult } from "./shim";
 
 export const SEAT_PURCHASE_URL = "https://tako.shiroha.tech/seats";
 
@@ -217,8 +218,21 @@ export function formatAgySeatSummary(
   };
 }
 
+export function maybeSyncAgySeatShim(mode: AgySeatMode): AgyShimResult | null {
+  if (process.env.TAKO_DISABLE_AGY_SHIM === "1" || process.env.NODE_ENV === "test") {
+    return null;
+  }
+  try {
+    return syncAgySeatShimForMode(mode);
+  } catch {
+    return null;
+  }
+}
+
 export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeState {
   const [rawMode, setRawMode] = useState<AgySeatMode>(() => getSavedAgySeatMode(CONFIG_PATH, true));
+  const rawModeRef = useRef<AgySeatMode>(rawMode);
+  rawModeRef.current = rawMode;
   const [loaded, setLoaded] = useState(false);
   const [mySummary, setMySummary] = useState<MySeatSummary | null>(null);
   const [poolSummary, setPoolSummary] = useState<PoolSummary | null>(null);
@@ -256,22 +270,31 @@ export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeS
   const setMode = useCallback(
     (next: AgySeatMode) => {
       const safe = normalizeAgySeatMode(next, seatAllowed);
+      rawModeRef.current = safe;
       setRawMode(safe);
       persistAgySeatMode(safe);
-      setNotice(null);
+      const shimRes = maybeSyncAgySeatShim(safe);
+      if (shimRes && (shimRes.status === "overwritten_externally" || shimRes.status === "missing_backup" || shimRes.status === "error")) {
+        setNotice(shimRes.message);
+      } else {
+        setNotice(null);
+      }
     },
     [seatAllowed],
   );
 
   const toggleMode = useCallback((): AgySeatMode => {
-    let nextMode: AgySeatMode = "proxy";
-    setRawMode((prev) => {
-      const cur = normalizeAgySeatMode(prev, seatAllowed);
-      nextMode = nextAgySeatMode(cur, seatAllowed);
-      persistAgySeatMode(nextMode);
-      return nextMode;
-    });
-    setNotice(null);
+    const cur = normalizeAgySeatMode(rawModeRef.current, seatAllowed);
+    const nextMode = nextAgySeatMode(cur, seatAllowed);
+    rawModeRef.current = nextMode;
+    setRawMode(nextMode);
+    persistAgySeatMode(nextMode);
+    const shimRes = maybeSyncAgySeatShim(nextMode);
+    if (shimRes && (shimRes.status === "overwritten_externally" || shimRes.status === "missing_backup" || shimRes.status === "error")) {
+      setNotice(shimRes.message);
+    } else {
+      setNotice(null);
+    }
     return nextMode;
   }, [seatAllowed]);
 

@@ -38,6 +38,7 @@ import {
 } from "./cli-args";
 import { runSeatSession, type RunSeatSessionOptions } from "./runner";
 import { runSharedBridgeDaemon, stopIdleSharedBridgeOrDescribeActive } from "./shared-bridge";
+import { inspectAgySeatShim, installAgySeatShim, restoreAgySeatShim } from "./shim";
 
 export { findDesktopAntigravityBinary, formatSeatError, type SeatClientKind } from "./cli-args";
 
@@ -52,6 +53,7 @@ const KNOWN_SUBCOMMANDS = new Set([
   "release",
   "inspect-personal",
   "restore-personal",
+  "shim",
   "help",
   "-h",
   "--help",
@@ -104,6 +106,51 @@ export async function runAgySeatCommand(
   if (sub === "help" || flags.help) {
     printSeatHelp();
     return 0;
+  }
+
+  if (sub === "shim") {
+    const action = (flags.positional[0] ?? "status").trim().toLowerCase();
+    const shimOpts = flags.binPath ? { targetPath: flags.binPath } : {};
+    if (action === "status" || action === "inspect") {
+      const info = inspectAgySeatShim(shimOpts);
+      if (flags.json) {
+        console.log(JSON.stringify({ ok: true, ...info }));
+      } else {
+        console.log(`目标 agy: ${info.targetPath ?? "未找到"}`);
+        console.log(`Shim 状态: ${info.isShim ? "已接管（云端坐席）" : "未接管（原始文件）"}`);
+        console.log(`原始备份: ${info.backupExists && info.backupPath ? info.backupPath : "无"}`);
+        if (info.metadata?.originalType === "symlink" && info.metadata.originalSymlinkTarget) {
+          console.log(`原软链目标: ${info.metadata.originalSymlinkTarget}`);
+        }
+      }
+      return 0;
+    }
+    if (action === "install" || action === "enable") {
+      const res = installAgySeatShim(shimOpts);
+      if (flags.json) {
+        console.log(JSON.stringify(res));
+      } else if (res.ok) {
+        console.log(`✓ ${res.message}`);
+      } else {
+        console.error(`✗ ${res.message}`);
+      }
+      return res.ok ? 0 : 1;
+    }
+    if (action === "restore" || action === "disable") {
+      const res = restoreAgySeatShim(shimOpts);
+      if (flags.json) {
+        console.log(JSON.stringify(res));
+      } else if (res.ok) {
+        console.log(`✓ ${res.message}`);
+      } else {
+        console.error(`✗ ${res.message}`);
+      }
+      return res.ok ? 0 : 1;
+    }
+    return outputError(
+      flags.json,
+      new Error(`未知 shim 子命令: ${action}（支持 status | install | restore）`),
+    );
   }
 
   if (sub === "inspect-personal") {
