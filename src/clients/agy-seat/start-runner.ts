@@ -18,6 +18,7 @@ import {
   updateSharedBridgeChildPid,
   type AttachedSharedBridgeHandle,
 } from "./shared-bridge";
+import { resolveRealAgyBinary } from "./shim";
 
 export interface RunSeatSessionOptions {
   interactiveLauncher?: boolean;
@@ -72,6 +73,7 @@ export async function runStartWithSharedBridge(
       await waitForSeatErrorAck({ json: flags.json, context: pauseCtx });
       return 1;
     }
+    binPath = resolveRealAgyBinary(binPath);
     const preview = buildSeatCliLaunchArgs(binPath, flags);
     if (preview.shouldInjectSettings) {
       try {
@@ -108,6 +110,7 @@ export async function runStartWithSharedBridge(
       bridge.ca_cert_path,
       bridge.ca_bundle_path,
     );
+    childEnv.TAKO_AGY_SHIM_BYPASS = "1";
 
     const hasTty = Boolean(process.stdin.isTTY || process.stdout.isTTY);
     if (opts?.interactiveLauncher && clientKind === "cli" && process.stdout.isTTY) {

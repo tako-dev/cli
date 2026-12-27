@@ -10,6 +10,7 @@ import {
   type MySeatSummary,
   type PoolSummary,
 } from "./gateway-client";
+import { syncAgySeatShimForMode, type AgyShimResult } from "./shim";
 
 export const SEAT_PURCHASE_URL = "https://tako.shiroha.tech/seats";
 
@@ -217,6 +218,17 @@ export function formatAgySeatSummary(
   };
 }
 
+export function maybeSyncAgySeatShim(mode: AgySeatMode): AgyShimResult | null {
+  if (process.env.TAKO_DISABLE_AGY_SHIM === "1" || process.env.NODE_ENV === "test") {
+    return null;
+  }
+  try {
+    return syncAgySeatShimForMode(mode);
+  } catch {
+    return null;
+  }
+}
+
 export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeState {
   const [rawMode, setRawMode] = useState<AgySeatMode>(() => getSavedAgySeatMode(CONFIG_PATH, true));
   const [loaded, setLoaded] = useState(false);
@@ -258,7 +270,12 @@ export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeS
       const safe = normalizeAgySeatMode(next, seatAllowed);
       setRawMode(safe);
       persistAgySeatMode(safe);
-      setNotice(null);
+      const shimRes = maybeSyncAgySeatShim(safe);
+      if (shimRes && (shimRes.status === "overwritten_externally" || shimRes.status === "missing_backup" || shimRes.status === "error")) {
+        setNotice(shimRes.message);
+      } else {
+        setNotice(null);
+      }
     },
     [seatAllowed],
   );
@@ -271,7 +288,12 @@ export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeS
       persistAgySeatMode(nextMode);
       return nextMode;
     });
-    setNotice(null);
+    const shimRes = maybeSyncAgySeatShim(nextMode);
+    if (shimRes && (shimRes.status === "overwritten_externally" || shimRes.status === "missing_backup" || shimRes.status === "error")) {
+      setNotice(shimRes.message);
+    } else {
+      setNotice(null);
+    }
     return nextMode;
   }, [seatAllowed]);
 

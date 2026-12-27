@@ -19,6 +19,7 @@ import {
 } from "../../../clients/agy-seat/gateway-client";
 import {
   formatAgySeatSummary,
+  maybeSyncAgySeatShim,
   nextAgySeatMode,
   resolveMySeatSummary,
   getSavedAgySeatMode,
@@ -222,8 +223,23 @@ export function SeatMenuView({
         const next = nextAgySeatMode(mode, true);
         setMode(next);
         persistAgySeatMode(next);
+        const shimRes = maybeSyncAgySeatShim(next);
+        const shimSuffix = shimRes
+          ? shimRes.ok && (shimRes.status === "installed" || shimRes.status === "updated")
+            ? zh
+              ? "（已接管本机 agy）"
+              : " (agy shim active)"
+            : shimRes.ok && shimRes.status === "restored"
+              ? zh
+                ? "（已无损还原 agy）"
+                : " (agy restored)"
+              : !shimRes.ok &&
+                  (shimRes.status === "overwritten_externally" || shimRes.status === "missing_backup")
+                ? ` · ${shimRes.message}`
+                : ""
+          : "";
         setNotice(
-          next === "cloud"
+          (next === "cloud"
             ? zh
               ? "已切换为云端坐席模式，下次在主界面启动 Antigravity 将自动领高额度席位"
               : "Switched to Cloud Seat mode"
@@ -233,7 +249,7 @@ export function SeatMenuView({
                 : "Switched to Local Google Direct mode"
               : zh
                 ? "已切换回 Tako 代理模式（走服务商按量计费网关）"
-                : "Switched to Tako Proxy mode",
+                : "Switched to Tako Proxy mode") + shimSuffix,
         );
         return;
       }
