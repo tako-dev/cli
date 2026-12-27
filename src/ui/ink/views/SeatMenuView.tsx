@@ -33,6 +33,7 @@ import {
   readSwitchProof,
 } from "../../../clients/agy-seat/session";
 import { restorePersonalOrClearPlaceholder } from "../../../clients/agy-seat/tokens";
+import { stopIdleSharedBridgeOrDescribeActive } from "../../../clients/agy-seat/shared-bridge";
 
 export interface SeatTuiLaunchAction {
   client: "cli";
@@ -291,6 +292,12 @@ export function SeatMenuView({
         setNotice(null);
         let lock: ReturnType<typeof acquireSeatLock> | null = null;
         try {
+          const bridgeState = await stopIdleSharedBridgeOrDescribeActive(creds.stateDir);
+          if (bridgeState.activeSessions > 0) {
+            throw new Error(
+              `当前本机仍有 ${bridgeState.activeSessions} 个 Antigravity 云端坐席窗口正在运行，请先关闭全部窗口后再归还坐席。`,
+            );
+          }
           lock = acquireSeatLock(creds.homeDir);
           const receipt = readSeatReceipt(creds.homeDir);
           const devFp = buildDeviceFingerprint(creds.homeDir);

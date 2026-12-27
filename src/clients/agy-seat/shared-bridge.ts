@@ -1,0 +1,351 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { resolve } from "node:path";
+import type { ResolvedSeatCredentials } from "./gateway-client";
+import {
+  ForeignSeatOwnerError,
+  isPidAlive,
+  PendingSeatReceiptError,
+  readSeatLockInfo,
+} from "./session";
+import { sha256Hex } from "./tokens";
+import type { ParsedFlags, SeatClientKind } from "./cli-args";
+import {
+  clearSharedBridgeRecord,
+  inspectSharedBridge,
+  readSharedBridgeRecord,
+  requestSharedBridgeControl,
+  resolveSeatDaemonCommand,
+  withSeatCoordLock,
+  type SharedBridgeAttachResponse,
+  type SharedBridgeDetachResponse,
+  type SharedBridgeRecord,
+} from "./shared-bridge-state";
+import {
+  bridgeSecretMatches,
+  DAEMON_CONFIG_ENV,
+  DAEMON_HANDSHAKE_TOKEN_ENV,
+  DAEMON_HANDSHAKE_URL_ENV,
+  DAEMON_TOKEN_ENV,
+  deserializeBridgeError,
+  readControlJsonBody,
+  type DaemonInitConfig,
+  type HandshakePayload,
+  type SerializedBridgeError,
+} from "./shared-bridge-protocol";
+
+export { runSharedBridgeDaemon } from "./shared-bridge-daemon";
+
+export interface AttachedSharedBridgeHandle {
+  sessionId: string;
+  reusedSharedBridge: boolean;
+  activeWindowCount: number;
+  bridge: SharedBridgeRecord;
+}
+
+async function spawnSharedBridgeDaemon(
+  creds: ResolvedSeatCredentials,
+  flags: ParsedFlags,
+  clientKind: SeatClientKind,
+  initialSessionId: string,
+): Promise<{ bridge: SharedBridgeRecord; activeWindowCount: number }> {
+  const handshakeToken = randomBytes(24).toString("hex");
+  let settleHandshake!: (payload: HandshakePayload) => void;
+  let rejectHandshake!: (err: Error) => void;
+  let settled = false;
+
+  const handshakePromise = new Promise<HandshakePayload>((res, rej) => {
+    settleHandshake = (p) => {
+      if (settled) return;
+      settled = true;
+      res(p);
+    };
+    rejectHandshake = (e) => {
+      if (settled) return;
+      settled = true;
+      rej(e);
+    };
+  });
+
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const hdr = Array.isArray(req.headers["x-tako-handshake-token"])
+        ? req.headers["x-tako-handshake-token"][0]
+        : req.headers["x-tako-handshake-token"];
+      if (!bridgeSecretMatches(hdr, handshakeToken)) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      const payload = await readControlJsonBody<HandshakePayload>(req);
+      res.writeHead(200);
+      res.end("ok");
+      settleHandshake(payload);
+    })().catch(() => {
+      res.writeHead(400);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resListen, rejListen) => {
+    server.once("error", rejListen);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", rejListen);
+      resListen();
+    });
+  });
+
+  const handshakePort = (server.address() as AddressInfo).port;
+  const cmd = resolveSeatDaemonCommand();
+  const initConfig: DaemonInitConfig = {
+    homeDir: creds.homeDir,
+    stateDir: creds.stateDir,
+    gatewayUrl: creds.gatewayUrl,
+    clientKind,
+    accountCode: flags.account?.trim() || undefined,
+    inviteCode: flags.invite?.trim() || undefined,
+    noAutoSwitch: flags.noAutoSwitch,
+    initialSessionId,
+    initialPid: process.pid,
+    restoreOnExit: flags.restoreOnExit,
+    releaseOnExit: flags.releaseOnExit,
+  };
+
+  const child = spawn(cmd[0]!, cmd.slice(1), {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      [DAEMON_CONFIG_ENV]: JSON.stringify(initConfig),
+      [DAEMON_TOKEN_ENV]: creds.token,
+      [DAEMON_HANDSHAKE_URL_ENV]: `http://127.0.0.1:${handshakePort}/ready`,
+      [DAEMON_HANDSHAKE_TOKEN_ENV]: handshakeToken,
+    },
+  });
+
+  let exitFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  const onChildError = (err: Error) => {
+    rejectHandshake(new Error(`启动本机坐席共享桥失败: ${err.message}`));
+  };
+  const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    // Allow an in-flight loopback error handshake to arrive first so exact gateway error codes are preserved.
+    exitFallbackTimer = setTimeout(() => {
+      rejectHandshake(
+        new Error(`本机坐席共享桥未能完成初始化即退出（code=${code ?? "null"}, signal=${signal ?? "null"}）。`),
+      );
+    }, 80);
+    exitFallbackTimer.unref?.();
+  };
+  child.once("error", onChildError);
+  child.once("exit", onChildExit);
+
+  const timer = setTimeout(() => {
+    rejectHandshake(new Error("等待本机坐席共享桥初始化超时（25s），请检查网络连接后重试。"));
+  }, 25_000);
+  timer.unref?.();
+
+  try {
+    const payload = await handshakePromise;
+    if (!payload.ok || !payload.bridge) {
+      throw deserializeBridgeError(payload.error);
+    }
+    child.unref();
+    return {
+      bridge: payload.bridge,
+      activeWindowCount: payload.active_window_count ?? 1,
+    };
+  } finally {
+    clearTimeout(timer);
+    if (exitFallbackTimer) clearTimeout(exitFallbackTimer);
+    child.off("error", onChildError);
+    child.off("exit", onChildExit);
+    server.close();
+  }
+}
+
+export async function attachOrStartSharedBridge(
+  creds: ResolvedSeatCredentials,
+  flags: ParsedFlags,
+  clientKind: SeatClientKind,
+): Promise<AttachedSharedBridgeHandle> {
+  const sessionId = randomUUID();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const outcome = await withSeatCoordLock(creds.homeDir, async () => {
+      const inspected = await inspectSharedBridge(creds.homeDir, creds);
+      if (inspected.status === "healthy" && inspected.record) {
+        const resp = await requestSharedBridgeControl<
+          SharedBridgeAttachResponse & { code?: string; error?: SerializedBridgeError | string }
+        >({
+          port: inspected.record.control_port,
+          secret: inspected.record.bridge_secret,
+          method: "POST",
+          path: "/attach",
+          body: {
+            session_id: sessionId,
+            pid: process.pid,
+            client_kind: clientKind,
+            account_code: flags.account?.trim() || undefined,
+            invite_code: flags.invite?.trim() || undefined,
+            restore_on_exit: flags.restoreOnExit,
+            release_on_exit: flags.releaseOnExit,
+          },
+          timeoutMs: 15_000,
+        });
+        if (resp.status === 410) {
+          return { retry: true as const, dyingPid: inspected.record.pid };
+        }
+        if (resp.status === 200 && resp.data?.ok && resp.data.bridge) {
+          return {
+            retry: false as const,
+            handle: {
+              sessionId,
+              reusedSharedBridge: true,
+              activeWindowCount: resp.data.active_window_count,
+              bridge: resp.data.bridge,
+            },
+          };
+        }
+        if (resp.data?.error && typeof resp.data.error === "object") {
+          throw deserializeBridgeError(resp.data.error);
+        }
+        throw new Error(
+          typeof resp.data?.error === "string"
+            ? resp.data.error
+            : `复用本机坐席共享桥失败 (HTTP ${resp.status})。`,
+        );
+      }
+
+      if (inspected.status === "mismatch") {
+        if (inspected.mismatchReason === "identity") {
+          throw new PendingSeatReceiptError(
+            "本机已有另一 Tako 账号的 Antigravity 云端坐席窗口正在运行，请先关闭原窗口并归还坐席后再切换账号。",
+          );
+        }
+        if (inspected.mismatchReason === "gateway") {
+          throw new Error("本机已有另一坐席网关地址的 Antigravity 窗口正在运行，请先关闭原窗口后再切换网关。");
+        }
+        throw new ForeignSeatOwnerError("当前本机已有另一坐席配置正在运行，请先关闭原配置窗口后再启动。");
+      }
+
+      if (inspected.status === "stale") {
+        clearSharedBridgeRecord(creds.stateDir, inspected.record?.instance_id);
+      }
+
+      // Check whether another TAKO_HOME or foreground `tako agy seat bridge` holds the live seat lock
+      const lockInfo = readSeatLockInfo(creds.homeDir);
+      if (lockInfo && lockInfo.alive) {
+        const expectedOwner = sha256Hex(resolve(creds.stateDir));
+        if (lockInfo.owner && lockInfo.owner !== expectedOwner) {
+          throw new ForeignSeatOwnerError(
+            "本机 Antigravity 坐席登录文件正被另一配置（TAKO_HOME）的活跃坐席进程占用，请先关闭原配置窗口后再试。",
+          );
+        }
+        throw new Error("本机 Antigravity 坐席登录文件正被另一前台坐席进程占用，请等待退出或先归还。");
+      }
+
+      const started = await spawnSharedBridgeDaemon(creds, flags, clientKind, sessionId);
+      return {
+        retry: false as const,
+        handle: {
+          sessionId,
+          reusedSharedBridge: false,
+          activeWindowCount: started.activeWindowCount,
+          bridge: started.bridge,
+        },
+      };
+    });
+
+    if (!outcome.retry) {
+      return outcome.handle;
+    }
+    const waitDeadline = Date.now() + 2_000;
+    while (Date.now() < waitDeadline && isPidAlive(outcome.dyingPid)) {
+      await new Promise<void>((r) => setTimeout(r, 50));
+    }
+  }
+
+  throw new Error("本机坐席共享桥正在关闭，请重新尝试启动窗口。");
+}
+
+export async function updateSharedBridgeChildPid(
+  handle: AttachedSharedBridgeHandle,
+  childPid: number | undefined,
+): Promise<void> {
+  if (!childPid || childPid <= 0) return;
+  try {
+    await requestSharedBridgeControl({
+      port: handle.bridge.control_port,
+      secret: handle.bridge.bridge_secret,
+      method: "POST",
+      path: "/update-child",
+      body: { session_id: handle.sessionId, child_pid: childPid },
+      timeoutMs: 1_500,
+    });
+  } catch {
+    // best-effort child pid hint
+  }
+}
+
+export async function detachSharedBridgeSession(
+  handle: AttachedSharedBridgeHandle,
+  opts?: { forceRestore?: boolean; forceRelease?: boolean },
+): Promise<SharedBridgeDetachResponse | null> {
+  try {
+    const resp = await requestSharedBridgeControl<SharedBridgeDetachResponse>({
+      port: handle.bridge.control_port,
+      secret: handle.bridge.bridge_secret,
+      method: "POST",
+      path: "/detach",
+      body: {
+        session_id: handle.sessionId,
+        force_restore: Boolean(opts?.forceRestore),
+        force_release: Boolean(opts?.forceRelease),
+      },
+      timeoutMs: 10_000,
+    });
+    return resp.status === 200 ? resp.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function stopIdleSharedBridgeOrDescribeActive(
+  stateDir: string,
+): Promise<{ activeSessions: number }> {
+  const rec = readSharedBridgeRecord(stateDir);
+  if (!rec) return { activeSessions: 0 };
+  if (!isPidAlive(rec.pid)) {
+    clearSharedBridgeRecord(stateDir, rec.instance_id);
+    return { activeSessions: 0 };
+  }
+  try {
+    const resp = await requestSharedBridgeControl<{
+      ok: boolean;
+      active_sessions: number;
+      shutting_down: boolean;
+    }>({
+      port: rec.control_port,
+      secret: rec.bridge_secret,
+      method: "POST",
+      path: "/shutdown",
+      timeoutMs: 3_000,
+    });
+    if (resp.status === 200 && resp.data) {
+      if (resp.data.shutting_down) {
+        const deadline = Date.now() + 2_000;
+        while (Date.now() < deadline && isPidAlive(rec.pid)) {
+          await new Promise<void>((r) => setTimeout(r, 40));
+        }
+        return { activeSessions: 0 };
+      }
+      return { activeSessions: resp.data.active_sessions };
+    }
+  } catch {
+    // fall through to normal lock handling
+  }
+  return { activeSessions: 0 };
+}

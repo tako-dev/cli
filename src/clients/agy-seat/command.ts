@@ -34,14 +34,17 @@ import {
   outputError,
   parseSeatArgs,
   printSeatHelp,
+  waitForSeatErrorAck,
 } from "./cli-args";
-import { runSeatSession } from "./runner";
+import { runSeatSession, type RunSeatSessionOptions } from "./runner";
+import { runSharedBridgeDaemon, stopIdleSharedBridgeOrDescribeActive } from "./shared-bridge";
 
 export { findDesktopAntigravityBinary, formatSeatError, type SeatClientKind } from "./cli-args";
 
 const KNOWN_SUBCOMMANDS = new Set([
   "start",
   "bridge",
+  "_bridge-daemon",
   "carpool",
   "hall",
   "switch",
@@ -70,7 +73,10 @@ export function formatRestorePersonalMessage(res: RestoreResult, forgotLease: bo
   return "未检测到个人备份或占位凭证，无需恢复。";
 }
 
-export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
+export async function runAgySeatCommand(
+  rawArgs: string[],
+  opts?: RunSeatSessionOptions,
+): Promise<number> {
   if (rawArgs.length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
     const { startSeatTui } = await import("../../ui/ink/views/SeatMenuView");
     const picked = await startSeatTui();
@@ -78,7 +84,7 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
     const nextArgs = ["start", picked.client];
     if (picked.accountCode) nextArgs.push("--account", picked.accountCode);
     if (picked.restoreOnExit) nextArgs.push("--restore-on-exit");
-    return runAgySeatCommand(nextArgs);
+    return runAgySeatCommand(nextArgs, opts);
   }
 
   const first = rawArgs[0]?.toLowerCase();
@@ -87,6 +93,10 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
   if (first && KNOWN_SUBCOMMANDS.has(first)) {
     sub = first === "-h" || first === "--help" ? "help" : first;
     rest = rawArgs.slice(1);
+  }
+
+  if (sub === "_bridge-daemon") {
+    return runSharedBridgeDaemon();
   }
 
   const flags = parseSeatArgs(rest);
@@ -115,6 +125,12 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
     const { homeDir, stateDir } = resolveSeatStateDir();
     let lock: ReturnType<typeof acquireSeatLock> | null = null;
     try {
+      const bridgeState = await stopIdleSharedBridgeOrDescribeActive(stateDir);
+      if (bridgeState.activeSessions > 0) {
+        throw new Error(
+          `当前本机仍有 ${bridgeState.activeSessions} 个 Antigravity 云端坐席窗口正在运行，请先关闭全部窗口后再恢复个人登录态。`,
+        );
+      }
       lock = acquireSeatLock(homeDir);
       const receipt = readSeatReceipt(homeDir);
       const owner = sha256Hex(resolve(stateDir));
@@ -199,7 +215,14 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
 
   if (!creds.token && !(sub === "release" && flags.leaseToken)) {
     const msg = "未找到 Tako 登录凭证：请先运行 `tako` 登录，或通过 TAKO_API_KEY / --token 指定。";
-    return outputError(flags.json, new Error(msg));
+    const code = outputError(flags.json, new Error(msg));
+    if (sub === "start") {
+      await waitForSeatErrorAck({
+        json: flags.json,
+        context: opts?.interactiveLauncher ? "launcher" : "standalone",
+      });
+    }
+    return code;
   }
 
   if (sub === "status") {
@@ -309,6 +332,12 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
 
     let lock: ReturnType<typeof acquireSeatLock> | null = null;
     try {
+      const bridgeState = await stopIdleSharedBridgeOrDescribeActive(creds.stateDir);
+      if (bridgeState.activeSessions > 0) {
+        throw new Error(
+          `当前本机仍有 ${bridgeState.activeSessions} 个 Antigravity 云端坐席窗口正在运行，请先关闭全部窗口后再归还坐席。`,
+        );
+      }
       lock = acquireSeatLock(creds.homeDir);
       const owner = sha256Hex(resolve(creds.stateDir));
       const gatewayHash = sha256Hex(creds.gatewayUrl);
@@ -394,5 +423,5 @@ export async function runAgySeatCommand(rawArgs: string[]): Promise<number> {
     }
   }
 
-  return runSeatSession(sub === "bridge" ? "bridge" : "start", flags, creds);
+  return runSeatSession(sub === "bridge" ? "bridge" : "start", flags, creds, opts);
 }

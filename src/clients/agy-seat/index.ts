@@ -67,17 +67,48 @@ export {
   buildSeatReceipt,
   classifyUpstreamStatus,
   clearSeatReceipt,
+  isPidAlive,
+  readSeatLockInfo,
   readSeatReceipt,
   readSwitchProof,
   seatLockPath,
   seatReceiptPath,
   validateSessionContinuity,
   writeSeatReceipt,
+  type SeatLockInfo,
   type SeatProcessLock,
   type SeatSessionReceipt,
   type UpstreamClassification,
   type UpstreamClassificationEvent,
 } from "./session";
+export {
+  clearSharedBridgeRecord,
+  inspectSharedBridge,
+  readSharedBridgeRecord,
+  resolveSeatDaemonCommand,
+  seatCoordLockPath,
+  sharedBridgeRecordPath,
+  withSeatCoordLock,
+  writeSharedBridgeRecord,
+  type SharedBridgeAttachResponse,
+  type SharedBridgeDetachResponse,
+  type SharedBridgeHealth,
+  type SharedBridgeInspection,
+  type SharedBridgeRecord,
+} from "./shared-bridge-state";
+export {
+  attachOrStartSharedBridge,
+  detachSharedBridgeSession,
+  runSharedBridgeDaemon,
+  stopIdleSharedBridgeOrDescribeActive,
+  updateSharedBridgeChildPid,
+  type AttachedSharedBridgeHandle,
+} from "./shared-bridge";
+export {
+  shouldPauseOnSeatError,
+  waitForSeatErrorAck,
+  type SeatErrorPauseOptions,
+} from "./cli-args";
 export {
   runAgySeatCommand,
   findDesktopAntigravityBinary,

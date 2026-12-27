@@ -63,7 +63,15 @@ export function seatLockPath(homeDir: string): string {
   return join(homeDir, ".gemini", ".tako-seat-gemini.lock");
 }
 
-function isPidAlive(pid: number): boolean {
+export interface SeatLockInfo {
+  pid: number;
+  alive: boolean;
+  mode?: string;
+  owner?: string;
+  instance_id?: string;
+}
+
+export function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -75,7 +83,37 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-export function acquireSeatLock(homeDir: string): SeatProcessLock {
+export function readSeatLockInfo(homeDir: string): SeatLockInfo | null {
+  const lockPath = seatLockPath(homeDir);
+  if (!existsSync(lockPath)) return null;
+  try {
+    const raw = readFileSync(lockPath, "utf8");
+    if (!raw.trim()) return null;
+    const parsed = JSON.parse(raw) as {
+      pid?: number;
+      mode?: string;
+      owner?: string;
+      instance_id?: string;
+    };
+    if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) {
+      return null;
+    }
+    return {
+      pid: parsed.pid,
+      alive: isPidAlive(parsed.pid),
+      mode: typeof parsed.mode === "string" ? parsed.mode : undefined,
+      owner: typeof parsed.owner === "string" ? parsed.owner : undefined,
+      instance_id: typeof parsed.instance_id === "string" ? parsed.instance_id : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function acquireSeatLock(
+  homeDir: string,
+  meta?: { mode?: string; owner?: string; instance_id?: string },
+): SeatProcessLock {
   const lockPath = seatLockPath(homeDir);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
 
@@ -83,9 +121,19 @@ export function acquireSeatLock(homeDir: string): SeatProcessLock {
     try {
       const fd = openSync(lockPath, "wx", 0o600);
       try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, created_at: new Date().toISOString() }) + "\n", {
-          encoding: "utf8",
-        });
+        writeFileSync(
+          fd,
+          JSON.stringify({
+            pid: process.pid,
+            created_at: new Date().toISOString(),
+            ...(meta?.mode ? { mode: meta.mode } : {}),
+            ...(meta?.owner ? { owner: meta.owner } : {}),
+            ...(meta?.instance_id ? { instance_id: meta.instance_id } : {}),
+          }) + "\n",
+          {
+            encoding: "utf8",
+          },
+        );
       } finally {
         closeSync(fd);
       }
@@ -112,6 +160,7 @@ export function acquireSeatLock(homeDir: string): SeatProcessLock {
       }
       // Check for stale lock from a dead process (or an abandoned 0-byte crash lock >30s old)
       let stale = false;
+      let existingMode = "";
       try {
         const raw = readFileSync(lockPath, "utf8");
         if (!raw.trim()) {
@@ -120,7 +169,8 @@ export function acquireSeatLock(homeDir: string): SeatProcessLock {
             stale = true;
           }
         } else {
-          const parsed = JSON.parse(raw) as { pid?: number };
+          const parsed = JSON.parse(raw) as { pid?: number; mode?: string };
+          if (typeof parsed.mode === "string") existingMode = parsed.mode;
           if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
             stale = true;
           }
@@ -135,6 +185,11 @@ export function acquireSeatLock(homeDir: string): SeatProcessLock {
           // ignore race
         }
         continue;
+      }
+      if (existingMode === "shared-bridge") {
+        throw new Error(
+          "本机仍有 Antigravity 云端坐席窗口正在运行，请先关闭全部坐席窗口后再归还或恢复个人登录态。",
+        );
       }
       throw new Error("本机 Antigravity 坐席登录文件正被另一坐席进程占用，请等待退出或先归还。");
     }

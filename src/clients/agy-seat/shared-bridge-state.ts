@@ -1,0 +1,362 @@
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import { dirname, join, resolve } from "node:path";
+import type { ResolvedSeatCredentials } from "./gateway-client";
+import { isPidAlive } from "./session";
+import { atomicWriteFile, readLivePlaceholderTokens, safeUnlink, sha256Hex } from "./storage";
+
+export interface SharedBridgeRecord {
+  version: 1;
+  instance_id: string;
+  pid: number;
+  owner: string;
+  gateway: string;
+  identity: string;
+  device_fingerprint: string;
+  proxy_url: string;
+  control_port: number;
+  bridge_secret: string;
+  ca_cert_path: string;
+  ca_bundle_path: string;
+  lease_id: number;
+  lease_token_hash: string;
+  account_code: string;
+  account_email: string;
+  slot_no: number;
+  max_seats?: number;
+  auto_switch: boolean;
+  remain_cny: number;
+  personal_backed_up: boolean;
+  desktop_prepared?: boolean;
+  started_at: string;
+}
+
+export interface SharedBridgeHealth {
+  ok: boolean;
+  ready: boolean;
+  shutting_down?: boolean;
+  instance_id: string;
+  pid: number;
+  owner: string;
+  gateway: string;
+  identity: string;
+  proxy_url: string;
+  control_port: number;
+  ca_cert_path: string;
+  ca_bundle_path: string;
+  lease_id: number;
+  lease_token_hash: string;
+  account_code: string;
+  account_email: string;
+  slot_no: number;
+  max_seats?: number;
+  auto_switch: boolean;
+  remain_cny: number;
+  personal_backed_up: boolean;
+  desktop_prepared?: boolean;
+  active_sessions: number;
+}
+
+export interface SharedBridgeAttachResponse {
+  ok: boolean;
+  session_id: string;
+  active_window_count: number;
+  bridge: SharedBridgeRecord;
+}
+
+export interface SharedBridgeDetachResponse {
+  ok: boolean;
+  remaining_sessions: number;
+  shutting_down: boolean;
+}
+
+export interface SharedBridgeInspection {
+  status: "none" | "stale" | "mismatch" | "healthy";
+  record?: SharedBridgeRecord;
+  health?: SharedBridgeHealth;
+  mismatchReason?: "owner" | "gateway" | "identity" | "placeholder_mismatch";
+}
+
+export function sharedBridgeRecordPath(stateDir: string): string {
+  return join(stateDir, "shared-bridge.json");
+}
+
+export function seatCoordLockPath(homeDir: string): string {
+  return join(homeDir, ".gemini", ".tako-seat-gemini-coord.lock");
+}
+
+export function readSharedBridgeRecord(stateDir: string): SharedBridgeRecord | null {
+  const path = sharedBridgeRecordPath(stateDir);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as SharedBridgeRecord;
+    if (
+      parsed &&
+      parsed.version === 1 &&
+      typeof parsed.instance_id === "string" &&
+      parsed.instance_id.length > 0 &&
+      typeof parsed.pid === "number" &&
+      parsed.pid > 0 &&
+      typeof parsed.control_port === "number" &&
+      parsed.control_port > 0 &&
+      typeof parsed.bridge_secret === "string" &&
+      parsed.bridge_secret.length > 0 &&
+      typeof parsed.proxy_url === "string" &&
+      parsed.proxy_url.startsWith("http://127.0.0.1:")
+    ) {
+      return parsed;
+    }
+  } catch {
+    // ignore corrupt record
+  }
+  return null;
+}
+
+export function writeSharedBridgeRecord(stateDir: string, rec: SharedBridgeRecord): void {
+  atomicWriteFile(sharedBridgeRecordPath(stateDir), JSON.stringify(rec, null, 2) + "\n", 0o600);
+}
+
+export function clearSharedBridgeRecord(stateDir: string, expectedInstanceId?: string): void {
+  const path = sharedBridgeRecordPath(stateDir);
+  if (expectedInstanceId) {
+    const cur = readSharedBridgeRecord(stateDir);
+    if (cur && cur.instance_id !== expectedInstanceId) {
+      return;
+    }
+  }
+  try {
+    safeUnlink(path);
+  } catch {
+    // ignore cleanup race
+  }
+}
+
+export async function withSeatCoordLock<T>(
+  homeDir: string,
+  fn: () => Promise<T>,
+  opts?: { timeoutMs?: number; pollMs?: number },
+): Promise<T> {
+  const lockPath = seatCoordLockPath(homeDir);
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const timeoutMs = opts?.timeoutMs ?? 20_000;
+  const pollMs = opts?.pollMs ?? 50;
+  const deadline = Date.now() + timeoutMs;
+  const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+
+  let acquired = false;
+  while (Date.now() <= deadline) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      try {
+        writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token: lockToken, created_at: new Date().toISOString() }) + "\n",
+          { encoding: "utf8" },
+        );
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        throw err;
+      }
+      let stale = false;
+      try {
+        const raw = readFileSync(lockPath, "utf8");
+        if (!raw.trim()) {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 5_000) stale = true;
+        } else {
+          const parsed = JSON.parse(raw) as { pid?: number; created_at?: string };
+          if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
+            stale = true;
+          } else {
+            const st = statSync(lockPath);
+            if (Date.now() - st.mtimeMs > 60_000) stale = true;
+          }
+        }
+      } catch {
+        // file may have been removed concurrently
+      }
+      if (stale) {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // ignore race
+        }
+        continue;
+      }
+      await new Promise<void>((r) => setTimeout(r, pollMs));
+    }
+  }
+
+  if (!acquired) {
+    throw new Error("等待本机 Antigravity 坐席共享桥协调锁超时，请稍后重试。");
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      const raw = readFileSync(lockPath, "utf8");
+      const parsed = JSON.parse(raw) as { pid?: number; token?: string };
+      if (parsed.pid === process.pid && parsed.token === lockToken) {
+        unlinkSync(lockPath);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function requestSharedBridgeControl<T = Record<string, unknown>>(opts: {
+  port: number;
+  secret: string;
+  method: "GET" | "POST";
+  path: string;
+  body?: unknown;
+  timeoutMs?: number;
+}): Promise<{ status: number; data: T | null; raw: string }> {
+  const payload = opts.body !== undefined ? Buffer.from(JSON.stringify(opts.body), "utf8") : null;
+  const headers: Record<string, string> = {
+    "X-Tako-Bridge-Secret": opts.secret,
+    Connection: "close",
+  };
+  if (payload) {
+    headers["Content-Type"] = "application/json";
+    headers["Content-Length"] = String(payload.length);
+  }
+  return await new Promise((resolveReq, rejectReq) => {
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: opts.port,
+        method: opts.method,
+        path: opts.path,
+        headers,
+        timeout: opts.timeoutMs ?? 4_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer | string) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          let parsed: T | null = null;
+          try {
+            parsed = raw ? (JSON.parse(raw) as T) : null;
+          } catch {
+            parsed = null;
+          }
+          resolveReq({ status: res.statusCode ?? 0, data: parsed, raw });
+        });
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("shared bridge control request timeout"));
+    });
+    req.on("error", rejectReq);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+export async function inspectSharedBridge(
+  homeDir: string,
+  creds: Pick<ResolvedSeatCredentials, "stateDir" | "gatewayUrl" | "token">,
+): Promise<SharedBridgeInspection> {
+  const rec = readSharedBridgeRecord(creds.stateDir);
+  if (!rec) return { status: "none" };
+  if (!isPidAlive(rec.pid)) {
+    return { status: "stale", record: rec };
+  }
+
+  let health: SharedBridgeHealth | null = null;
+  try {
+    const resp = await requestSharedBridgeControl<SharedBridgeHealth>({
+      port: rec.control_port,
+      secret: rec.bridge_secret,
+      method: "GET",
+      path: "/health",
+      timeoutMs: 1_500,
+    });
+    if (
+      resp.status === 200 &&
+      resp.data &&
+      resp.data.ok === true &&
+      resp.data.ready === true &&
+      !resp.data.shutting_down &&
+      resp.data.instance_id === rec.instance_id
+    ) {
+      health = resp.data;
+    }
+  } catch {
+    health = null;
+  }
+
+  if (!health) {
+    return { status: "stale", record: rec };
+  }
+
+  const expectedOwner = sha256Hex(resolve(creds.stateDir));
+  const expectedGateway = sha256Hex(creds.gatewayUrl.replace(/\/+$/, ""));
+  const expectedIdentity = creds.token ? sha256Hex(creds.token) : "";
+
+  if (health.owner !== expectedOwner) {
+    return { status: "mismatch", record: rec, health, mismatchReason: "owner" };
+  }
+  if (health.gateway !== expectedGateway) {
+    return { status: "mismatch", record: rec, health, mismatchReason: "gateway" };
+  }
+  if (!expectedIdentity || health.identity !== expectedIdentity) {
+    return { status: "mismatch", record: rec, health, mismatchReason: "identity" };
+  }
+
+  const live = readLivePlaceholderTokens(homeDir);
+  if (live.hasMismatch || live.hashes.length === 0 || live.hashes[0] !== health.lease_token_hash) {
+    return { status: "mismatch", record: rec, health, mismatchReason: "placeholder_mismatch" };
+  }
+
+  return { status: "healthy", record: rec, health };
+}
+
+export function resolveSeatDaemonCommand(
+  env: Record<string, string | undefined> = process.env,
+  argv: string[] = process.argv,
+  execPath: string = process.execPath,
+): string[] {
+  const explicitEntry = env.TAKO_SEAT_DAEMON_ENTRY?.trim();
+  if (explicitEntry) {
+    return [execPath, explicitEntry, "agy", "seat", "_bridge-daemon"];
+  }
+
+  const argv1 = argv[1]?.trim();
+  if (argv1 && existsSync(argv1) && !/\.test\.[cm]?[jt]sx?$/i.test(argv1)) {
+    return [execPath, argv1, "agy", "seat", "_bridge-daemon"];
+  }
+
+  // Fallback for direct module imports (e.g. unit tests) or bundled dist chunks.
+  const dir = import.meta.dir;
+  const candidates = [
+    resolve(dir, "../../index.ts"),
+    resolve(dir, "../index.js"),
+    resolve(dir, "index.js"),
+  ];
+  for (const cand of candidates) {
+    if (existsSync(cand)) {
+      return [execPath, cand, "agy", "seat", "_bridge-daemon"];
+    }
+  }
+
+  return [execPath, "agy", "seat", "_bridge-daemon"];
+}
