@@ -9,6 +9,7 @@ import {
   readlinkSync,
   readSync,
   renameSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -166,12 +167,15 @@ export function readAgyShimMetadata(metadataPath: string): AgyShimMetadata | nul
 }
 
 function isExecutableOnPath(filePath: string, platform: NodeJS.Platform): boolean {
-  const st = lstatSafe(filePath);
-  if (!st) return false;
-  if (platform === "win32") return st.isFile() || st.isSymbolicLink();
-  if (st.isSymbolicLink()) return true;
-  if (!st.isFile()) return false;
-  return (st.mode & 0o111) !== 0;
+  try {
+    // Follow symlinks so dangling links or links to non-executables never shadow valid binaries.
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    if (platform === "win32") return true;
+    return (st.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
 }
 
 export function locateAgyTargetPath(opts: AgyShimOptions = {}): string | null {

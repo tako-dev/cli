@@ -10,6 +10,7 @@ import { join } from "path";
 export type { LaunchOptions } from "./launcher";
 import type { LaunchOptions } from "./launcher";
 import { collectAgyDirectUnsetKeys } from "./clients/agy-seat/mode";
+import { resolveRealAgyBinary } from "./clients/agy-seat/shim";
 
 /**
  * 启动客户端。
@@ -56,8 +57,16 @@ export async function launchClient(
       }
     }
 
+    if (client.id === "agy") {
+      binPath = resolveRealAgyBinary(binPath);
+    }
+
     const clientEnvVars = directPersonal || !providerContext ? {} : client.getEnvVars(providerContext);
-    const extraEnv = { ...clientEnvVars, ...(options?.envVars ?? {}) };
+    const extraEnv: Record<string, string> = { ...clientEnvVars, ...(options?.envVars ?? {}) };
+    if (client.id === "agy") {
+      // Prevent non-seat launches (proxy / direct local) from bouncing into seat mode if a shim remains installed.
+      extraEnv.TAKO_AGY_SHIM_BYPASS = "1";
+    }
     const effectiveUnset = directPersonal
       ? [...new Set([...(client.unsetEnvVars ?? []), ...collectAgyDirectUnsetKeys(process.env)])]
       : [...(client.unsetEnvVars ?? [])];

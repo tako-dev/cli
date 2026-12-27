@@ -22,10 +22,12 @@ import {
   inspectAgySeatShim,
   installAgySeatShim,
   isAgySeatShimFile,
+  locateAgyTargetPath,
   readAgyShimMetadata,
   renderPosixShimScript,
   renderWindowsShimCmd,
   resolveRealAgyBinary,
+  resolveTakoCommandForShim,
   restoreAgySeatShim,
   syncAgySeatShimForMode,
 } from "../src/clients/agy-seat/shim";
@@ -309,5 +311,54 @@ describe("agy-seat bin shim", () => {
       expect(res.status).toBe(0);
       expect(res.stdout.trim()).toBe("FALLBACK_REAL:--continue");
     });
+  });
+
+  it("ignores dangling symlinks and non-executable targets during agy/tako discovery", () => {
+    if (process.platform === "win32") return;
+    withTempDir((dir) => {
+      const home = join(dir, "home");
+      const localBin = join(home, ".local", "bin");
+      const goodBin = join(dir, "good-bin");
+      mkdirSync(localBin, { recursive: true });
+      mkdirSync(goodBin, { recursive: true });
+
+      // Dangling symlink in highest-priority ~/.local/bin/agy
+      symlinkSync(join(dir, "nonexistent-target"), join(localBin, "agy"));
+      const realAgy = join(goodBin, "agy");
+      writeExec(realAgy, "#!/bin/sh\necho REAL\n");
+
+      // Dangling symlink earlier in PATH for tako
+      symlinkSync(join(dir, "missing-tako"), join(localBin, "tako"));
+      const realTako = join(goodBin, "tako");
+      writeExec(realTako, "#!/bin/sh\necho TAKO\n");
+
+      const opts = { homeDir: home, platform: "darwin" as const, env: { PATH: `${localBin}:${goodBin}` } };
+      expect(locateAgyTargetPath(opts)).toBe(realAgy);
+      expect(resolveTakoCommandForShim(opts)).toBe(realTako);
+    });
+  });
+
+  it("renders Windows shim safely for paths with parentheses and avoids unquoted %~1/echo blocks", () => {
+    const winCmd = renderWindowsShimCmd(
+      "C:\\Program Files (x86)\\Antigravity\\agy.real.cmd",
+      "C:\\Program Files (x86)\\Tako\\tako.cmd",
+    );
+    expect(winCmd).toContain(AGY_SHIM_WIN_MARKER);
+    expect(winCmd).toContain("setlocal DisableDelayedExpansion");
+    expect(winCmd).toContain('if not exist "%REAL_BIN%" goto :missing_real');
+    expect(winCmd).toContain('echo Tako agy shim error: real agy binary not found: "%REAL_BIN%" 1>&2');
+    expect(winCmd).not.toContain('"%~1"');
+    expect(winCmd).toContain("for %%F in (");
+    expect(winCmd).toContain("if /i %1==%%F goto :passthrough");
+    expect(winCmd).toContain('if /i %1=="%%F" goto :passthrough');
+    // Must not place echo %REAL_BIN% inside a parenthesized if (...) block
+    expect(winCmd).not.toMatch(/if not exist "%REAL_BIN%"\s*\(/i);
+  });
+
+  it("verifies mode.ts toggleMode computes nextMode synchronously without React updater closure race", () => {
+    const modeSrc = readFileSync(join(import.meta.dir, "..", "src", "clients", "agy-seat", "mode.ts"), "utf8");
+    expect(modeSrc).toContain("rawModeRef");
+    expect(modeSrc).toContain("const nextMode = nextAgySeatMode(cur, seatAllowed);");
+    expect(modeSrc).not.toMatch(/setRawMode\(\(prev\)\s*=>\s*\{[\s\S]*nextMode\s*=/);
   });
 });
