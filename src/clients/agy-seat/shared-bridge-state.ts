@@ -147,7 +147,7 @@ export async function withSeatCoordLock<T>(
 ): Promise<T> {
   const lockPath = seatCoordLockPath(homeDir);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const timeoutMs = opts?.timeoutMs ?? 20_000;
+  const timeoutMs = opts?.timeoutMs ?? 30_000;
   const pollMs = opts?.pollMs ?? 50;
   const deadline = Date.now() + timeoutMs;
   const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
@@ -178,12 +178,21 @@ export async function withSeatCoordLock<T>(
           const st = statSync(lockPath);
           if (Date.now() - st.mtimeMs > 5_000) stale = true;
         } else {
-          const parsed = JSON.parse(raw) as { pid?: number; created_at?: string };
-          if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
-            stale = true;
-          } else {
+          let parsed: { pid?: number; created_at?: string } | null = null;
+          try {
+            parsed = JSON.parse(raw) as { pid?: number; created_at?: string };
+          } catch {
+            // Corrupt/truncated lock JSON: reclaim after short grace window
             const st = statSync(lockPath);
-            if (Date.now() - st.mtimeMs > 60_000) stale = true;
+            if (Date.now() - st.mtimeMs > 5_000) stale = true;
+          }
+          if (parsed) {
+            if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
+              stale = true;
+            } else {
+              const st = statSync(lockPath);
+              if (Date.now() - st.mtimeMs > 60_000) stale = true;
+            }
           }
         }
       } catch {

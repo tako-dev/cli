@@ -16,6 +16,7 @@ export interface ParsedFlags {
   provider?: string;
   leaseToken?: string;
   noAutoSwitch: boolean;
+  noSkipPermissions: boolean;
   forgetLease: boolean;
   claimUntraced: boolean;
   json: boolean;
@@ -93,6 +94,7 @@ export function printSeatHelp(): void {
   --account <CODE>     可选指定拼车车号（留空自动优选高余量车位）
   --invite <CODE>      可选私密拼车房邀请码
   --no-auto-switch     禁用额度见底自动零重启换席
+  --no-skip-permissions  禁用默认 --dangerously-skip-permissions 跳过权限确认
   --bin <PATH>         覆盖本地 agy / Antigravity 可执行文件路径
   --restore-on-exit    退出时自动无损恢复原有个人 Google 登录态
   --release-on-exit    退出时自动归还云端席位
@@ -109,6 +111,7 @@ export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
     positional: [],
     extraArgs: [],
     noAutoSwitch: false,
+    noSkipPermissions: false,
     forgetLease: false,
     claimUntraced: false,
     json: false,
@@ -138,6 +141,10 @@ export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
       out.releaseOnExit = true;
     } else if (a === "--no-auto-switch") {
       out.noAutoSwitch = true;
+    } else if (a === "--no-skip-permissions") {
+      out.noSkipPermissions = true;
+    } else if (a === "--dangerously-skip-permissions") {
+      out.extraArgs.push(a);
     } else if (a === "--forget-lease") {
       out.forgetLease = true;
     } else if (a === "--claim-untraced") {
@@ -217,8 +224,11 @@ export interface SeatErrorPauseOptions {
   stdin?: {
     isTTY?: boolean;
     setRawMode?: (mode: boolean) => void;
+    ref?: () => unknown;
+    read?: () => unknown;
     resume?: () => void;
     pause?: () => void;
+    on?: (event: string, listener: (...args: unknown[]) => void) => void;
     once?: (event: string, listener: (...args: unknown[]) => void) => void;
     off?: (event: string, listener: (...args: unknown[]) => void) => void;
     removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
@@ -265,9 +275,11 @@ export async function waitForSeatErrorAck(opts: SeatErrorPauseOptions = {}): Pro
       if (done) return;
       done = true;
       try {
+        stdin.off?.("readable", onReadable);
         stdin.off?.("data", onData);
         stdin.off?.("end", finish);
         stdin.off?.("close", finish);
+        stdin.removeListener?.("readable", onReadable);
         stdin.removeListener?.("data", onData);
         stdin.removeListener?.("end", finish);
         stdin.removeListener?.("close", finish);
@@ -287,14 +299,30 @@ export async function waitForSeatErrorAck(opts: SeatErrorPauseOptions = {}): Pro
     };
 
     const onData = () => finish();
+    const onReadable = () => {
+      try {
+        const chunk = stdin.read?.();
+        if (chunk !== null && chunk !== undefined) finish();
+      } catch {
+        finish();
+      }
+    };
 
     try {
       if (stdin.isTTY && typeof stdin.setRawMode === "function") {
         stdin.setRawMode(true);
         usedRawMode = true;
       }
-      stdin.resume?.();
-      stdin.once?.("data", onData);
+      stdin.ref?.();
+      // In Bun real PTYs, arg-less stdin.removeAllListeners() strips Bun's internal
+      // "resume" listener so resume()+once("data") never fires. Using readable+read()
+      // bypasses that and wakes reliably on Enter / any key / Ctrl+C.
+      if (typeof stdin.read === "function" && typeof stdin.on === "function") {
+        stdin.on("readable", onReadable);
+      } else {
+        stdin.resume?.();
+        stdin.once?.("data", onData);
+      }
       stdin.once?.("end", finish);
       stdin.once?.("close", finish);
     } catch {

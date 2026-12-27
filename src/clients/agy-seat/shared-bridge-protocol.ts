@@ -103,10 +103,16 @@ export function sendControlJson(res: http.ServerResponse, status: number, body: 
   res.end(raw);
 }
 
-export async function postHandshake(urlStr: string, token: string, payload: HandshakePayload): Promise<void> {
+export async function postHandshake(urlStr: string, token: string, payload: HandshakePayload): Promise<boolean> {
   const url = new URL(urlStr);
   const body = Buffer.from(JSON.stringify(payload), "utf8");
-  await new Promise<void>((resolvePost) => {
+  return await new Promise<boolean>((resolvePost) => {
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolvePost(ok);
+    };
     const req = http.request(
       {
         hostname: url.hostname,
@@ -122,14 +128,15 @@ export async function postHandshake(urlStr: string, token: string, payload: Hand
         timeout: 5_000,
       },
       (res) => {
+        const ok = typeof res.statusCode === "number" && res.statusCode >= 200 && res.statusCode < 300;
         res.resume();
-        res.once("end", () => resolvePost());
+        res.once("end", () => done(ok));
       },
     );
-    req.on("error", () => resolvePost());
+    req.on("error", () => done(false));
     req.on("timeout", () => {
       req.destroy();
-      resolvePost();
+      done(false);
     });
     req.write(body);
     req.end();

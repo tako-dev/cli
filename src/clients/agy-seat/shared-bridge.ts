@@ -142,7 +142,15 @@ async function spawnSharedBridgeDaemon(
   child.once("error", onChildError);
   child.once("exit", onChildExit);
 
+  const killStalledDaemon = () => {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore if already exited
+    }
+  };
   const timer = setTimeout(() => {
+    killStalledDaemon();
     rejectHandshake(new Error("等待本机坐席共享桥初始化超时（25s），请检查网络连接后重试。"));
   }, 25_000);
   timer.unref?.();
@@ -150,6 +158,7 @@ async function spawnSharedBridgeDaemon(
   try {
     const payload = await handshakePromise;
     if (!payload.ok || !payload.bridge) {
+      killStalledDaemon();
       throw deserializeBridgeError(payload.error);
     }
     child.unref();
@@ -157,6 +166,9 @@ async function spawnSharedBridgeDaemon(
       bridge: payload.bridge,
       activeWindowCount: payload.active_window_count ?? 1,
     };
+  } catch (err) {
+    killStalledDaemon();
+    throw err;
   } finally {
     clearTimeout(timer);
     if (exitFallbackTimer) clearTimeout(exitFallbackTimer);
@@ -177,24 +189,35 @@ export async function attachOrStartSharedBridge(
     const outcome = await withSeatCoordLock(creds.homeDir, async () => {
       const inspected = await inspectSharedBridge(creds.homeDir, creds);
       if (inspected.status === "healthy" && inspected.record) {
-        const resp = await requestSharedBridgeControl<
-          SharedBridgeAttachResponse & { code?: string; error?: SerializedBridgeError | string }
-        >({
-          port: inspected.record.control_port,
-          secret: inspected.record.bridge_secret,
-          method: "POST",
-          path: "/attach",
-          body: {
-            session_id: sessionId,
-            pid: process.pid,
-            client_kind: clientKind,
-            account_code: flags.account?.trim() || undefined,
-            invite_code: flags.invite?.trim() || undefined,
-            restore_on_exit: flags.restoreOnExit,
-            release_on_exit: flags.releaseOnExit,
-          },
-          timeoutMs: 15_000,
-        });
+        let resp: {
+          status: number;
+          data: (SharedBridgeAttachResponse & { code?: string; error?: SerializedBridgeError | string }) | null;
+        };
+        try {
+          resp = await requestSharedBridgeControl<
+            SharedBridgeAttachResponse & { code?: string; error?: SerializedBridgeError | string }
+          >({
+            port: inspected.record.control_port,
+            secret: inspected.record.bridge_secret,
+            method: "POST",
+            path: "/attach",
+            body: {
+              session_id: sessionId,
+              pid: process.pid,
+              client_kind: clientKind,
+              account_code: flags.account?.trim() || undefined,
+              invite_code: flags.invite?.trim() || undefined,
+              restore_on_exit: flags.restoreOnExit,
+              release_on_exit: flags.releaseOnExit,
+            },
+            timeoutMs: 15_000,
+          });
+        } catch (attachErr) {
+          if (!isPidAlive(inspected.record.pid)) {
+            return { retry: true as const, dyingPid: inspected.record.pid };
+          }
+          throw attachErr;
+        }
         if (resp.status === 410) {
           return { retry: true as const, dyingPid: inspected.record.pid };
         }

@@ -116,3 +116,4 @@ export {
   formatSeatError,
   type SeatClientKind,
 } from "./command";
+export { buildSeatCliLaunchArgs, isAgyExecutablePath } from "./start-runner";

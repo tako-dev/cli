@@ -84,6 +84,7 @@ export async function runAgySeatCommand(
     const nextArgs = ["start", picked.client];
     if (picked.accountCode) nextArgs.push("--account", picked.accountCode);
     if (picked.restoreOnExit) nextArgs.push("--restore-on-exit");
+    if (picked.args && picked.args.length > 0) nextArgs.push("--", ...picked.args);
     return runAgySeatCommand(nextArgs, opts);
   }
 

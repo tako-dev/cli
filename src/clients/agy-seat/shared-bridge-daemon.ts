@@ -441,12 +441,19 @@ export async function runSharedBridgeDaemon(): Promise<number> {
             }
           }
 
+          if (shuttingDown) {
+            sendControlJson(res, 410, { ok: false, code: "BRIDGE_SHUTTING_DOWN", error: "bridge is shutting down" });
+            return;
+          }
           if ((kind === "hub" || kind === "ide") && !desktopPrepared) {
             prepareDesktopAppStorage(cfg.homeDir, cfg.stateDir, lease.account_email, true);
             desktopPrepared = true;
             persistRecord();
           }
-
+          if (shuttingDown) {
+            sendControlJson(res, 410, { ok: false, code: "BRIDGE_SHUTTING_DOWN", error: "bridge is shutting down" });
+            return;
+          }
           sessions.set(sessionId, {
             sessionId,
             pid,
@@ -564,11 +571,13 @@ export async function runSharedBridgeDaemon(): Promise<number> {
     process.once("SIGINT", onTerminationSignal);
 
     if (handshakeUrl && handshakeToken) {
-      await postHandshake(handshakeUrl, handshakeToken, {
-        ok: true,
-        bridge: record,
-        active_window_count: sessions.size,
-      });
+      const delivered = await postHandshake(handshakeUrl, handshakeToken, { ok: true, bridge: record, active_window_count: sessions.size });
+      if (!delivered) {
+        await performFinalCleanup(false, false);
+        scheduleExit();
+        await exitDone;
+        return 1;
+      }
     }
 
     await exitDone;

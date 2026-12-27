@@ -8,12 +8,15 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  buildSeatCliLaunchArgs,
   formatSeatError,
+  isAgyExecutablePath,
   isPidAlive,
   readSharedBridgeRecord,
   seatLockPath,
@@ -22,6 +25,9 @@ import {
   shouldPauseOnSeatError,
   waitForSeatErrorAck,
 } from "../src/clients/agy-seat";
+import { parseSeatArgs } from "../src/clients/agy-seat/cli-args";
+import { postHandshake } from "../src/clients/agy-seat/shared-bridge-protocol";
+import { seatCoordLockPath, withSeatCoordLock } from "../src/clients/agy-seat/shared-bridge-state";
 
 const tempDirs: string[] = [];
 const spawnedProcs: Array<{ kill: (sig?: number | NodeJS.Signals) => void }> = [];
@@ -988,5 +994,121 @@ describe("agy-seat multi-window shared bridge reuse & no-silent-exit UX", () => 
     } finally {
       await gw.close();
     }
+  });
+
+  test("waitForSeatErrorAck uses ref()+readable+read() for Readable TTY streams (Bun removeAllListeners regression)", async () => {
+    const emitter = new EventEmitter();
+    const pendingChunks: Buffer[] = [];
+    let refCalled = 0;
+    const rawHistory: boolean[] = [];
+    let paused = false;
+    let resumeCalled = 0;
+
+    const fakeReadableTty = Object.assign(emitter, {
+      isTTY: true,
+      setRawMode(v: boolean) {
+        rawHistory.push(v);
+      },
+      ref() {
+        refCalled += 1;
+      },
+      read() {
+        return pendingChunks.length > 0 ? pendingChunks.shift()! : null;
+      },
+      resume() {
+        resumeCalled += 1;
+      },
+      pause() {
+        paused = true;
+      },
+    });
+
+    const written: string[] = [];
+    const ackPromise = waitForSeatErrorAck({
+      context: "launcher",
+      platform: "darwin",
+      env: {},
+      stdin: fakeReadableTty,
+      stdout: { isTTY: true, write: (c: string) => { written.push(c); return true; } },
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    expect(refCalled).toBe(1);
+    expect(resumeCalled).toBe(0);
+    expect(rawHistory).toEqual([true]);
+    expect(emitter.listenerCount("readable")).toBe(1);
+
+    // Null readable event should not resolve prematurely
+    emitter.emit("readable");
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Ctrl+C / Enter byte resolves and cleans up all listeners
+    pendingChunks.push(Buffer.from("\x03"));
+    emitter.emit("readable");
+    expect(await ackPromise).toBe(true);
+    expect(rawHistory).toEqual([true, false]);
+    expect(paused).toBe(true);
+    expect(emitter.listenerCount("readable")).toBe(0);
+    expect(emitter.listenerCount("end")).toBe(0);
+    expect(emitter.listenerCount("close")).toBe(0);
+    expect(written.join("")).toContain("按回车键或任意键返回 Tako 菜单");
+  });
+
+  test("seat CLI launch args default to --dangerously-skip-permissions + --settings for agy and respect --no-skip-permissions", () => {
+    expect(isAgyExecutablePath("/usr/local/bin/agy")).toBe(true);
+    expect(isAgyExecutablePath("C:\\Users\\dev\\agy.exe")).toBe(true);
+    expect(isAgyExecutablePath("C:\\Users\\dev\\agy.cmd")).toBe(true);
+    expect(isAgyExecutablePath("/usr/local/bin/bun")).toBe(false);
+
+    const parsedDefault = parseSeatArgs(["start", "cli"]);
+    expect(parsedDefault.noSkipPermissions).toBe(false);
+    const builtDefault = buildSeatCliLaunchArgs("/usr/local/bin/agy", parsedDefault, "/tmp/session-settings.json");
+    expect(builtDefault.shouldInjectSettings).toBe(true);
+    expect(builtDefault.childArgs).toEqual([
+      "--settings",
+      "/tmp/session-settings.json",
+      "--dangerously-skip-permissions",
+    ]);
+
+    const parsedOptOut = parseSeatArgs(["start", "cli", "--no-skip-permissions", "--", "--continue"]);
+    expect(parsedOptOut.noSkipPermissions).toBe(true);
+    const builtOptOut = buildSeatCliLaunchArgs("/usr/local/bin/agy", parsedOptOut, "/tmp/session-settings.json");
+    expect(builtOptOut.shouldInjectSettings).toBe(false);
+    expect(builtOptOut.childArgs).toEqual(["--continue"]);
+
+    const parsedExplicitSettings = parseSeatArgs(["start", "cli", "--", "--settings=/custom.json"]);
+    const builtExplicitSettings = buildSeatCliLaunchArgs("/usr/local/bin/agy", parsedExplicitSettings, "/tmp/session-settings.json");
+    expect(builtExplicitSettings.shouldInjectSettings).toBe(false);
+    expect(builtExplicitSettings.childArgs).toEqual(["--dangerously-skip-permissions", "--settings=/custom.json"]);
+
+    const parsedDirectFlag = parseSeatArgs(["start", "cli", "--dangerously-skip-permissions"]);
+    expect(parsedDirectFlag.extraArgs).toContain("--dangerously-skip-permissions");
+
+    // Non-agy binary (e.g. test runner --bin bun) does not auto-inject agy flags unless explicitly passed
+    const builtNonAgy = buildSeatCliLaunchArgs("/usr/local/bin/bun", parsedDefault, "/tmp/session-settings.json");
+    expect(builtNonAgy.shouldInjectSettings).toBe(false);
+    expect(builtNonAgy.childArgs).toEqual([]);
+  });
+
+  test("withSeatCoordLock reclaims corrupt stale lock JSON and postHandshake returns false when undelivered", async () => {
+    const homeDir = makeTempDir("tako-seat-corrupt-lock-");
+    const lockFile = seatCoordLockPath(homeDir);
+    mkdirSync(join(homeDir, ".gemini"), { recursive: true });
+    writeFileSync(lockFile, "{corrupt-json", "utf8");
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(lockFile, oldTime, oldTime);
+
+    const ran = await withSeatCoordLock(homeDir, async () => "reclaimed", { timeoutMs: 2_000, pollMs: 20 });
+    expect(ran).toBe("reclaimed");
+    expect(existsSync(lockFile)).toBe(false);
+
+    // Closed port returns false instead of silently pretending delivery succeeded
+    const closedSrv = http.createServer((_req, res) => res.end());
+    await new Promise<void>((r) => closedSrv.listen(0, "127.0.0.1", () => r()));
+    const closedPort = (closedSrv.address() as AddressInfo).port;
+    await new Promise<void>((r) => closedSrv.close(() => r()));
+
+    const delivered = await postHandshake(`http://127.0.0.1:${closedPort}/ready`, "tok", { ok: true });
+    expect(delivered).toBe(false);
   });
 });
