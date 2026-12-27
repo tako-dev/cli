@@ -1,9 +1,16 @@
 import { existsSync, readFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { createHash } from "node:crypto";
 import type { TakoConfig } from "../../config";
+import {
+  buildDeviceFingerprint,
+  formatCanonicalHardwareId,
+  resolveHardwareDeviceIdentity,
+  type HardwareDeviceIdentity,
+} from "./hardware-id";
 import { PLACEHOLDER_ACCESS_PREFIX } from "./storage";
+
+export { buildDeviceFingerprint, formatCanonicalHardwareId, resolveHardwareDeviceIdentity, type HardwareDeviceIdentity };
 
 export const DEFAULT_SEAT_GATEWAY_URL = "https://seat.shiroha.tech";
 
@@ -25,6 +32,9 @@ export interface AcquireSeatRequest {
   client_kind: string;
   client_os: string;
   device_fingerprint: string;
+  device_hardware_id?: string;
+  device_name?: string;
+  device_os_version?: string;
   lease_token?: string;
   expected_token_hash?: string;
 }
@@ -344,11 +354,6 @@ export function resolveSeatCredentials(opts?: {
   return { token: "", tokenSource: "none", gatewayUrl, takoDir, homeDir, stateDir };
 }
 
-export function buildDeviceFingerprint(homeDir: string): string {
-  const raw = `${hostname()}|${process.platform}|${process.arch}|${homeDir}`;
-  return `tako-cli-${createHash("sha256").update(raw).digest("hex").slice(0, 16)}`;
-}
-
 async function parseError(resp: Response): Promise<SeatGatewayError> {
   const text = await resp.text().catch(() => "");
   try {
@@ -372,8 +377,13 @@ export async function acquireSeat(
   req: AcquireSeatRequest,
   fetchFn: typeof fetch = fetch,
 ): Promise<AcquireSeatResponse> {
+  const hw =
+    req.device_hardware_id && req.device_name
+      ? null
+      : resolveHardwareDeviceIdentity();
   const payload: AcquireSeatRequest = {
     provider: "gemini",
+    ...(hw ?? {}),
     ...req,
   };
   const resp = await fetchFn(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/acquire`, {
