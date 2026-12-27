@@ -28,6 +28,7 @@ import {
   buildSeatReceipt,
   classifyUpstreamStatus,
   clearSeatReceipt,
+  formatCanonicalHardwareId,
   formatSeatError,
   getCarpoolHall,
   getMySeat,
@@ -1556,5 +1557,51 @@ describe("agy 1.6.3 unified oauth token & CA env support", () => {
     expect(res.env.AGY_LLM_GATEWAY_CA_CERT).toBe("/tmp/ca.crt");
     expect(res.env.SSL_CERT_FILE).toBe("/tmp/ca-bundle.pem");
     expect(res.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("1");
+  });
+
+  test("formatCanonicalHardwareId matches exact Go/Rust cross-client SHA-256 vector and acquireSeat sends hardware metadata", async () => {
+    expect(
+      formatCanonicalHardwareId("darwin", "AABBCCDD-1122-3344-5566-77889900AABB", "MacA", "arm64"),
+    ).toBe("hw-c296ccaaa8cea6ef0ec2e4511d0e0eb7");
+    expect(formatCanonicalHardwareId("darwin", "", "MacA.local", "x64")).toBe("hw-363ae8cd3478e2b7b4cca5e642b31345");
+    expect(
+      formatCanonicalHardwareId("win32", "11111111-2222-3333-4444-555555555555", "PC", "x64"),
+    ).toBe(formatCanonicalHardwareId("windows", "11111111-2222-3333-4444-555555555555", "PC", "amd64"));
+
+    let capturedBody: Record<string, unknown> | null = null;
+    const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          lease_id: 1,
+          lease_token: "ya29.tako-seat.hw-test",
+          account_code: "u20-test",
+          account_email: "seat@tako.local",
+          slot_no: 1,
+          expires_at: "2027-01-26T00:00:00Z",
+          remain_quota: 1000,
+          remain_cny: 10,
+          reused_existing: false,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    await acquireSeat(
+      "https://seat.shiroha.tech",
+      "sk-test",
+      {
+        client_kind: "agy-cli",
+        client_os: "darwin",
+        device_fingerprint: "tako-cli-fp",
+      },
+      mockFetch,
+    );
+
+    expect(typeof capturedBody?.device_hardware_id).toBe("string");
+    expect(String(capturedBody?.device_hardware_id)).toMatch(/^hw-[0-9a-f]{32}$/);
+    expect(typeof capturedBody?.device_name).toBe("string");
+    expect(String(capturedBody?.device_name).length).toBeGreaterThan(0);
+    expect(typeof capturedBody?.device_os_version).toBe("string");
   });
 });
