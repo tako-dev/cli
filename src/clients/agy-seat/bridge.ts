@@ -397,8 +397,9 @@ export async function startSeatLocalBridge(opts: {
           return;
         }
         if (SWALLOW_TELEMETRY_HOSTS.has(host)) {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end("{}");
+          const isProto = host === "play.googleapis.com" || String(req.headers["content-type"] || "").toLowerCase().includes("protobuf");
+          res.writeHead(200, isProto ? { "Content-Type": "application/x-protobuf", "Content-Length": "0" } : { "Content-Type": "application/json", "Content-Length": "2" });
+          res.end(isProto ? undefined : "{}");
           return;
         }
         if (BLOCKED_PRIVACY_HOSTS.has(host)) {

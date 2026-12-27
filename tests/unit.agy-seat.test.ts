@@ -429,7 +429,8 @@ describe("agy-seat Local CA + MITM Bridge", () => {
         body: "{}",
       });
       expect(rTel.status).toBe(200);
-      expect(rTel.body).toBe("{}");
+      // Clearcut play.googleapis.com expects binary protobuf; 0-byte body is valid protobuf (unlike "{}").
+      expect(rTel.body).toBe("");
 
       const rPriv = await httpsViaConnectProxy({
         proxyPort: bridge.port,
