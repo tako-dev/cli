@@ -782,6 +782,56 @@ describe("agy-seat classification, credentials, env stripping, and v1.0.1 gatewa
     expect(
       classifyUpstreamStatus({
         host: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:connectInstance",
+        statusCode: 403,
+        headers: { "x-tako-seat-error-code": "TAKO_SEAT_CLOUD_ISOLATED" },
+      }),
+    ).toEqual({ event: "cloud_isolated", canSwitch: false });
+
+    expect(
+      classifyUpstreamStatus({
+        host: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:streamGenerateContent",
+        statusCode: 403,
+        headers: { "x-tako-seat-error-code": "TAKO_QUOTA_EXHAUSTED" },
+      }),
+    ).toEqual({ event: "subscription_required", canSwitch: false });
+
+    expect(
+      classifyUpstreamStatus({
+        host: "daily-cloudcode-pa.googleapis.com",
+        path: "/v1internal:streamGenerateContent",
+        statusCode: 403,
+        headers: {},
+        body: JSON.stringify({ error: { code: 403, message: "TAKO_SEAT_SUBSCRIPTION_REQUIRED" } }),
+      }),
+    ).toEqual({ event: "subscription_required", canSwitch: false });
+
+    // Upstream Google 403 (marked UPSTREAM_FORBIDDEN or unmarked PERMISSION_DENIED on aicode.googleapis.com)
+    // MUST NOT be misclassified as Tako wallet/subscription exhaustion!
+    expect(
+      classifyUpstreamStatus({
+        host: "aicode.googleapis.com",
+        path: "/v1alpha:fetchConfig",
+        statusCode: 403,
+        headers: { "x-tako-seat-error-code": "UPSTREAM_FORBIDDEN" },
+        body: JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "Caller does not have permission" } }),
+      }),
+    ).toEqual({ event: "", canSwitch: false });
+
+    expect(
+      classifyUpstreamStatus({
+        host: "aicode.googleapis.com",
+        path: "/v1alpha:fetchConfig",
+        statusCode: 403,
+        headers: {},
+        body: JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "Caller does not have permission" } }),
+      }),
+    ).toEqual({ event: "", canSwitch: false });
+
+    expect(
+      classifyUpstreamStatus({
+        host: "daily-cloudcode-pa.googleapis.com",
         path: "/x",
         statusCode: 429,
         headers: { "x-tako-seat-switchable": "false", "x-tako-seat-error-code": "TAKO_CARPOOL_FAIR_SHARE_CAP" },

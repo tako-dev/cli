@@ -385,6 +385,31 @@ function classifyUnmarked429Body(body: string | undefined): UpstreamClassificati
   return { event: "rate_limited", canSwitch: false };
 }
 
+function isGatewayBilling403(errCode: string, bodyUpper: string): boolean {
+  for (const marker of [
+    "TAKO_SEAT_SUBSCRIPTION_REQUIRED",
+    "SEAT_SUBSCRIPTION_REQUIRED",
+    "TAKO_QUOTA_EXHAUSTED",
+    "QUOTA_EXHAUSTED",
+    "TAKO_DAILY_QUOTA_EXHAUSTED",
+    "DAILY_QUOTA_EXHAUSTED",
+    "TAKO_INSUFFICIENT_BALANCE",
+    "INSUFFICIENT_BALANCE",
+    "TAKO_USER_DISABLED",
+    "TAKO_TOKEN_REVOKED",
+    "TAKO_TOKEN_EXPIRED",
+    "TAKO_TOKEN_INVALID",
+    "TAKO_TOKEN_MISSING",
+    "TAKO_USER_NOT_FOUND",
+    "TAKO_MODEL_NOT_ALLOWED",
+  ]) {
+    if (errCode === marker || bodyUpper.includes(marker)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Classifies cloud-proxied error statuses, mirroring `agy-seat-gateway` (`cmd/tako-agy/session.go`).
  * Strictly separates switchable upstream Google quota exhaustion from auth failures (401),
@@ -399,13 +424,25 @@ export function classifyUpstreamStatus(ev: BridgeStatusEvent): UpstreamClassific
     case 401:
       return { event: "reauth_required", canSwitch: false };
     case 403:
+      if (errCode === "UPSTREAM_FORBIDDEN") {
+        return { event: "", canSwitch: false };
+      }
       if (errCode === "SEAT_ACCESS_DENIED" || bodyUpper.includes("SEAT_ACCESS_DENIED")) {
         return { event: "access_denied", canSwitch: false };
       }
-      if (errCode === "TAKO_SEAT_CLOUD_ISOLATED" || bodyUpper.includes("TAKO_SEAT_CLOUD_ISOLATED")) {
+      if (
+        errCode === "TAKO_SEAT_CLOUD_ISOLATED" ||
+        errCode === "TAKO_UPSTREAM_HOST_NOT_ALLOWED" ||
+        errCode === "TAKO_WRONG_PROVIDER" ||
+        bodyUpper.includes("TAKO_SEAT_CLOUD_ISOLATED") ||
+        bodyUpper.includes("TAKO_UPSTREAM_HOST_NOT_ALLOWED")
+      ) {
         return { event: "cloud_isolated", canSwitch: false };
       }
-      return { event: "subscription_required", canSwitch: false };
+      if (isGatewayBilling403(errCode, bodyUpper)) {
+        return { event: "subscription_required", canSwitch: false };
+      }
+      return { event: "", canSwitch: false };
     case 429: {
       if ((headers["x-tako-seat-switched"] ?? "").trim().toLowerCase() === "true") {
         return { event: "quota_exhausted", canSwitch: false };
