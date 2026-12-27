@@ -339,6 +339,20 @@ export async function runCli(main: UiMain): Promise<void> {
     return;
   }
 
+  // agy / claude stop-hook 命令：客户端 Stop Hook 回调入口，必须严格只向 stdout 输出 JSON。
+  if ((args[0] === "agy" || args[0] === "antigravity") && args[1] === "stop-hook") {
+    const { runAgyStopHookCommand } = await import("./clients/agy-stop-hook");
+    const code = await runAgyStopHookCommand();
+    if (code !== 0) process.exit(code);
+    return;
+  }
+  if ((args[0] === "claude" || args[0] === "claude-code") && args[1] === "stop-hook") {
+    const { runClaudeStopHookCommand } = await import("./clients/agy-stop-hook");
+    const code = await runClaudeStopHookCommand();
+    if (code !== 0) process.exit(code);
+    return;
+  }
+
   // agy feedback 命令：tako agy feedback [on|off|status]
   // 持久化用户开关，必须先于 `tako agy` 快捷启动拦截。
   if ((args[0] === "agy" || args[0] === "antigravity") && args[1] === "feedback") {

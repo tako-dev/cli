@@ -1,6 +1,5 @@
 import { homedir } from "os";
-import { randomUUID } from "node:crypto";
-import { dirname, join, resolve } from "path";
+import { join, resolve } from "path";
 import { ClientConfig, LaunchOption, registerClient } from "./base";
 import type { ClientLaunchSetupContext } from "./base";
 import type { ProviderContext, Provider } from "../providers/types";
@@ -9,9 +8,27 @@ import { log } from "../logger";
 import { t } from "../i18n";
 import { loadCatalog, getTakoModels, filterClientCompatibleChatModels, getModelEntry } from "../models";
 import { BUNDLED_ENTRIES } from "../models/bundled";
-import { TAKO_DIR } from "../config";
 import { clientVersionMeets, getInstalledClientVersion } from "../installer";
 import { getFreshTakoModels } from "../models/tako";
+import { buildClaudeStopHookCommand } from "./agy-stop-hook-config";
+import { envIsDisabled } from "./stop-guard-core";
+import {
+  CLAUDE_CONTEXT_WINDOW_ENV_KEY,
+  CLAUDE_DEFAULT_FABLE_MODEL_ENV_KEY,
+  CLAUDE_DEFAULT_HAIKU_MODEL_ENV_KEY,
+  CLAUDE_DEFAULT_OPUS_MODEL_ENV_KEY,
+  CLAUDE_DEFAULT_SONNET_MODEL_ENV_KEY,
+  CLAUDE_MAX_CONTEXT_ENV_KEY,
+  CLAUDE_MODEL_ENV_KEY,
+  CLAUDE_SUBAGENT_MODEL_ENV_KEY,
+  TAKO_CONTEXT_WINDOW_ENV_KEY,
+  buildTakoClaudeSettingsOverlay,
+  claudeProjectSettingsPaths,
+  findClaudeSettingsConflicts,
+  prepareTakoClaudeSettingsForLaunch,
+  type ClaudeModelPicker,
+  type ClaudeSettingsLaunchSetup,
+} from "./claude-launch-settings";
 import {
   buildClaudeContextWindowEnv,
   findServerCatalogEntry,
@@ -19,29 +36,21 @@ import {
   resolveEffectiveCliModelSpec,
 } from "./runtime-config";
 
-const CLAUDE_SETTINGS_PATH = join(homedir(), ".claude", "settings.json");
-const TAKO_CLAUDE_SETTINGS_DIR = join(TAKO_DIR, "claude-code", "launch-settings");
-
-const CLAUDE_PROVIDER_ENV_KEYS = [
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_BASE_URL",
-] as const;
-
-const CLAUDE_MODEL_ENV_KEY = "ANTHROPIC_MODEL";
-// subagent、内置别名（opus/sonnet/haiku/fable）、标题/压缩等 utility 调用各自
-// 走独立的模型解析路径，只钉 ANTHROPIC_MODEL 会让没钉的路径漏回 CC 内置默认
-// 模型（用户选了 mimo/glm 却走成 opus 计费）。Kimi/DeepSeek 官方接入文档的
-// 同款全家桶：选定模型后把全部解析路径钉到同一模型。
-// 不开 CLAUDE_CODE_SUBAGENT_MODEL_FORCE：全家桶已覆盖内置默认漏出，FORCE 连
-// 用户 agent 包 frontmatter 的显式选择也压掉，留作仍见漏时的后手。
-// 旧版 CC 对不认识的 env 无害忽略；ANTHROPIC_SMALL_FAST_MODEL 自 CC v2.1.2
-// 弃用，由 ANTHROPIC_DEFAULT_HAIKU_MODEL 取代，不再下发。
-export const CLAUDE_SUBAGENT_MODEL_ENV_KEY = "CLAUDE_CODE_SUBAGENT_MODEL";
-export const CLAUDE_DEFAULT_OPUS_MODEL_ENV_KEY = "ANTHROPIC_DEFAULT_OPUS_MODEL";
-export const CLAUDE_DEFAULT_SONNET_MODEL_ENV_KEY = "ANTHROPIC_DEFAULT_SONNET_MODEL";
-export const CLAUDE_DEFAULT_HAIKU_MODEL_ENV_KEY = "ANTHROPIC_DEFAULT_HAIKU_MODEL";
-export const CLAUDE_DEFAULT_FABLE_MODEL_ENV_KEY = "ANTHROPIC_DEFAULT_FABLE_MODEL";
+export {
+  CLAUDE_CONTEXT_WINDOW_ENV_KEY,
+  CLAUDE_DEFAULT_FABLE_MODEL_ENV_KEY,
+  CLAUDE_DEFAULT_HAIKU_MODEL_ENV_KEY,
+  CLAUDE_DEFAULT_OPUS_MODEL_ENV_KEY,
+  CLAUDE_DEFAULT_SONNET_MODEL_ENV_KEY,
+  CLAUDE_MAX_CONTEXT_ENV_KEY,
+  CLAUDE_SUBAGENT_MODEL_ENV_KEY,
+  TAKO_CONTEXT_WINDOW_ENV_KEY,
+  buildTakoClaudeSettingsOverlay,
+  findClaudeSettingsConflicts,
+  prepareTakoClaudeSettingsForLaunch,
+  type ClaudeModelPicker,
+  type ClaudeSettingsLaunchSetup,
+};
 
 /** subagent/别名/utility 五条解析路径（不含主模型 ANTHROPIC_MODEL 本身） */
 function claudeSubagentPinEnvFor(model: string): Record<string, string> {
@@ -134,21 +143,6 @@ export function claudeCodeSessionPinEnv(provider: ProviderContext): Record<strin
   );
 }
 
-export const CLAUDE_CONTEXT_WINDOW_ENV_KEY = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
-export const CLAUDE_MAX_CONTEXT_ENV_KEY = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
-export const TAKO_CONTEXT_WINDOW_ENV_KEY = "TAKO_MODEL_CONTEXT_WINDOW";
-const CLAUDE_OPTION_ENV_KEYS = [
-  CLAUDE_MODEL_ENV_KEY,
-  CLAUDE_SUBAGENT_MODEL_ENV_KEY,
-  CLAUDE_DEFAULT_OPUS_MODEL_ENV_KEY,
-  CLAUDE_DEFAULT_SONNET_MODEL_ENV_KEY,
-  CLAUDE_DEFAULT_HAIKU_MODEL_ENV_KEY,
-  CLAUDE_DEFAULT_FABLE_MODEL_ENV_KEY,
-  CLAUDE_CONTEXT_WINDOW_ENV_KEY,
-  CLAUDE_MAX_CONTEXT_ENV_KEY,
-  TAKO_CONTEXT_WINDOW_ENV_KEY,
-] as const;
-
 export function claudeContextEnv(contextWindow?: number): Record<string, string> {
   return buildClaudeContextWindowEnv(contextWindow);
 }
@@ -172,13 +166,6 @@ export function resolveClaudeContextWindow(
 export const CLAUDE_MODEL_PICKER_MIN_VERSION = "2.1.242";
 const CLAUDE_FAMILY_MODEL_RE = /^(?:full-)?claude[-_]/i;
 export const CLAUDE_THIRD_PARTY_BEHAVES_AS = "claude-sonnet-4-6" as const;
-
-export interface ClaudeModelPicker {
-  /** `/model` 选择器里的行，按服务端目录顺序排列。 */
-  options: Array<{ model: string; label: string; description?: string; behavesAs?: string }>;
-  /** 是否替换内置模型行；缺省为追加，保留内置行。 */
-  replaceBuiltInOptions?: boolean;
-}
 
 /**
  * 把当前 Tako / 自定义 provider 的 par 模型目录转换成 Claude Code 原生
@@ -215,121 +202,6 @@ export function buildClaudeModelPicker(
       ...(!CLAUDE_FAMILY_MODEL_RE.test(entry.id) ? { behavesAs: CLAUDE_THIRD_PARTY_BEHAVES_AS } : {}),
     })),
   };
-}
-
-export function buildTakoClaudeSettingsOverlay(
-  launchEnvVars: Record<string, string>,
-  modelPicker?: ClaudeModelPicker,
-): Record<string, unknown> {
-  const env: Record<string, string> = {};
-  for (const key of CLAUDE_PROVIDER_ENV_KEYS) {
-    // Empty strings neutralize credentials/routing left by another provider.
-    env[key] = launchEnvVars[key] ?? "";
-  }
-  for (const key of CLAUDE_OPTION_ENV_KEYS) {
-    if (launchEnvVars[key] !== undefined) {
-      env[key] = launchEnvVars[key];
-    }
-  }
-  const overlay: Record<string, unknown> = { env };
-  if (modelPicker && modelPicker.options.length > 0) {
-    overlay.modelPicker = modelPicker;
-  }
-  return overlay;
-}
-
-export function findClaudeSettingsConflicts(
-  settings: Record<string, any>,
-  overlay: Record<string, unknown>,
-): string[] {
-  const env = settings.env;
-  if (!env || typeof env !== "object" || Array.isArray(env)) return [];
-
-  const overlayEnv = overlay.env;
-  if (!overlayEnv || typeof overlayEnv !== "object" || Array.isArray(overlayEnv)) return [];
-
-  return Object.entries(overlayEnv)
-    .filter(([key, value]) => Object.hasOwn(env, key) && String(env[key]) !== value)
-    .map(([key]) => key);
-}
-
-export interface ClaudeSettingsLaunchSetup {
-  args: string[];
-  conflictingFields: string[];
-  settingsPath: string;
-  cleanupFiles: string[];
-}
-
-export async function prepareTakoClaudeSettingsForLaunch(opts: {
-  launchEnvVars: Record<string, string>;
-  modelPicker?: ClaudeModelPicker;
-  sourcePath?: string;
-  targetPath?: string;
-  /** Project/local settings are client-owned; unreadable layers disable only menu injection. */
-  additionalSettingsPaths?: string[];
-  logConflicts?: boolean;
-}): Promise<ClaudeSettingsLaunchSetup> {
-  const fs = await import("fs/promises");
-  const sourcePath = opts.sourcePath ?? CLAUDE_SETTINGS_PATH;
-  const targetPath = opts.targetPath ?? join(
-    TAKO_CLAUDE_SETTINGS_DIR,
-    `${process.pid}-${Date.now()}-${randomUUID()}.json`,
-  );
-  const overlay = buildTakoClaudeSettingsOverlay(opts.launchEnvVars, opts.modelPicker);
-  let conflictingFields: string[] = [];
-
-  for (const path of [sourcePath, ...(opts.additionalSettingsPaths ?? [])]) {
-    try {
-      if ((await fs.stat(path)).size > 1024 * 1024) {
-        delete overlay.modelPicker;
-        continue;
-      }
-      const settings: unknown = JSON.parse(await fs.readFile(path, "utf-8"));
-      if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
-        delete overlay.modelPicker;
-        continue;
-      }
-      conflictingFields.push(...findClaudeSettingsConflicts(settings, overlay));
-      // Even an empty/null user lineup is intentional. Never override it.
-      if (Object.hasOwn(settings, "modelPicker")) delete overlay.modelPicker;
-    } catch (error) {
-      // Keep the auth overlay even if JSONC/malformed or unreadable settings
-      // cannot be checked safely, but do not replace a possibly user-owned menu.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") delete overlay.modelPicker;
-    }
-  }
-  conflictingFields = [...new Set(conflictingFields)];
-
-  if (opts.logConflicts !== false && conflictingFields.length > 0) {
-    log.warn(t("claudeCode.settingsDetected", { fields: conflictingFields.join(", ") }));
-    log.info(t("claudeCode.usingIsolatedSettings", { path: targetPath }));
-  }
-
-  await fs.mkdir(dirname(targetPath), { recursive: true });
-  await fs.writeFile(targetPath, JSON.stringify(overlay, null, 2) + "\n", {
-    encoding: "utf-8",
-    flag: "wx",
-    mode: 0o600,
-  });
-
-  return {
-    args: ["--settings", targetPath],
-    conflictingFields,
-    settingsPath: targetPath,
-    cleanupFiles: [targetPath],
-  };
-}
-
-/** Conservatively honor project/local menus in the target directory and its ancestors. */
-function claudeProjectSettingsPaths(workingDir: string): string[] {
-  const paths: string[] = [];
-  let directory = resolve(workingDir);
-  while (true) {
-    paths.push(join(directory, ".claude", "settings.json"), join(directory, ".claude", "settings.local.json"));
-    const parent = dirname(directory);
-    if (parent === directory) return paths;
-    directory = parent;
-  }
 }
 
 /**
@@ -487,9 +359,14 @@ export const claudeCodeClient: ClientConfig = {
     // supported versions and leave user/project/local modelPicker fields untouched.
     const workingDir = context.workingDir ?? process.cwd();
     const configDir = (baseEnv.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR) || join(homedir(), ".claude");
+    const enableStopGuard =
+      !hasExplicitSettings &&
+      (provider.type === "tako" || provider.type === "custom") &&
+      !envIsDisabled("TAKO_CLAUDE_STOP_GUARD", { ...process.env, ...baseEnv });
     const launchSettings = await prepareTakoClaudeSettingsForLaunch({
       launchEnvVars: { ...baseEnv, ...pinEnv },
       modelPicker,
+      stopGuardCommand: enableStopGuard ? buildClaudeStopHookCommand() : undefined,
       sourcePath: join(resolve(workingDir, configDir), "settings.json"),
       additionalSettingsPaths: modelPicker ? claudeProjectSettingsPaths(workingDir) : [],
     });

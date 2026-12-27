@@ -4,6 +4,11 @@ import {
   removeAgyFeedbackPreset,
   type AgyFeedbackPresetPathOptions,
 } from "./agy-feedback-preset";
+import {
+  injectAgyStopGuardHook,
+  isAgyStopGuardConfigured,
+  removeAgyStopGuardHook,
+} from "./agy-stop-hook-config";
 
 export interface AgyFeedbackPresetConfigLike {
   agyFeedbackPresetEnabled?: boolean;
@@ -15,10 +20,10 @@ export function isAgyFeedbackPresetEnabled(config: AgyFeedbackPresetConfigLike):
 }
 
 /**
- * Reconcile `~/.gemini/GEMINI.md` with the persisted user preference.
- * Enabled (or never configured) upserts the managed block; explicitly disabled
- * strips it. Both directions are idempotent, so startup can call this on every
- * launch without ping-ponging against Tako Switch (same canonical body).
+ * Reconcile `~/.gemini/GEMINI.md` and `~/.gemini/config/hooks.json`
+ * (`tako-one-go-guard` Stop hook) with the persisted user preference.
+ * Enabled (or never configured) upserts both managed entries; explicitly
+ * disabled strips both while leaving all user rules and hooks untouched.
  */
 export async function syncAgyFeedbackPreset(opts?: {
   paths?: AgyFeedbackPresetPathOptions;
@@ -28,8 +33,10 @@ export async function syncAgyFeedbackPreset(opts?: {
   const enabled = isAgyFeedbackPresetEnabled(config);
   if (enabled) {
     await injectAgyFeedbackPreset(opts?.paths);
+    await injectAgyStopGuardHook(opts?.paths);
   } else {
     await removeAgyFeedbackPreset(opts?.paths);
+    await removeAgyStopGuardHook(opts?.paths);
   }
   return enabled;
 }
@@ -39,34 +46,37 @@ export async function setAgyFeedbackPresetEnabled(enabled: boolean): Promise<voi
   await updateConfig({ agyFeedbackPresetEnabled: enabled });
   if (enabled) {
     await injectAgyFeedbackPreset();
+    await injectAgyStopGuardHook();
   } else {
     await removeAgyFeedbackPreset();
+    await removeAgyStopGuardHook();
   }
 }
 
 /**
  * `tako agy feedback [on|off|status]` — persistent user switch for the
- * Antigravity progress preset. Returns the process exit code.
+ * Antigravity one-go execution preset & Stop hook guard.
  */
 export async function runAgyFeedbackCommand(args: string[]): Promise<number> {
   const sub = (args[0] ?? "status").toLowerCase();
   if (sub === "on" || sub === "enable" || sub === "enabled") {
     await setAgyFeedbackPresetEnabled(true);
-    console.log("✓ Antigravity 进度反馈预设已开启，已写入 ~/.gemini/GEMINI.md");
+    console.log("✓ Antigravity 一口气执行预设与防偷懒 Stop Hook 已开启（~/.gemini/GEMINI.md + ~/.gemini/config/hooks.json）");
     return 0;
   }
   if (sub === "off" || sub === "disable" || sub === "disabled") {
     await setAgyFeedbackPresetEnabled(false);
-    console.log("✓ Antigravity 进度反馈预设已关闭，已从 ~/.gemini/GEMINI.md 摘除标记块（你的其他规则原样保留）");
+    console.log("✓ Antigravity 预设与 Stop Hook 已关闭，已摘除 Tako 托管块（你的其他规则与自定义 Hook 原样保留）");
     return 0;
   }
   if (sub === "status") {
     const config = await loadConfig();
     const enabled = isAgyFeedbackPresetEnabled(config);
+    const guardConfigured = await isAgyStopGuardConfigured();
     console.log(
       enabled
-        ? "Antigravity 进度反馈预设：开启（默认）。关闭：tako agy feedback off"
-        : "Antigravity 进度反馈预设：已关闭。重新开启：tako agy feedback on",
+        ? `Antigravity 进度反馈与防偷懒守护：开启（默认，Stop Hook=${guardConfigured ? "已写入" : "待同步"}）。关闭：tako agy feedback off`
+        : "Antigravity 进度反馈与防偷懒守护：已关闭。重新开启：tako agy feedback on",
     );
     return 0;
   }
