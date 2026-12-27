@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Box, Text, render, useInput } from "ink";
 import { Divider } from "./LauncherChrome";
 import { getLocale } from "../../../i18n";
+import { AGY_SKIP_PERMISSIONS_FLAG } from "../../../clients/agy";
 import { formatSeatError } from "../../../clients/agy-seat/cli-args";
 import {
   buildDeviceFingerprint,
@@ -33,12 +34,14 @@ import {
   readSwitchProof,
 } from "../../../clients/agy-seat/session";
 import { restorePersonalOrClearPlaceholder } from "../../../clients/agy-seat/tokens";
+import { stopIdleSharedBridgeOrDescribeActive } from "../../../clients/agy-seat/shared-bridge";
 
 export interface SeatTuiLaunchAction {
   client: "cli";
   accountCode?: string;
   projectPath?: string;
   restoreOnExit?: boolean;
+  args?: string[];
 }
 
 export interface SeatMenuItem {
@@ -235,7 +238,7 @@ export function SeatMenuView({
         return;
       }
       if (id === "start-cli") {
-        onLaunch({ client: "cli", projectPath, restoreOnExit: true });
+        onLaunch({ client: "cli", projectPath, restoreOnExit: true, args: [AGY_SKIP_PERMISSIONS_FLAG] });
         return;
       }
       if (id === "open-buy") {
@@ -291,6 +294,12 @@ export function SeatMenuView({
         setNotice(null);
         let lock: ReturnType<typeof acquireSeatLock> | null = null;
         try {
+          const bridgeState = await stopIdleSharedBridgeOrDescribeActive(creds.stateDir);
+          if (bridgeState.activeSessions > 0) {
+            throw new Error(
+              `当前本机仍有 ${bridgeState.activeSessions} 个 Antigravity 云端坐席窗口正在运行，请先关闭全部窗口后再归还坐席。`,
+            );
+          }
           lock = acquireSeatLock(creds.homeDir);
           const receipt = readSeatReceipt(creds.homeDir);
           const devFp = buildDeviceFingerprint(creds.homeDir);

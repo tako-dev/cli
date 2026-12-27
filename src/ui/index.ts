@@ -27,11 +27,24 @@ export async function main(): Promise<void> {
       }
       try {
         const { runAgySeatCommand } = await import("../clients/agy-seat");
+        const { AGY_SKIP_PERMISSIONS_FLAG } = await import("../clients/agy");
         const seatArgs = ["start", result.client];
         if (result.accountCode) seatArgs.push("--account", result.accountCode);
         if (result.restoreOnExit) seatArgs.push("--restore-on-exit");
+        if (
+          result.client === "cli" &&
+          Array.isArray(result.selectedOptionIds) &&
+          !result.selectedOptionIds.includes("skip-permissions") &&
+          !result.args?.includes(AGY_SKIP_PERMISSIONS_FLAG)
+        ) {
+          seatArgs.push("--no-skip-permissions");
+        }
         if (result.args && result.args.length > 0) seatArgs.push("--", ...result.args);
-        await runAgySeatCommand(seatArgs);
+        await runAgySeatCommand(seatArgs, { interactiveLauncher: true });
+      } catch (err) {
+        const { outputError, waitForSeatErrorAck } = await import("../clients/agy-seat/cli-args");
+        outputError(false, err);
+        await waitForSeatErrorAck({ context: "launcher" });
       } finally {
         try {
           process.chdir(prevCwd);
