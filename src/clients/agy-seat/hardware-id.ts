@@ -29,7 +29,7 @@ export function formatCanonicalHardwareId(
   const rawHw = rawHardwareUuid.trim().toLowerCase();
   const input = rawHw
     ? `tako-hw-v1|${normOs}|${rawHw}`
-    : `tako-hw-v1|${normOs}|fallback|${host.trim().toLowerCase()}|${arch.trim().toLowerCase()}`;
+    : `tako-hw-v1|${normOs}|fallback|${normalizeHardwareHost(host)}|${normalizeHardwareArch(arch)}`;
   return `hw-${createHash("sha256").update(input).digest("hex").slice(0, 32)}`;
 }
 
@@ -100,4 +100,22 @@ export function resolveHardwareDeviceIdentity(): HardwareDeviceIdentity {
     device_os_version: detectOsVersionLabel(),
   };
   return cachedHardwareIdentity;
+}
+
+function normalizeHardwareHost(host: string): string {
+  return host.trim().toLowerCase().replace(/\.local$/, "");
+}
+
+function normalizeHardwareArch(arch: string): string {
+  switch (arch.trim().toLowerCase()) {
+    case "x64":
+    case "x86_64":
+    case "amd64":
+      return "amd64";
+    case "aarch64":
+    case "arm64":
+      return "arm64";
+    default:
+      return arch.trim().toLowerCase();
+  }
 }

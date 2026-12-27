@@ -1562,6 +1562,7 @@ describe("agy 1.6.3 unified oauth token & CA env support", () => {
     expect(
       formatCanonicalHardwareId("darwin", "AABBCCDD-1122-3344-5566-77889900AABB", "MacA", "arm64"),
     ).toBe("hw-c296ccaaa8cea6ef0ec2e4511d0e0eb7");
+    expect(formatCanonicalHardwareId("darwin", "", "MacA.local", "x64")).toBe("hw-363ae8cd3478e2b7b4cca5e642b31345");
     expect(
       formatCanonicalHardwareId("win32", "11111111-2222-3333-4444-555555555555", "PC", "x64"),
     ).toBe(formatCanonicalHardwareId("windows", "11111111-2222-3333-4444-555555555555", "PC", "amd64"));
