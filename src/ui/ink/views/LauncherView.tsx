@@ -124,7 +124,7 @@ function LauncherViewInner({
   const isAgy = current.client.id === "agy";
   const seatAccess = useSeatWhitelistAccessState();
   const seatAllowed = seatAccess.allowed;
-  const agySeat = useAgySeatMode(isAgy, seatAllowed, { accessStatus: seatAccess.status, accessNotice: seatAccess.notice, cachedAllowed: seatAccess.preservedFromCacheOrConfig });
+  const agySeat = useAgySeatMode(isAgy, seatAllowed, { accessStatus: seatAccess.status, accessNotice: seatAccess.notice, cachedAllowed: seatAccess.preservedFromCacheOrConfig, cachedDenied: seatAccess.cachedDenied });
   const showProvider = !(isAgy && agySeat.mode !== "proxy");
   const optionRows = React.useMemo(() => {
     const rows = buildOptionRows(options, zh);

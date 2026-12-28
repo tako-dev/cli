@@ -1,5 +1,6 @@
 import http from "node:http";
 import https from "node:https";
+import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync } from "node:zlib";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,14 @@ import { canonicalizeSeatPath, homeSharedBridgeRecordPath } from "./ownership";
 export const DEFAULT_SEAT_GATEWAY_HOST = "seat.shiroha.tech";
 export const DEFAULT_TAKO_CONTROL_HOST = "tako.shiroha.tech";
 export const DEFAULT_NO_PROXY_ENTRIES = ["localhost", "127.0.0.1", "::1"] as const;
+
+const PROXY_ENV_KEYS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] as const;
+const SEAT_ACTIVE_ENV_KEYS = ["TAKO_SEAT_ACTIVE", "TAKO_AGY_SEAT_ACTIVE"] as const;
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+function stripIpv6Brackets(host: string): string {
+  return host.replace(/^\[|\]$/g, "");
+}
 
 export interface LocalSeatBridgeProxyDetection {
   detected: boolean;
@@ -32,7 +41,7 @@ export function extractHostname(raw?: string | null): string | null {
       ? trimmed
       : `https://${trimmed}`;
     const parsed = new URL(candidate);
-    const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    const host = stripIpv6Brackets(parsed.hostname.trim().toLowerCase());
     return host || null;
   } catch {
     return null;
@@ -47,7 +56,7 @@ function normalizeProxyOrigin(raw?: string | null): string | null {
       ? trimmed
       : `http://${trimmed}`;
     const parsed = new URL(candidate);
-    const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    const host = stripIpv6Brackets(parsed.hostname.trim().toLowerCase());
     if (!host) return null;
     const defaultPort = parsed.protocol === "https:" ? "443" : "80";
     const port = parsed.port || defaultPort;
@@ -59,7 +68,7 @@ function normalizeProxyOrigin(raw?: string | null): string | null {
 }
 
 export function isLoopbackHostname(host?: string | null): boolean {
-  const norm = String(host ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const norm = stripIpv6Brackets(String(host ?? "").trim().toLowerCase());
   return norm === "127.0.0.1" || norm === "localhost" || norm === "::1";
 }
 
@@ -86,29 +95,19 @@ export function buildSeatNoProxyValue(
   };
 
   for (const rawList of [baseEnv.NO_PROXY, baseEnv.no_proxy]) {
-    if (!rawList) continue;
-    for (const part of rawList.split(",")) {
-      pushEntry(part);
-    }
+    if (rawList) for (const part of rawList.split(",")) pushEntry(part);
   }
-
-  for (const entry of DEFAULT_NO_PROXY_ENTRIES) {
-    pushEntry(entry);
-  }
-
+  for (const entry of DEFAULT_NO_PROXY_ENTRIES) pushEntry(entry);
   pushEntry(extractHostname(gatewayUrl) ?? DEFAULT_SEAT_GATEWAY_HOST);
   pushEntry(DEFAULT_TAKO_CONTROL_HOST);
-
   for (const envUrl of [baseEnv.TAKO_SERVER, baseEnv.PROXY_BASE_URL]) {
     const host = extractHostname(envUrl);
     if (host) pushEntry(host);
   }
-
   for (const item of extraHosts) {
     const host = extractHostname(item) ?? item.trim().toLowerCase();
     if (host) pushEntry(host);
   }
-
   return out.join(",");
 }
 
@@ -116,7 +115,7 @@ export function isHostBypassedByNoProxy(
   targetHost: string,
   env: Record<string, string | undefined> = process.env,
 ): boolean {
-  const host = targetHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const host = stripIpv6Brackets(targetHost.trim().toLowerCase());
   if (!host) return false;
   const rawCombined = [env.NO_PROXY, env.no_proxy].filter(Boolean).join(",");
   if (!rawCombined.trim()) return false;
@@ -125,9 +124,12 @@ export function isHostBypassedByNoProxy(
     const entry = rawEntry.trim().toLowerCase();
     if (!entry) continue;
     if (entry === "*") return true;
-    const withoutPort = entry.startsWith("[")
-      ? entry.replace(/^\[([^\]]+)\](?::\d+)?$/, "$1")
-      : entry.replace(/:\d+$/, "");
+    let withoutPort = entry;
+    if (entry.startsWith("[")) {
+      withoutPort = entry.replace(/^\[([^\]]+)\](?::\d+)?$/, "$1");
+    } else if (/^[^:]+:\d+$/.test(entry)) {
+      withoutPort = entry.replace(/:\d+$/, "");
+    }
     if (!withoutPort) continue;
     if (withoutPort.startsWith(".")) {
       const suffix = withoutPort.slice(1);
@@ -236,7 +238,7 @@ export async function probeIsLocalSeatBridge(
   return await new Promise<boolean>((resolveProbe) => {
     const req = http.request(
       {
-        hostname: parsed.hostname,
+        hostname: stripIpv6Brackets(parsed.hostname),
         port: parsed.port ? Number(parsed.port) : 80,
         method: "GET",
         path: "/__tako_seat_health",
@@ -246,6 +248,10 @@ export async function probeIsLocalSeatBridge(
       (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (c: Buffer | string) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on("error", () => {
+          req.destroy();
+          resolveProbe(false);
+        });
         res.on("end", () => {
           try {
             const parsedBody = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
@@ -279,27 +285,52 @@ function normalizeRequestHeaders(raw?: HeadersInit): Record<string, string> {
   const out: Record<string, string> = {};
   if (!raw) return out;
   if (raw instanceof Headers) {
-    raw.forEach((v, k) => {
-      out[k] = v;
-    });
-    return out;
-  }
-  if (Array.isArray(raw)) {
-    for (const [k, v] of raw) {
-      out[k] = v;
-    }
-    return out;
-  }
-  for (const [k, v] of Object.entries(raw)) {
-    if (v !== undefined) out[k] = String(v);
+    raw.forEach((v, k) => { out[k] = v; });
+  } else if (Array.isArray(raw)) {
+    for (const [k, v] of raw) out[k] = v;
+  } else {
+    for (const [k, v] of Object.entries(raw)) if (v !== undefined) out[k] = String(v);
   }
   return out;
 }
 
+function decodeResponseBody(
+  buf: Buffer,
+  encodingHeader: string | string[] | undefined,
+): { body: Buffer; decoded: boolean } {
+  if (buf.length === 0 || !encodingHeader) return { body: buf, decoded: false };
+  const raw = Array.isArray(encodingHeader) ? encodingHeader.join(",") : encodingHeader;
+  const encodings = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s && s !== "identity");
+  if (encodings.length === 0) return { body: buf, decoded: false };
+  if (!encodings.every((e) => e === "gzip" || e === "x-gzip" || e === "deflate" || e === "br")) {
+    return { body: buf, decoded: false };
+  }
+  let current = buf;
+  for (const enc of encodings.reverse()) {
+    if (enc === "gzip" || enc === "x-gzip") {
+      current = gunzipSync(current);
+    } else if (enc === "deflate") {
+      try {
+        current = inflateSync(current);
+      } catch {
+        current = inflateRawSync(current);
+      }
+    } else if (enc === "br") {
+      current = brotliDecompressSync(current);
+    }
+  }
+  return { body: current, decoded: true };
+}
+
 /**
- * Direct HTTP/HTTPS transport built on node:http/node:https so requests completely ignore
+ * Single-hop direct HTTP/HTTPS transport built on node:http/node:https so requests ignore
  * process-level HTTP_PROXY / HTTPS_PROXY env vars (preventing self-proxy loops through local
- * tako-cli seat bridges).
+ * tako-cli seat bridges). Designed for single-hop control-plane calls: redirects are not followed
+ * automatically (pass `redirect: "manual"` to inspect 3xx responses, or `redirect: "error"` to
+ * reject 301/302/303/307/308 with a TypeError).
  */
 export async function directNodeFetch(
   input: string | URL | Request,
@@ -307,9 +338,13 @@ export async function directNodeFetch(
 ): Promise<Response> {
   const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
   const parsed = new URL(urlStr);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new TypeError(`directNodeFetch only supports http/https URLs, got: ${parsed.protocol}`);
+  }
   const isHttps = parsed.protocol === "https:";
   const reqFn = isHttps ? https.request : http.request;
   const method = (init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
+  const redirectMode = init?.redirect ?? (input instanceof Request ? input.redirect : undefined);
   const headers = normalizeRequestHeaders(
     init?.headers ?? (input instanceof Request ? input.headers : undefined),
   );
@@ -321,17 +356,16 @@ export async function directNodeFetch(
 
   let bodyBuf: Buffer | null = null;
   if (init?.body !== undefined && init?.body !== null) {
-    if (typeof init.body === "string") {
-      bodyBuf = Buffer.from(init.body, "utf8");
-    } else if (Buffer.isBuffer(init.body)) {
-      bodyBuf = init.body;
-    } else if (init.body instanceof Uint8Array) {
-      bodyBuf = Buffer.from(init.body);
-    } else if (init.body instanceof ArrayBuffer) {
-      bodyBuf = Buffer.from(init.body);
-    } else {
-      bodyBuf = Buffer.from(String(init.body), "utf8");
-    }
+    bodyBuf =
+      typeof init.body === "string"
+        ? Buffer.from(init.body, "utf8")
+        : Buffer.isBuffer(init.body)
+          ? init.body
+          : init.body instanceof Uint8Array
+            ? Buffer.from(init.body)
+            : init.body instanceof ArrayBuffer
+              ? Buffer.from(init.body)
+              : Buffer.from(String(init.body), "utf8");
     if (bodyBuf && !Object.keys(headers).some((k) => k.toLowerCase() === "content-length")) {
       headers["Content-Length"] = String(bodyBuf.length);
     }
@@ -355,36 +389,58 @@ export async function directNodeFetch(
     const req = reqFn(
       {
         protocol: parsed.protocol,
-        hostname: parsed.hostname,
+        hostname: stripIpv6Brackets(parsed.hostname),
         port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
         method,
         path: `${parsed.pathname}${parsed.search}`,
         headers,
       },
       (res) => {
+        const status = res.statusCode ?? 502;
+        if (redirectMode === "error" && REDIRECT_STATUS_CODES.has(status)) {
+          res.resume();
+          req.destroy();
+          finishReject(new TypeError(`Unexpected redirect response (HTTP ${status}) when redirect="error"`));
+          return;
+        }
         const chunks: Buffer[] = [];
         res.on("data", (c: Buffer | string) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        res.on("error", finishReject);
+        res.on("error", (err) => {
+          req.destroy();
+          finishReject(err);
+        });
         res.on("end", () => {
-          const status = res.statusCode ?? 502;
-          const respHeaders = new Headers();
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (v === undefined) continue;
-            if (Array.isArray(v)) {
-              for (const item of v) respHeaders.append(k, item);
-            } else {
-              respHeaders.set(k, v);
+          try {
+            const respHeaders = new Headers();
+            for (const [k, v] of Object.entries(res.headers)) {
+              if (v === undefined) continue;
+              if (Array.isArray(v)) {
+                for (const item of v) respHeaders.append(k, item);
+              } else {
+                respHeaders.set(k, v);
+              }
             }
+            const nullBodyStatus = status === 204 || status === 205 || status === 304;
+            let payload: Buffer | null = null;
+            if (!nullBodyStatus) {
+              const rawBody = Buffer.concat(chunks);
+              const { body, decoded } = decodeResponseBody(rawBody, res.headers["content-encoding"]);
+              payload = body;
+              if (decoded) {
+                respHeaders.delete("content-encoding");
+                respHeaders.delete("content-length");
+              }
+            }
+            finishResolve(
+              new Response(payload ? new Uint8Array(payload) : null, {
+                status,
+                statusText: res.statusMessage || "",
+                headers: respHeaders,
+              }),
+            );
+          } catch (err) {
+            finishReject(err);
           }
-          const nullBodyStatus = status === 204 || status === 205 || status === 304;
-          const payload = nullBodyStatus ? null : Buffer.concat(chunks);
-          finishResolve(
-            new Response(payload, {
-              status,
-              statusText: res.statusMessage || "",
-              headers: respHeaders,
-            }),
-          );
         });
       },
     );
@@ -438,42 +494,39 @@ export function resolveSeatControlFetch(
     knownBridgeProxyUrls: opts?.knownBridgeProxyUrls,
   });
   const directFn = opts?.directFetchFn ?? (directNodeFetch as unknown as typeof fetch);
+  const callDirect = async (input: string | URL | Request, init?: RequestInit) => {
+    try {
+      return await directFn(input, init);
+    } catch (directErr) {
+      throw wrapDirectSeatBypassError(directErr, detection.proxyUrl);
+    }
+  };
 
   if (detection.detected) {
-    return (async (input: string | URL | Request, init?: RequestInit) => {
-      try {
-        return await directFn(input, init);
-      } catch (err) {
-        throw wrapDirectSeatBypassError(err, detection.proxyUrl);
-      }
-    }) as typeof fetch;
+    return callDirect as typeof fetch;
   }
 
   if (detection.isLoopbackProxy && detection.proxyUrl) {
     const probeFn = opts?.probeBridgeFn ?? probeIsLocalSeatBridge;
     const baseFetch = opts?.baseFetchFn ?? fetchFn ?? fetch;
     return (async (input: string | URL | Request, init?: RequestInit) => {
+      let resp: Response;
       try {
-        const resp = await baseFetch(input, init);
-        if (resp.status === 404) {
-          const clonedText = await resp.clone().text().catch(() => "");
-          if (clonedText.includes("tako-cli seat bridge")) {
-            return await directFn(input, init);
-          }
-        }
-        return resp;
+        resp = await baseFetch(input, init);
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") throw err;
-        const isBridge = await probeFn(detection.proxyUrl!).catch(() => false);
-        if (isBridge) {
-          try {
-            return await directFn(input, init);
-          } catch (directErr) {
-            throw wrapDirectSeatBypassError(directErr, detection.proxyUrl);
-          }
+        if (await probeFn(detection.proxyUrl!).catch(() => false)) {
+          return await callDirect(input, init);
         }
         throw err;
       }
+      if (resp.status === 404) {
+        const clonedText = await resp.clone().text().catch(() => "");
+        if (clonedText.includes("tako-cli seat bridge")) {
+          return await callDirect(input, init);
+        }
+      }
+      return resp;
     }) as typeof fetch;
   }
 
@@ -481,31 +534,47 @@ export function resolveSeatControlFetch(
 }
 
 /**
+ * Checks whether `baseEnv` was inherited from an active cloud-seat bridge environment,
+ * without short-circuiting on NO_PROXY.
+ */
+export function hasInheritedSeatBridgeEnv(
+  baseEnv: Record<string, string | undefined>,
+  opts?: { knownBridgeProxyUrls?: string[] },
+): boolean {
+  if (baseEnv.TAKO_SEAT_ACTIVE === "1" || baseEnv.TAKO_AGY_SEAT_ACTIVE === "1") return true;
+  const loopbackProxies = PROXY_ENV_KEYS.map((k) => baseEnv[k]?.trim()).filter(
+    (v): v is string => Boolean(v && isLoopbackProxyUrl(v)),
+  );
+  if (loopbackProxies.length === 0) return false;
+  const known = opts?.knownBridgeProxyUrls ?? readKnownSharedBridgeProxyUrls(baseEnv);
+  if (known.length === 0) return false;
+  const knownOrigins = new Set(known.map((item) => normalizeProxyOrigin(item)).filter(Boolean));
+  return loopbackProxies.some((val) => {
+    const norm = normalizeProxyOrigin(val);
+    return Boolean(norm && knownOrigins.has(norm));
+  });
+}
+
+/**
  * Cleans inherited local seat-bridge proxy variables when spawning a fresh seat daemon
- * from inside an active cloud-seat terminal, and ensures NO_PROXY covers gateway/tako hosts.
+ * from inside an active cloud-seat terminal, while preserving external user proxies
+ * (e.g. Clash or corporate proxies) without forcing gateway hosts into NO_PROXY.
  */
 export function buildSeatDaemonSpawnEnv(
   baseEnv: Record<string, string | undefined>,
   gatewayUrl: string,
+  opts?: { knownBridgeProxyUrls?: string[] },
 ): Record<string, string | undefined> {
   const nextEnv: Record<string, string | undefined> = { ...baseEnv };
-  const detection = detectLocalSeatBridgeProxy(gatewayUrl, baseEnv);
-  if (detection.detected) {
-    for (const k of [
-      "HTTPS_PROXY",
-      "https_proxy",
-      "HTTP_PROXY",
-      "http_proxy",
-      "ALL_PROXY",
-      "all_proxy",
-      "TAKO_SEAT_ACTIVE",
-      "TAKO_AGY_SEAT_ACTIVE",
-    ]) {
-      delete nextEnv[k];
-    }
+  const inheritedBridge = hasInheritedSeatBridgeEnv(baseEnv, opts);
+  if (inheritedBridge) {
+    for (const k of [...PROXY_ENV_KEYS, ...SEAT_ACTIVE_ENV_KEYS]) delete nextEnv[k];
   }
-  const noProxy = buildSeatNoProxyValue(nextEnv, gatewayUrl);
-  nextEnv.NO_PROXY = noProxy;
-  nextEnv.no_proxy = noProxy;
+  const hasExternalProxy = !inheritedBridge && PROXY_ENV_KEYS.some((k) => Boolean(baseEnv[k]?.trim()));
+  if (!hasExternalProxy) {
+    const noProxy = buildSeatNoProxyValue(nextEnv, gatewayUrl);
+    nextEnv.NO_PROXY = noProxy;
+    nextEnv.no_proxy = noProxy;
+  }
   return nextEnv;
 }

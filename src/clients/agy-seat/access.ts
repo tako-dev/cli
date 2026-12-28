@@ -37,6 +37,7 @@ export interface SeatWhitelistState {
   allowed: boolean;
   status: "loading" | SeatAccessStatus;
   preservedFromCacheOrConfig: boolean;
+  cachedDenied?: boolean;
   notice: string | null;
 }
 
@@ -133,10 +134,16 @@ export function resolveInitialSeatWhitelistState(opts: {
   if (!opts.hasToken) {
     return { allowed: false, status: "denied", preservedFromCacheOrConfig: false, notice: null };
   }
-  if (opts.savedMode === "cloud" || opts.cached?.allowed === true) {
+  if (opts.cached?.allowed === true || (opts.cached === null && opts.savedMode === "cloud")) {
     return { allowed: true, status: "loading", preservedFromCacheOrConfig: true, notice: null };
   }
-  return { allowed: false, status: "loading", preservedFromCacheOrConfig: false, notice: null };
+  return {
+    allowed: false,
+    status: "loading",
+    preservedFromCacheOrConfig: false,
+    ...(opts.cached?.allowed === false ? { cachedDenied: true } : {}),
+    notice: null,
+  };
 }
 
 export function resolveProbedSeatWhitelistState(opts: {
@@ -151,7 +158,7 @@ export function resolveProbedSeatWhitelistState(opts: {
   if (opts.probe.status === "denied") {
     return { allowed: false, status: "denied", preservedFromCacheOrConfig: false, notice: null };
   }
-  if (opts.savedMode === "cloud" || opts.cached?.allowed === true) {
+  if (opts.cached?.allowed === true || (opts.cached === null && opts.savedMode === "cloud")) {
     return {
       allowed: true,
       status: "network_error",
@@ -162,14 +169,22 @@ export function resolveProbedSeatWhitelistState(opts: {
           : "云端坐席网络较慢，暂保留上次坐席状态",
     };
   }
-  return { allowed: false, status: "network_error", preservedFromCacheOrConfig: false, notice: null };
+  return {
+    allowed: false,
+    status: "network_error",
+    preservedFromCacheOrConfig: false,
+    ...(opts.cached?.allowed === false ? { cachedDenied: true } : {}),
+    notice: null,
+  };
 }
 
 export function shouldPreserveCloudMode(
   savedMode: "proxy" | "cloud" | "local",
   accessStatus: "loading" | SeatAccessStatus = "allowed",
   cachedAllowed = false,
+  cachedDenied = false,
 ): boolean {
+  if (cachedDenied) return false;
   return (accessStatus === "loading" || accessStatus === "network_error") && (savedMode === "cloud" || cachedAllowed);
 }
 

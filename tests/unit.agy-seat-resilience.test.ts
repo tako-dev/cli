@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +16,10 @@ import {
   detectLocalSeatBridgeProxy,
   directNodeFetch,
   formatSeatAccountDisplay,
+  hasInheritedSeatBridgeEnv,
+  isHostBypassedByNoProxy,
   isMaskedSeatAccountCode,
+  probeIsLocalSeatBridge,
   readCachedSeatAccess,
   resolveInitialSeatWhitelistState,
   resolveProbedSeatWhitelistState,
@@ -24,6 +28,7 @@ import {
 } from "../src/clients/agy-seat";
 import {
   applyAgySeatModeSync,
+  formatAgySeatSummary,
   getSavedAgySeatMode,
   normalizeAgySeatMode,
   persistAgySeatMode,
@@ -703,4 +708,296 @@ describe("Bug 3: Hide raw internal account_code in CLI banners & user-facing dis
       }
     });
   }, 15_000);
+});
+
+describe("QA R2 fixes: decompression, cached-denied precedence, daemon spawn env, IPv6, redirects, and summary loading", () => {
+  test("P1-1: directNodeFetch decompresses gzip/x-gzip/deflate/br, strips encoding headers, rejects non-http(s), and handles 204/corrupt bodies", async () => {
+    const payload = JSON.stringify({ ok: true, allowed: true, items: ["alpha", "beta"] });
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/gzip") {
+        const body = gzipSync(payload);
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Encoding": "gzip",
+          "Content-Length": String(body.length),
+        });
+        res.end(body);
+        return;
+      }
+      if (req.url === "/x-gzip") {
+        const body = gzipSync(payload);
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "x-gzip" });
+        res.end(body);
+        return;
+      }
+      if (req.url === "/br") {
+        const body = brotliCompressSync(payload);
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Encoding": "br",
+          "Content-Length": String(body.length),
+        });
+        res.end(body);
+        return;
+      }
+      if (req.url === "/deflate") {
+        const body = deflateSync(payload);
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "deflate" });
+        res.end(body);
+        return;
+      }
+      if (req.url === "/deflate-raw") {
+        const body = deflateRawSync(payload);
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "deflate" });
+        res.end(body);
+        return;
+      }
+      if (req.url === "/204") {
+        res.writeHead(204, { "Content-Encoding": "gzip" });
+        res.end();
+        return;
+      }
+      if (req.url === "/corrupt-gzip") {
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
+        res.end(Buffer.from("not-valid-gzip-bytes"));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    try {
+      for (const path of ["/gzip", "/x-gzip", "/br", "/deflate", "/deflate-raw"]) {
+        const resp = await directNodeFetch(`${base}${path}`);
+        expect(resp.status).toBe(200);
+        expect(resp.headers.get("content-encoding")).toBeNull();
+        expect(resp.headers.get("content-length")).toBeNull();
+        expect(await resp.json()).toEqual({ ok: true, allowed: true, items: ["alpha", "beta"] });
+      }
+      const noContent = await directNodeFetch(`${base}/204`);
+      expect(noContent.status).toBe(204);
+      expect(await noContent.text()).toBe("");
+
+      await expect(directNodeFetch(`${base}/corrupt-gzip`)).rejects.toThrow();
+      await expect(directNodeFetch("file:///tmp/test.txt")).rejects.toThrow(TypeError);
+      await expect(directNodeFetch("ftp://example.com/resource")).rejects.toThrow(TypeError);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  test("P1-2: explicit cached allowed=false is never overridden by savedMode=cloud during loading or network_error", () => {
+    const deniedCache = {
+      version: 1 as const,
+      gateway: "gw-hash",
+      identity: "id-hash",
+      allowed: false,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    const initDenied = resolveInitialSeatWhitelistState({
+      savedMode: "cloud",
+      cached: deniedCache,
+      hasToken: true,
+    });
+    expect(initDenied.allowed).toBe(false);
+    expect(initDenied.status).toBe("loading");
+    expect(initDenied.preservedFromCacheOrConfig).toBe(false);
+    expect(initDenied.cachedDenied).toBe(true);
+
+    const probedDenied = resolveProbedSeatWhitelistState({
+      probe: { allowed: false, status: "network_error", error: "ETIMEDOUT" },
+      savedMode: "cloud",
+      cached: deniedCache,
+      zh: true,
+    });
+    expect(probedDenied.allowed).toBe(false);
+    expect(probedDenied.status).toBe("network_error");
+    expect(probedDenied.preservedFromCacheOrConfig).toBe(false);
+    expect(probedDenied.cachedDenied).toBe(true);
+    expect(probedDenied.notice).toBeNull();
+
+    expect(resolveEffectiveAgySeatAllowed("cloud", false, "loading", false, true)).toBe(false);
+    expect(resolveEffectiveAgySeatAllowed("cloud", false, "network_error", false, true)).toBe(false);
+
+    // When cached === null, savedMode="cloud" still keeps loading & network_error protection
+    expect(
+      resolveInitialSeatWhitelistState({ savedMode: "cloud", cached: null, hasToken: true }).allowed,
+    ).toBe(true);
+    expect(
+      resolveProbedSeatWhitelistState({
+        probe: { allowed: false, status: "network_error" },
+        savedMode: "cloud",
+        cached: null,
+        zh: true,
+      }).allowed,
+    ).toBe(true);
+  });
+
+  test("P1-3: buildSeatDaemonSpawnEnv strips inherited seat-bridge env even when NO_PROXY has gateway, and preserves external user proxies", () => {
+    // 1) New seat terminal already includes seat.shiroha.tech in NO_PROXY
+    const modernSeatEnv = {
+      TAKO_SEAT_ACTIVE: "1",
+      TAKO_AGY_SEAT_ACTIVE: "1",
+      HTTPS_PROXY: "http://127.0.0.1:54321",
+      https_proxy: "http://127.0.0.1:54321",
+      HTTP_PROXY: "http://127.0.0.1:54321",
+      ALL_PROXY: "http://127.0.0.1:54321",
+      NO_PROXY: "localhost,127.0.0.1,::1,seat.shiroha.tech,tako.shiroha.tech",
+    };
+    expect(hasInheritedSeatBridgeEnv(modernSeatEnv, { knownBridgeProxyUrls: [] })).toBe(true);
+    const cleanedModern = buildSeatDaemonSpawnEnv(modernSeatEnv, "https://seat.shiroha.tech", {
+      knownBridgeProxyUrls: [],
+    });
+    expect(cleanedModern.HTTPS_PROXY).toBeUndefined();
+    expect(cleanedModern.https_proxy).toBeUndefined();
+    expect(cleanedModern.HTTP_PROXY).toBeUndefined();
+    expect(cleanedModern.ALL_PROXY).toBeUndefined();
+    expect(cleanedModern.TAKO_SEAT_ACTIVE).toBeUndefined();
+    expect(cleanedModern.TAKO_AGY_SEAT_ACTIVE).toBeUndefined();
+    expect(cleanedModern.NO_PROXY).toContain("seat.shiroha.tech");
+    expect(cleanedModern.no_proxy).toContain("tako.shiroha.tech");
+
+    // 2) Shared-bridge port matched without TAKO_SEAT_ACTIVE, even with gateway in NO_PROXY
+    const sharedBridgeEnv = {
+      HTTPS_PROXY: "http://127.0.0.1:59998",
+      NO_PROXY: "localhost,127.0.0.1,::1,seat.shiroha.tech",
+    };
+    expect(
+      hasInheritedSeatBridgeEnv(sharedBridgeEnv, { knownBridgeProxyUrls: ["http://127.0.0.1:59998"] }),
+    ).toBe(true);
+    const cleanedShared = buildSeatDaemonSpawnEnv(sharedBridgeEnv, "https://seat.shiroha.tech", {
+      knownBridgeProxyUrls: ["http://127.0.0.1:59998"],
+    });
+    expect(cleanedShared.HTTPS_PROXY).toBeUndefined();
+    expect(cleanedShared.NO_PROXY).toContain("seat.shiroha.tech");
+
+    // 3) External Clash proxy (no TAKO_SEAT_ACTIVE, not a shared-bridge port) is preserved without forcing gateway into NO_PROXY
+    const clashEnv = {
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      NO_PROXY: "localhost,127.0.0.1",
+    };
+    const preservedClash = buildSeatDaemonSpawnEnv(clashEnv, "https://seat.shiroha.tech", {
+      knownBridgeProxyUrls: [],
+    });
+    expect(preservedClash.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
+    expect(preservedClash.NO_PROXY).toBe("localhost,127.0.0.1");
+    expect(preservedClash.NO_PROXY).not.toContain("seat.shiroha.tech");
+    expect(preservedClash.no_proxy).toBeUndefined();
+
+    // 4) Corporate HTTP proxy is preserved without injecting gateway into NO_PROXY
+    const corpEnv = { HTTPS_PROXY: "http://corp-proxy.internal:8080" };
+    const preservedCorp = buildSeatDaemonSpawnEnv(corpEnv, "https://seat.shiroha.tech", {
+      knownBridgeProxyUrls: [],
+    });
+    expect(preservedCorp.HTTPS_PROXY).toBe("http://corp-proxy.internal:8080");
+    expect(preservedCorp.NO_PROXY).toBeUndefined();
+  });
+
+  test("P2-4: IPv6 ::1 NO_PROXY matching and bracket stripping for probeIsLocalSeatBridge & directNodeFetch", async () => {
+    expect(isHostBypassedByNoProxy("::1", { NO_PROXY: "::1" })).toBe(true);
+    expect(isHostBypassedByNoProxy("[::1]", { NO_PROXY: "::1" })).toBe(true);
+    expect(isHostBypassedByNoProxy("::1", { NO_PROXY: "[::1]:8080" })).toBe(true);
+    expect(isHostBypassedByNoProxy("2001:db8::1", { NO_PROXY: "2001:db8::1" })).toBe(true);
+    expect(isHostBypassedByNoProxy("example.com", { NO_PROXY: "example.com:8443" })).toBe(true);
+    expect(isHostBypassedByNoProxy("other.example", { NO_PROXY: "::1" })).toBe(false);
+
+    // Exercise real [::1] socket when IPv6 loopback is available on the host
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/__tako_seat_health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, service: "tako-cli-seat-bridge" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, ipv6: true }));
+    });
+    const bound = await new Promise<boolean>((resolveBind) => {
+      srv.once("error", () => resolveBind(false));
+      srv.listen(0, "::1", () => resolveBind(true));
+    });
+    if (bound) {
+      const port = (srv.address() as AddressInfo).port;
+      try {
+        expect(await probeIsLocalSeatBridge(`http://[::1]:${port}`)).toBe(true);
+        const resp = await directNodeFetch(`http://[::1]:${port}/ping`);
+        expect(resp.status).toBe(200);
+        expect(await resp.json()).toEqual({ ok: true, ipv6: true });
+      } finally {
+        await new Promise<void>((r) => srv.close(() => r()));
+      }
+    }
+  });
+
+  test("P2-5: directNodeFetch enforces redirect=error and resolveSeatControlFetch wraps 404 direct fallback errors consistently", async () => {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(302, { Location: "https://seat.shiroha.tech/next" });
+      res.end();
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    try {
+      await expect(directNodeFetch(`${base}/redir`, { redirect: "error" })).rejects.toThrow(TypeError);
+      const manual = await directNodeFetch(`${base}/redir`, { redirect: "manual" });
+      expect(manual.status).toBe(302);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+
+    let directCalls = 0;
+    let probeCalls = 0;
+    const controlFetch = resolveSeatControlFetch("http://seat.shiroha.tech", undefined, {
+      env: { HTTP_PROXY: "http://127.0.0.1:54321", NO_PROXY: "localhost,127.0.0.1" },
+      knownBridgeProxyUrls: [],
+      baseFetchFn: (async () => new Response("tako-cli seat bridge", { status: 404 })) as unknown as typeof fetch,
+      probeBridgeFn: async () => {
+        probeCalls++;
+        return true;
+      },
+      directFetchFn: (async () => {
+        directCalls++;
+        throw new Error("EHOSTUNREACH");
+      }) as unknown as typeof fetch,
+    });
+    await expect(controlFetch("http://seat.shiroha.tech/api/v1/carpool/access")).rejects.toThrow(
+      /本机云端坐席桥接.*EHOSTUNREACH.*NO_PROXY/,
+    );
+    expect(directCalls).toBe(1);
+    expect(probeCalls).toBe(0);
+  });
+
+  test("P2-6: cloud summary stays non-unpaid when hall failed to load (loaded = !loading && hall !== null)", () => {
+    const failedLoad = formatAgySeatSummary(
+      {
+        mode: "cloud",
+        loaded: false,
+        totalSeats: 0,
+        window5hPct: -1,
+        window7dPct: -1,
+        quotaKnown: false,
+        devicesUsed: 0,
+        deviceLimit: 0,
+      },
+      true,
+    );
+    expect(failedLoad.needsPurchase).toBe(false);
+    expect(failedLoad.badge).not.toContain("未开通");
+
+    const realZeroSeats = formatAgySeatSummary(
+      {
+        mode: "cloud",
+        loaded: true,
+        totalSeats: 0,
+        window5hPct: -1,
+        window7dPct: -1,
+        quotaKnown: false,
+        devicesUsed: 0,
+        deviceLimit: 0,
+      },
+      true,
+    );
+    expect(realZeroSeats.needsPurchase).toBe(true);
+    expect(realZeroSeats.badge).toContain("未开通");
+  });
 });

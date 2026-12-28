@@ -20,6 +20,7 @@ export {
   detectLocalSeatBridgeProxy,
   directNodeFetch,
   extractHostname,
+  hasInheritedSeatBridgeEnv,
   isHostBypassedByNoProxy,
   isLoopbackHostname,
   isLoopbackProxyUrl,

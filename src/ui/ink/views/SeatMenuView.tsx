@@ -248,7 +248,7 @@ export function SeatMenuView({
   const summaryView = formatAgySeatSummary(
     {
       mode,
-      loaded: !loading,
+      loaded: !loading && hall !== null,
       totalSeats: myGem?.total_seats ?? 0,
       window5hPct: myGem?.usable_5h_pct ?? -1,
       window7dPct: myGem?.usable_7d_pct ?? -1,
