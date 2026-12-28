@@ -19,11 +19,12 @@ import { LauncherOptionsSection, ProviderBadge } from "../src/ui/ink/views/Launc
 import type { OptionRow } from "../src/ui/shared/types";
 
 describe("agy-seat TUI 3-way run mode & whitelist access", () => {
-  test("checkSeatAccess returns allowed=true for whitelisted token and fails closed otherwise", async () => {
+  test("checkSeatAccess returns allowed/denied/network_error statuses accurately", async () => {
     const okFetch = (async () =>
       new Response(JSON.stringify({ ok: true, allowed: true, user_id: 7 }), { status: 200 })) as unknown as typeof fetch;
     expect(await checkSeatAccess("https://seat.shiroha.tech", "sk-test", okFetch)).toEqual({
       allowed: true,
+      status: "allowed",
       userId: 7,
     });
 
@@ -31,18 +32,23 @@ describe("agy-seat TUI 3-way run mode & whitelist access", () => {
       new Response(JSON.stringify({ ok: true, allowed: false }), { status: 200 })) as unknown as typeof fetch;
     expect(await checkSeatAccess("https://seat.shiroha.tech", "sk-other", deniedFetch)).toEqual({
       allowed: false,
-      userId: undefined,
+      status: "denied",
     });
 
     const errFetch = (async () => {
       throw new Error("network down");
     }) as unknown as typeof fetch;
-    expect(await checkSeatAccess("https://seat.shiroha.tech", "sk-test", errFetch)).toEqual({
+    expect(
+      await checkSeatAccess("https://seat.shiroha.tech", "sk-test", errFetch, { retryDelayMs: 0 }),
+    ).toEqual({
       allowed: false,
+      status: "network_error",
+      error: "network down",
     });
 
     expect(await checkSeatAccess("https://seat.shiroha.tech", "", okFetch)).toEqual({
       allowed: false,
+      status: "denied",
     });
   });
 

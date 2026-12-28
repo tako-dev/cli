@@ -6,7 +6,6 @@ import { AGY_SKIP_PERMISSIONS_FLAG } from "../../../clients/agy";
 import { formatSeatError } from "../../../clients/agy-seat/cli-args";
 import {
   buildDeviceFingerprint,
-  checkSeatAccess,
   getCarpoolHall,
   getMySeat,
   releaseSeat,
@@ -28,6 +27,7 @@ import {
   SEAT_PURCHASE_URL,
   type AgySeatMode,
 } from "../../../clients/agy-seat/mode";
+export { useSeatWhitelistAccess, useSeatWhitelistAccessState } from "../../../clients/agy-seat/mode";
 import type { AgyShimResult } from "../../../clients/agy-seat/shim";
 import { resolveSeatBackupStateDir } from "../../../clients/agy-seat/ownership";
 import {
@@ -154,32 +154,6 @@ export function buildSeatMenuItems(
   return items;
 }
 
-export function useSeatWhitelistAccess(): boolean {
-  const [allowed, setAllowed] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    try {
-      const creds = resolveSeatCredentials({});
-      if (!creds.token) return;
-      checkSeatAccess(creds.gatewayUrl, creds.token)
-        .then((res) => {
-          if (!cancelled) setAllowed(res.allowed);
-        })
-        .catch(() => {
-          if (!cancelled) setAllowed(false);
-        });
-    } catch {
-      // fail closed
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  return allowed;
-}
-
 export function resolveSeatShimSyncFeedback(
   shimRes: AgyShimResult | null,
   zh: boolean,
@@ -274,7 +248,7 @@ export function SeatMenuView({
   const summaryView = formatAgySeatSummary(
     {
       mode,
-      loaded: !loading,
+      loaded: !loading && hall !== null,
       totalSeats: myGem?.total_seats ?? 0,
       window5hPct: myGem?.usable_5h_pct ?? -1,
       window7dPct: myGem?.usable_7d_pct ?? -1,

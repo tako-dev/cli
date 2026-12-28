@@ -10,6 +10,16 @@ import {
   type MySeatSummary,
   type PoolSummary,
 } from "./gateway-client";
+import {
+  checkSeatAccess,
+  readCachedSeatAccess,
+  resolveInitialSeatWhitelistState,
+  resolveProbedSeatWhitelistState,
+  shouldPreserveCloudMode,
+  type SeatAccessStatus,
+  type SeatWhitelistState,
+} from "./access";
+import { getLocale } from "../../i18n";
 import { syncAgySeatShimForMode, type AgyShimResult } from "./shim";
 import { inspectLocalSeatHealth } from "./shared-bridge-state";
 
@@ -230,7 +240,106 @@ export function maybeSyncAgySeatShim(mode: AgySeatMode): AgyShimResult | null {
   }
 }
 
-export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeState {
+export function resolveEffectiveAgySeatAllowed(
+  savedMode: AgySeatMode,
+  seatAllowed: boolean,
+  accessStatus: "loading" | SeatAccessStatus = "allowed",
+  cachedAllowed = false,
+  cachedDenied = false,
+): boolean {
+  if (seatAllowed) return true;
+  return shouldPreserveCloudMode(savedMode, accessStatus, cachedAllowed, cachedDenied);
+}
+
+export interface AgySeatAccessOptions {
+  accessStatus?: "loading" | SeatAccessStatus;
+  accessNotice?: string | null;
+  cachedAllowed?: boolean;
+  cachedDenied?: boolean;
+}
+
+export function applyAgySeatModeSync(opts: {
+  nextMode: AgySeatMode;
+  currentSavedMode: AgySeatMode;
+  seatAllowed: boolean;
+  accessStatus?: "loading" | SeatAccessStatus;
+  cachedAllowed?: boolean;
+  cachedDenied?: boolean;
+  configPath?: string;
+  syncShim?: (mode: AgySeatMode) => AgyShimResult | null;
+}): { mode: AgySeatMode; persisted: boolean; shimResult: AgyShimResult | null } {
+  const effectiveAllowed = resolveEffectiveAgySeatAllowed(
+    opts.currentSavedMode,
+    opts.seatAllowed,
+    opts.accessStatus ?? "allowed",
+    opts.cachedAllowed ?? false,
+    opts.cachedDenied ?? false,
+  );
+  const safe = normalizeAgySeatMode(opts.nextMode, effectiveAllowed);
+  // Never downgrade a persisted cloud mode to proxy or uninstall the shim while access check is still loading or errored.
+  if (
+    opts.currentSavedMode === "cloud" &&
+    safe === "proxy" &&
+    (opts.accessStatus === "loading" || opts.accessStatus === "network_error") &&
+    !opts.seatAllowed &&
+    !opts.cachedDenied
+  ) {
+    return { mode: "cloud", persisted: false, shimResult: null };
+  }
+  persistAgySeatMode(safe, opts.configPath ?? CONFIG_PATH);
+  const shimFn = opts.syncShim ?? maybeSyncAgySeatShim;
+  return { mode: safe, persisted: true, shimResult: shimFn(safe) };
+}
+
+export function useSeatWhitelistAccessState(): SeatWhitelistState {
+  const zh = getLocale() === "zh";
+  const [state, setState] = useState<SeatWhitelistState>(() => {
+    try {
+      const creds = resolveSeatCredentials({});
+      const savedMode = getSavedAgySeatMode(CONFIG_PATH, true);
+      const cached = readCachedSeatAccess(creds.stateDir, creds.gatewayUrl, creds.token);
+      return resolveInitialSeatWhitelistState({ savedMode, cached, hasToken: Boolean(creds.token) });
+    } catch {
+      return { allowed: false, status: "loading", preservedFromCacheOrConfig: false, notice: null };
+    }
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    try {
+      const creds = resolveSeatCredentials({});
+      if (!creds.token) return;
+      const savedMode = getSavedAgySeatMode(CONFIG_PATH, true);
+      const cached = readCachedSeatAccess(creds.stateDir, creds.gatewayUrl, creds.token);
+      checkSeatAccess(creds.gatewayUrl, creds.token, undefined, { cacheStateDir: creds.stateDir })
+        .then((res) => {
+          if (!cancelled) setState(resolveProbedSeatWhitelistState({ probe: res, savedMode, cached, zh }));
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setState(resolveProbedSeatWhitelistState({ probe: { allowed: false, status: "network_error" }, savedMode, cached, zh }));
+          }
+        });
+    } catch {
+      // keep initial safe state
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [zh]);
+
+  return state;
+}
+
+export function useSeatWhitelistAccess(): boolean {
+  return useSeatWhitelistAccessState().allowed;
+}
+
+export function useAgySeatMode(
+  isAgy: boolean,
+  rawSeatAllowed = true,
+  accessOpts?: AgySeatAccessOptions,
+): AgySeatModeState {
   const [rawMode, setRawMode] = useState<AgySeatMode>(() => getSavedAgySeatMode(CONFIG_PATH, true));
   const rawModeRef = useRef<AgySeatMode>(rawMode);
   rawModeRef.current = rawMode;
@@ -239,6 +348,10 @@ export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeS
   const [poolSummary, setPoolSummary] = useState<PoolSummary | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const accessStatus = accessOpts?.accessStatus ?? "allowed";
+  const cachedAllowed = accessOpts?.cachedAllowed ?? false;
+  const cachedDenied = accessOpts?.cachedDenied ?? false;
+  const seatAllowed = resolveEffectiveAgySeatAllowed(rawMode, rawSeatAllowed, accessStatus, cachedAllowed, cachedDenied);
   const mode = normalizeAgySeatMode(rawMode, seatAllowed);
 
   useEffect(() => {
@@ -267,10 +380,10 @@ export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeS
           setLoaded(true);
         })
         .catch(() => {
-          if (!cancelled) setLoaded(true);
+          // Keep loaded=false on network error so cloud mode does not falsely report 0 seats / unpaid.
         });
     } catch {
-      setLoaded(true);
+      // Keep loaded=false on unexpected local/network error.
     }
     return () => {
       cancelled = true;
@@ -279,34 +392,47 @@ export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeS
 
   const setMode = useCallback(
     (next: AgySeatMode) => {
-      const safe = normalizeAgySeatMode(next, seatAllowed);
-      rawModeRef.current = safe;
-      setRawMode(safe);
-      persistAgySeatMode(safe);
-      const shimRes = maybeSyncAgySeatShim(safe);
+      const applied = applyAgySeatModeSync({
+        nextMode: next,
+        currentSavedMode: rawModeRef.current,
+        seatAllowed,
+        accessStatus,
+        cachedAllowed,
+        cachedDenied,
+      });
+      rawModeRef.current = applied.mode;
+      setRawMode(applied.mode);
+      const shimRes = applied.shimResult;
       if (shimRes && (shimRes.status === "overwritten_externally" || shimRes.status === "missing_backup" || shimRes.status === "error")) {
         setNotice(shimRes.message);
       } else {
         setNotice(null);
       }
     },
-    [seatAllowed],
+    [seatAllowed, accessStatus, cachedAllowed, cachedDenied],
   );
 
   const toggleMode = useCallback((): AgySeatMode => {
     const cur = normalizeAgySeatMode(rawModeRef.current, seatAllowed);
     const nextMode = nextAgySeatMode(cur, seatAllowed);
-    rawModeRef.current = nextMode;
-    setRawMode(nextMode);
-    persistAgySeatMode(nextMode);
-    const shimRes = maybeSyncAgySeatShim(nextMode);
+    const applied = applyAgySeatModeSync({
+      nextMode,
+      currentSavedMode: rawModeRef.current,
+      seatAllowed,
+      accessStatus,
+      cachedAllowed,
+      cachedDenied,
+    });
+    rawModeRef.current = applied.mode;
+    setRawMode(applied.mode);
+    const shimRes = applied.shimResult;
     if (shimRes && (shimRes.status === "overwritten_externally" || shimRes.status === "missing_backup" || shimRes.status === "error")) {
       setNotice(shimRes.message);
     } else {
       setNotice(null);
     }
-    return nextMode;
-  }, [seatAllowed]);
+    return applied.mode;
+  }, [seatAllowed, accessStatus, cachedAllowed, cachedDenied]);
 
   const openPurchasePage = useCallback(() => {
     openExternalUrl(SEAT_PURCHASE_URL);
@@ -334,7 +460,7 @@ export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeS
     hasActiveLease: Boolean(mySummary?.has_active_lease),
     minPurchaseSeats: poolSummary?.min_purchase_seats ?? 4,
     unitPriceCNY: poolSummary?.unit_price_cny ?? 75,
-    notice,
+    notice: notice ?? (mode === "cloud" ? accessOpts?.accessNotice ?? null : null),
     toggleMode,
     setMode,
     openPurchasePage,
