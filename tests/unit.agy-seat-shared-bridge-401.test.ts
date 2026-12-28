@@ -118,11 +118,26 @@ async function probeOnce(spec: { host?: string; method?: string; path: string; b
       const chunks: Buffer[] = [];
       sock.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
       sock.on("end", () => {
-        const text = Buffer.concat(chunks).toString("utf8");
-        const sep = text.indexOf("\\r\\n\\r\\n");
-        const statusLine = text.slice(0, sep).split("\\r\\n")[0] || "";
+        const rawBuf = Buffer.concat(chunks);
+        const sep = rawBuf.indexOf("\\r\\n\\r\\n");
+        const headText = (sep === -1 ? rawBuf : rawBuf.subarray(0, sep)).toString("latin1");
+        const statusLine = headText.split("\\r\\n")[0] || "";
         const status = Number(statusLine.split(" ")[1] || 0);
-        resolve({ status, body: sep === -1 ? "" : text.slice(sep + 4) });
+        let bodyBuf = sep === -1 ? Buffer.alloc(0) : rawBuf.subarray(sep + 4);
+        if (/^transfer-encoding:\\s*chunked/im.test(headText)) {
+          const out: Buffer[] = [];
+          let pos = 0;
+          while (pos < bodyBuf.length) {
+            const lineEnd = bodyBuf.indexOf("\\r\\n", pos);
+            if (lineEnd === -1) break;
+            const size = Number.parseInt(bodyBuf.subarray(pos, lineEnd).toString("latin1").split(";")[0]!.trim(), 16);
+            if (!Number.isFinite(size) || size <= 0) break;
+            out.push(bodyBuf.subarray(lineEnd + 2, lineEnd + 2 + size));
+            pos = lineEnd + 2 + size + 2;
+          }
+          bodyBuf = Buffer.concat(out);
+        }
+        resolve({ status, body: bodyBuf.toString("utf8") });
       });
     };
     raw.on("data", onHead);
@@ -352,11 +367,13 @@ async function startRevocableSeatGateway() {
             res.end(JSON.stringify({ error: { code: 401, message: "TAKO_SEAT_EXPIRED" } }));
             return;
           }
+          const payload = JSON.stringify({ ok: true, lease_id: currentLeaseId, lease: currentToken, url });
           res.writeHead(200, {
             "Content-Type": "application/json",
+            "Content-Length": String(Buffer.byteLength(payload)),
             "X-Tako-Seat-Account": currentAccount,
           });
-          res.end(JSON.stringify({ ok: true, lease_id: currentLeaseId, lease: currentToken, url }));
+          res.end(payload);
           return;
         }
 
