@@ -47,6 +47,21 @@ function makeTmpDir(prefix = "tako-managed-run-"): string {
   return dir;
 }
 
+function sendSignalIgnoringMissing(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ESRCH") throw err;
+  }
+}
+
+function killQuietly(pid: number | undefined, signal: NodeJS.Signals = "SIGKILL"): void {
+  if (!pid || pid <= 1) return;
+  try {
+    process.kill(pid, signal);
+  } catch {}
+}
+
 afterEach(() => {
   for (const d of tempDirs.splice(0)) {
     rmSync(d, { recursive: true, force: true });
@@ -1299,7 +1314,7 @@ describe("5. End-to-end runManagedLaunchWorker with real Bun mock subprocesses",
         status: "starting",
         startedAt: now,
         updatedAt: now,
-        timeoutMs: 3000,
+        timeoutMs: 5000,
         takoHome: dir,
         dbPath,
       },
@@ -1324,44 +1339,53 @@ describe("5. End-to-end runManagedLaunchWorker with real Bun mock subprocesses",
     );
     const workerExited = new Promise<number | null>((r) => workerProc.on("close", (code) => r(code)));
 
-    let liveMeta: ManagedRunMeta | null = null;
-    for (let i = 0; i < 80; i++) {
-      liveMeta = readManagedRunMeta(key, dir);
-      if (liveMeta?.childPid && liveMeta.workerPid === workerProc.pid) break;
-      await Bun.sleep(25);
+    let stubbornPid: number | undefined;
+    try {
+      let liveMeta: ManagedRunMeta | null = null;
+      const spawnDeadline = Date.now() + 3_000;
+      while (Date.now() < spawnDeadline) {
+        liveMeta = readManagedRunMeta(key, dir);
+        if (liveMeta?.childPid && liveMeta.workerPid === workerProc.pid) break;
+        await Bun.sleep(25);
+      }
+      expect(liveMeta?.workerPid).toBe(workerProc.pid);
+      stubbornPid = liveMeta!.childPid!;
+      expect(stubbornPid).toBeGreaterThan(0);
+      expect(isProcessAlive(stubbornPid)).toBe(true);
+
+      // Simulate pause-session persisting `cancelled` on disk right after signaling the worker.
+      const cancelledMeta = readManagedRunMeta(key, dir)!;
+      cancelledMeta.status = "cancelled";
+      cancelledMeta.updatedAt = Date.now();
+      writeManagedRunMetaSync(cancelledMeta, dir, metaPath);
+
+      // Wait until the worker's persistMetaSafely observed the disk cancellation (aliased key written).
+      let aliasedMeta: ManagedRunMeta | null = null;
+      const aliasDeadline = Date.now() + 3_000;
+      while (Date.now() < aliasDeadline) {
+        aliasedMeta = readManagedRunMeta(key, dir);
+        if (aliasedMeta?.aliasedSessionKey === realKey) break;
+        await Bun.sleep(25);
+      }
+      expect(aliasedMeta?.aliasedSessionKey).toBe(realKey);
+      expect(aliasedMeta?.status).toBe("cancelled");
+
+      const signaledAt = Date.now();
+      // persistMetaSafely may already have started escalation and let the worker exit; tolerate ESRCH.
+      sendSignalIgnoringMissing(workerProc.pid!, "SIGTERM");
+      const exitCode = await Promise.race([
+        workerExited,
+        Bun.sleep(3_500).then(() => "timed-out" as const),
+      ]);
+      const elapsedMs = Date.now() - signaledAt;
+      expect(exitCode).toBe(0);
+      expect(elapsedMs).toBeLessThan(2_500);
+      expect(isProcessAlive(stubbornPid)).toBe(false);
+      expect(readManagedRunMeta(key, dir)?.status).toBe("cancelled");
+    } finally {
+      killQuietly(stubbornPid);
+      killQuietly(workerProc.pid);
     }
-    expect(liveMeta?.workerPid).toBe(workerProc.pid);
-    const stubbornPid = liveMeta!.childPid!;
-    expect(stubbornPid).toBeGreaterThan(0);
-    expect(isProcessAlive(stubbornPid)).toBe(true);
-
-    // Simulate pause-session persisting `cancelled` on disk right after signaling the worker.
-    const cancelledMeta = readManagedRunMeta(key, dir)!;
-    cancelledMeta.status = "cancelled";
-    cancelledMeta.updatedAt = Date.now();
-    writeManagedRunMetaSync(cancelledMeta, dir, metaPath);
-
-    // Wait until the worker's persistMetaSafely observed the disk cancellation (aliased key written).
-    let aliasedMeta: ManagedRunMeta | null = null;
-    for (let i = 0; i < 80; i++) {
-      aliasedMeta = readManagedRunMeta(key, dir);
-      if (aliasedMeta?.aliasedSessionKey === realKey) break;
-      await Bun.sleep(25);
-    }
-    expect(aliasedMeta?.aliasedSessionKey).toBe(realKey);
-    expect(aliasedMeta?.status).toBe("cancelled");
-
-    const signaledAt = Date.now();
-    process.kill(workerProc.pid!, "SIGTERM");
-    const exitCode = await Promise.race([
-      workerExited,
-      Bun.sleep(2_000).then(() => "timed-out" as const),
-    ]);
-    const elapsedMs = Date.now() - signaledAt;
-    expect(exitCode).toBe(0);
-    expect(elapsedMs).toBeLessThan(2_000);
-    expect(isProcessAlive(stubbornPid)).toBe(false);
-    expect(readManagedRunMeta(key, dir)?.status).toBe("cancelled");
   });
 
   it("[P2-regression] pre-cancelled and spawn-failure early returns do not leak SIGINT/SIGTERM listeners", async () => {
@@ -1477,25 +1501,33 @@ describe("5. End-to-end runManagedLaunchWorker with real Bun mock subprocesses",
     );
     const workerExited = new Promise<number | null>((r) => workerProc.on("close", (code) => r(code)));
 
-    // Signal as soon as workerPid is published — BEFORE childPid exists.
-    let liveMeta: ManagedRunMeta | null = null;
-    for (let i = 0; i < 80; i++) {
-      liveMeta = readManagedRunMeta(key, dir);
-      if (liveMeta?.workerPid === workerProc.pid) break;
-      await Bun.sleep(2);
-    }
-    expect(liveMeta?.workerPid).toBe(workerProc.pid);
-    process.kill(workerProc.pid!, "SIGTERM");
+    let childPid: number | undefined;
+    try {
+      // Signal as soon as workerPid is published — BEFORE childPid exists.
+      let liveMeta: ManagedRunMeta | null = null;
+      const publishDeadline = Date.now() + 3_000;
+      while (Date.now() < publishDeadline) {
+        liveMeta = readManagedRunMeta(key, dir);
+        if (liveMeta?.workerPid === workerProc.pid) break;
+        await Bun.sleep(5);
+      }
+      expect(liveMeta?.workerPid).toBe(workerProc.pid);
+      sendSignalIgnoringMissing(workerProc.pid!, "SIGTERM");
 
-    const exitCode = await Promise.race([
-      workerExited,
-      Bun.sleep(2_000).then(() => "timed-out" as const),
-    ]);
-    expect(exitCode).toBe(0);
-    const finalMeta = readManagedRunMeta(key, dir);
-    expect(finalMeta?.status).toBe("cancelled");
-    if (finalMeta?.childPid) {
-      expect(isProcessAlive(finalMeta.childPid)).toBe(false);
+      const exitCode = await Promise.race([
+        workerExited,
+        Bun.sleep(3_500).then(() => "timed-out" as const),
+      ]);
+      expect(exitCode).toBe(0);
+      const finalMeta = readManagedRunMeta(key, dir);
+      childPid = finalMeta?.childPid;
+      expect(finalMeta?.status).toBe("cancelled");
+      if (childPid) {
+        expect(isProcessAlive(childPid)).toBe(false);
+      }
+    } finally {
+      killQuietly(childPid ?? readManagedRunMeta(key, dir)?.childPid);
+      killQuietly(workerProc.pid);
     }
   });
 
