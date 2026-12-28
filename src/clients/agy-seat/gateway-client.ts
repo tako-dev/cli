@@ -410,6 +410,7 @@ export async function getMySeat(
   takoToken: string,
   provider?: "gemini" | "gpt" | "all",
   fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<SeatStatusResponse> {
   const qs = provider ? `?provider=${encodeURIComponent(provider)}` : "";
   const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
@@ -417,6 +418,7 @@ export async function getMySeat(
     method: "GET",
     redirect: "manual",
     headers: { Authorization: `Bearer ${takoToken}` },
+    ...(signal ? { signal } : {}),
   });
   if (!resp.ok) throw await parseError(resp);
   return (await resp.json()) as SeatStatusResponse;

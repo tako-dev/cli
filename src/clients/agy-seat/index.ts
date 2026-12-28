@@ -135,6 +135,7 @@ export {
   type UpstreamClassificationEvent,
 } from "./session";
 export {
+  classifySharedBridgeHealth,
   cleanupSharedBridgeCandidate,
   clearSharedBridgeRecord,
   collectSharedBridgeCandidates,
@@ -142,6 +143,7 @@ export {
   inspectLocalSeatHealth,
   inspectSharedBridge,
   persistSharedBridgeRecord,
+  probeSharedBridgeHealthDetailed,
   readHomeSharedBridgeRecord,
   readSharedBridgeRecord,
   removeSharedBridgeRecord,
@@ -157,8 +159,18 @@ export {
   type SharedBridgeDetachResponse,
   type SharedBridgeHealth,
   type SharedBridgeInspection,
+  type SharedBridgeInvalidationReason,
   type SharedBridgeRecord,
 } from "./shared-bridge-state";
+export {
+  canAttemptBridgeReacquire,
+  cleanupInvalidatedLeaseFiles,
+  evaluateGatewayLeaseStatus,
+  isLeaseInvalidationGatewayError,
+  terminateInvalidatedSharedBridge,
+  verifyBridgeLeaseWithGateway,
+  type GatewayLeaseCheckResult,
+} from "./shared-bridge-lease";
 export {
   attachOrStartSharedBridge,
   detachSharedBridgeSession,

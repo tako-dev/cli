@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { unlinkSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { ResolvedSeatCredentials } from "./gateway-client";
@@ -10,6 +11,7 @@ import {
   isPidAlive,
   PendingSeatReceiptError,
   readSeatLockInfo,
+  seatLockPath,
 } from "./session";
 import { sha256Hex } from "./tokens";
 import type { ParsedFlags, SeatClientKind } from "./cli-args";
@@ -17,6 +19,7 @@ import {
   cleanupSharedBridgeCandidate,
   collectSharedBridgeCandidates,
   inspectSharedBridge,
+  probeSharedBridgeHealthDetailed,
   requestSharedBridgeControl,
   resolveSeatDaemonCommand,
   withSeatCoordLock,
@@ -24,6 +27,11 @@ import {
   type SharedBridgeDetachResponse,
   type SharedBridgeRecord,
 } from "./shared-bridge-state";
+import {
+  terminateInvalidatedSharedBridge,
+  verifyBridgeLeaseWithGateway,
+  waitForPidExit,
+} from "./shared-bridge-lease";
 import {
   bridgeSecretMatches,
   DAEMON_CONFIG_ENV,
@@ -186,61 +194,120 @@ export async function attachOrStartSharedBridge(
 ): Promise<AttachedSharedBridgeHandle> {
   const sessionId = randomUUID();
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const outcome = await withSeatCoordLock(creds.homeDir, async () => {
       const inspected = await inspectSharedBridge(creds.homeDir, creds);
-      if (inspected.status === "healthy" && inspected.record) {
-        let resp: {
-          status: number;
-          data: (SharedBridgeAttachResponse & { code?: string; error?: SerializedBridgeError | string }) | null;
-        };
-        try {
-          resp = await requestSharedBridgeControl<
-            SharedBridgeAttachResponse & { code?: string; error?: SerializedBridgeError | string }
-          >({
-            port: inspected.record.control_port,
-            secret: inspected.record.bridge_secret,
-            method: "POST",
-            path: "/attach",
-            body: {
-              session_id: sessionId,
-              pid: process.pid,
-              client_kind: clientKind,
-              account_code: flags.account?.trim() || undefined,
-              invite_code: flags.invite?.trim() || undefined,
-              restore_on_exit: flags.restoreOnExit,
-              release_on_exit: flags.releaseOnExit,
-            },
-            timeoutMs: 15_000,
+      if (inspected.status === "healthy" && inspected.record && inspected.health) {
+        let shouldTerminateAndReacquire = false;
+        let terminationReason: string | undefined;
+
+        const gwCheck = await verifyBridgeLeaseWithGateway({
+          gatewayUrl: creds.gatewayUrl,
+          token: creds.token,
+          leaseId: inspected.health.lease_id,
+        });
+        if (gwCheck.state === "inactive") {
+          let refreshedInPlace = false;
+          if (gwCheck.reason === "lease_id_mismatch" && gwCheck.activeLeaseId) {
+            // Re-probe local health in case the daemon finished an in-place lease refresh concurrently.
+            const recheck = await probeSharedBridgeHealthDetailed(inspected.record);
+            if (
+              recheck.state === "healthy" &&
+              recheck.health &&
+              recheck.health.lease_id === gwCheck.activeLeaseId
+            ) {
+              refreshedInPlace = true;
+            }
+          }
+          if (!refreshedInPlace) {
+            shouldTerminateAndReacquire = true;
+            terminationReason = gwCheck.reason ?? "gateway_lease_inactive";
+          }
+        }
+
+        if (shouldTerminateAndReacquire) {
+          await terminateInvalidatedSharedBridge({
+            homeDir: creds.homeDir,
+            stateDir: creds.stateDir,
+            record: inspected.record,
+            reason: terminationReason,
+            verifiedLiveInstance: true,
           });
-        } catch (attachErr) {
-          if (!isPidAlive(inspected.record.pid)) {
+        } else {
+          let resp: {
+            status: number;
+            data: (SharedBridgeAttachResponse & { code?: string; error?: SerializedBridgeError | string }) | null;
+          };
+          try {
+            resp = await requestSharedBridgeControl<
+              SharedBridgeAttachResponse & { code?: string; error?: SerializedBridgeError | string }
+            >({
+              port: inspected.record.control_port,
+              secret: inspected.record.bridge_secret,
+              method: "POST",
+              path: "/attach",
+              body: {
+                session_id: sessionId,
+                pid: process.pid,
+                client_kind: clientKind,
+                account_code: flags.account?.trim() || undefined,
+                invite_code: flags.invite?.trim() || undefined,
+                restore_on_exit: flags.restoreOnExit,
+                release_on_exit: flags.releaseOnExit,
+              },
+              timeoutMs: 15_000,
+            });
+          } catch (attachErr) {
+            if (!isPidAlive(inspected.record.pid)) {
+              return { retry: true as const, dyingPid: inspected.record.pid };
+            }
+            throw attachErr;
+          }
+          if (resp.status === 410) {
+            if (resp.data?.code === "LEASE_INVALIDATED") {
+              await terminateInvalidatedSharedBridge({
+                homeDir: creds.homeDir,
+                stateDir: creds.stateDir,
+                record: inspected.record,
+                reason: "attach_lease_invalidated",
+                verifiedLiveInstance: true,
+              });
+            }
             return { retry: true as const, dyingPid: inspected.record.pid };
           }
-          throw attachErr;
+          if (resp.status === 200 && resp.data?.ok && resp.data.bridge) {
+            return {
+              retry: false as const,
+              handle: {
+                sessionId,
+                reusedSharedBridge: true,
+                activeWindowCount: resp.data.active_window_count,
+                bridge: resp.data.bridge,
+              },
+            };
+          }
+          if (resp.data?.error && typeof resp.data.error === "object") {
+            throw deserializeBridgeError(resp.data.error);
+          }
+          throw new Error(
+            typeof resp.data?.error === "string"
+              ? resp.data.error
+              : `复用本机坐席共享桥失败 (HTTP ${resp.status})。`,
+          );
         }
-        if (resp.status === 410) {
-          return { retry: true as const, dyingPid: inspected.record.pid };
+      }
+
+      if (inspected.status === "invalidated" && inspected.record) {
+        for (const staleRec of inspected.staleRecords ?? []) {
+          cleanupSharedBridgeCandidate(creds.homeDir, creds.stateDir, staleRec);
         }
-        if (resp.status === 200 && resp.data?.ok && resp.data.bridge) {
-          return {
-            retry: false as const,
-            handle: {
-              sessionId,
-              reusedSharedBridge: true,
-              activeWindowCount: resp.data.active_window_count,
-              bridge: resp.data.bridge,
-            },
-          };
-        }
-        if (resp.data?.error && typeof resp.data.error === "object") {
-          throw deserializeBridgeError(resp.data.error);
-        }
-        throw new Error(
-          typeof resp.data?.error === "string"
-            ? resp.data.error
-            : `复用本机坐席共享桥失败 (HTTP ${resp.status})。`,
-        );
+        await terminateInvalidatedSharedBridge({
+          homeDir: creds.homeDir,
+          stateDir: creds.stateDir,
+          record: inspected.record,
+          reason: inspected.invalidationReason ?? "bridge_invalidated",
+          verifiedLiveInstance: true,
+        });
       }
 
       if (inspected.status === "mismatch") {
@@ -278,7 +345,54 @@ export async function attachOrStartSharedBridge(
       }
 
       // Check whether another TAKO_HOME or foreground `tako agy seat bridge` holds the live seat lock
-      const lockInfo = readSeatLockInfo(creds.homeDir);
+      let lockInfo = readSeatLockInfo(creds.homeDir);
+      if (lockInfo && lockInfo.alive) {
+        const expectedGateway = sha256Hex(creds.gatewayUrl.replace(/\/+$/, ""));
+        const expectedIdentity = creds.token ? sha256Hex(creds.token) : "";
+        const sameGateway = Boolean(lockInfo.gateway && lockInfo.gateway === expectedGateway);
+        const sameIdentity = Boolean(
+          lockInfo.identity && expectedIdentity && lockInfo.identity === expectedIdentity,
+        );
+        if (lockInfo.mode === "shared-bridge" && sameGateway && sameIdentity && lockInfo.pid !== process.pid) {
+          // A dying/orphaned same-account shared-bridge daemon whose record was already cleared:
+          // wait briefly for clean exit, then terminate it so a fresh bridge can acquire a new lease.
+          const exited = await waitForPidExit(lockInfo.pid, 2_000, 40);
+          const curLock = readSeatLockInfo(creds.homeDir);
+          const stillSameLock = Boolean(
+            curLock &&
+              curLock.pid === lockInfo.pid &&
+              curLock.mode === "shared-bridge" &&
+              (!lockInfo.instance_id || curLock.instance_id === lockInfo.instance_id),
+          );
+          if (!exited && stillSameLock && isPidAlive(lockInfo.pid)) {
+            try {
+              process.kill(lockInfo.pid, "SIGTERM");
+            } catch {
+              // ignore
+            }
+            const termExited = await waitForPidExit(lockInfo.pid, 1_500, 40);
+            if (!termExited && isPidAlive(lockInfo.pid)) {
+              try {
+                process.kill(lockInfo.pid, "SIGKILL");
+              } catch {
+                // ignore
+              }
+              await waitForPidExit(lockInfo.pid, 1_000, 40);
+            }
+          }
+          if (!isPidAlive(lockInfo.pid)) {
+            try {
+              const latestLock = readSeatLockInfo(creds.homeDir);
+              if (latestLock && latestLock.pid === lockInfo.pid && !latestLock.alive) {
+                unlinkSync(seatLockPath(creds.homeDir));
+              }
+            } catch {
+              // ignore race
+            }
+          }
+          lockInfo = readSeatLockInfo(creds.homeDir);
+        }
+      }
       if (lockInfo && lockInfo.alive) {
         const expectedGateway = sha256Hex(creds.gatewayUrl.replace(/\/+$/, ""));
         const expectedIdentity = creds.token ? sha256Hex(creds.token) : "";

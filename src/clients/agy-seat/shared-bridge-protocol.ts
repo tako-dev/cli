@@ -1,5 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
+import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import { dirname, join } from "node:path";
 import { SeatGatewayError } from "./gateway-client";
 import { ForeignSeatOwnerError, isPidAlive, PendingSeatReceiptError } from "./session";
 import { UntracedSeatPlaceholderError } from "./tokens";
@@ -147,4 +149,150 @@ export function isSessionAlive(entry: AttachedSessionEntry): boolean {
   if (isPidAlive(entry.pid)) return true;
   if (entry.childPid && isPidAlive(entry.childPid)) return true;
   return false;
+}
+
+export function consumeDaemonBootstrapEnv(): {
+  rawConfig: string;
+  takoToken: string;
+  handshakeUrl: string;
+  handshakeToken: string;
+} {
+  const out = {
+    rawConfig: process.env[DAEMON_CONFIG_ENV] ?? "",
+    takoToken: process.env[DAEMON_TOKEN_ENV] ?? "",
+    handshakeUrl: process.env[DAEMON_HANDSHAKE_URL_ENV] ?? "",
+    handshakeToken: process.env[DAEMON_HANDSHAKE_TOKEN_ENV] ?? "",
+  };
+  delete process.env[DAEMON_CONFIG_ENV];
+  delete process.env[DAEMON_TOKEN_ENV];
+  delete process.env[DAEMON_HANDSHAKE_URL_ENV];
+  delete process.env[DAEMON_HANDSHAKE_TOKEN_ENV];
+  return out;
+}
+
+export function startDaemonSessionReaper(opts: {
+  sessions: Map<string, AttachedSessionEntry>;
+  isShuttingDown: () => boolean;
+  maybeShutdownIfIdle: () => Promise<boolean>;
+  scheduleExit: () => void;
+}): ReturnType<typeof setInterval> {
+  const reapMsRaw = Number(process.env[DAEMON_REAP_INTERVAL_ENV] ?? "");
+  const reapIntervalMs = Number.isFinite(reapMsRaw) && reapMsRaw >= 30 ? reapMsRaw : 2_000;
+  let reaping = false;
+  const timer = setInterval(() => {
+    if (reaping || opts.isShuttingDown()) return;
+    let anyDead = false;
+    for (const entry of opts.sessions.values()) {
+      if (!isSessionAlive(entry)) {
+        anyDead = true;
+        break;
+      }
+    }
+    if (!anyDead && opts.sessions.size > 0) return;
+    reaping = true;
+    void opts
+      .maybeShutdownIfIdle()
+      .then((closedNow) => {
+        if (closedNow) opts.scheduleExit();
+      })
+      .catch(() => {})
+      .finally(() => {
+        reaping = false;
+      });
+  }, reapIntervalMs);
+  timer.unref?.();
+  return timer;
+}
+
+export function seatCoordLockPath(homeDir: string): string {
+  return join(homeDir, ".gemini", ".tako-seat-gemini-coord.lock");
+}
+
+export async function withSeatCoordLock<T>(
+  homeDir: string,
+  fn: () => Promise<T>,
+  opts?: { timeoutMs?: number; pollMs?: number },
+): Promise<T> {
+  const lockPath = seatCoordLockPath(homeDir);
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const timeoutMs = opts?.timeoutMs ?? 30_000;
+  const pollMs = opts?.pollMs ?? 50;
+  const deadline = Date.now() + timeoutMs;
+  const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+
+  let acquired = false;
+  while (Date.now() <= deadline) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      try {
+        writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token: lockToken, created_at: new Date().toISOString() }) + "\n",
+          { encoding: "utf8" },
+        );
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        throw err;
+      }
+      let stale = false;
+      try {
+        const raw = readFileSync(lockPath, "utf8");
+        if (!raw.trim()) {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 5_000) stale = true;
+        } else {
+          let parsed: { pid?: number; created_at?: string } | null = null;
+          try {
+            parsed = JSON.parse(raw) as { pid?: number; created_at?: string };
+          } catch {
+            // Corrupt/truncated lock JSON: reclaim after short grace window
+            const st = statSync(lockPath);
+            if (Date.now() - st.mtimeMs > 5_000) stale = true;
+          }
+          if (parsed) {
+            if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
+              stale = true;
+            } else {
+              const st = statSync(lockPath);
+              if (Date.now() - st.mtimeMs > 60_000) stale = true;
+            }
+          }
+        }
+      } catch {
+        // file may have been removed concurrently
+      }
+      if (stale) {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // ignore race
+        }
+        continue;
+      }
+      await new Promise<void>((r) => setTimeout(r, pollMs));
+    }
+  }
+
+  if (!acquired) {
+    throw new Error("等待本机 Antigravity 坐席共享桥协调锁超时，请稍后重试。");
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      const raw = readFileSync(lockPath, "utf8");
+      const parsed = JSON.parse(raw) as { pid?: number; token?: string };
+      if (parsed.pid === process.pid && parsed.token === lockToken) {
+        unlinkSync(lockPath);
+      }
+    } catch {
+      // ignore
+    }
+  }
 }
