@@ -4,6 +4,7 @@ import { AGY_SKIP_PERMISSIONS_FLAG, findAgyBinary, writeAgySessionSettingsFile }
 import { resolveCrossPlatformSpawn } from "../../mesh/spawn-safe";
 import { settleTerminalForExternalChild } from "../../terminal-control";
 import { buildSeatChildEnv } from "./bridge";
+import { formatSeatAccountDisplay } from "./access";
 import type { ResolvedSeatCredentials } from "./gateway-client";
 import {
   findDesktopAntigravityBinary,
@@ -109,6 +110,7 @@ export async function runStartWithSharedBridge(
       bridge.proxy_url,
       bridge.ca_cert_path,
       bridge.ca_bundle_path,
+      creds.gatewayUrl,
     );
     childEnv.TAKO_AGY_SHIM_BYPASS = "1";
 
@@ -120,6 +122,7 @@ export async function runStartWithSharedBridge(
         // ignore screen clear error
       }
     }
+    const accountDisplay = formatSeatAccountDisplay(bridge.account_code);
     if (clientKind === "cli") {
       const windowTag = reusedSharedBridge
         ? ` · 共享第 ${activeWindowCount} 窗口（复用本机活跃席位）`
@@ -127,12 +130,12 @@ export async function runStartWithSharedBridge(
       const restoreTag =
         !reusedSharedBridge && bridge.personal_backed_up ? " · 全部窗口退出后自动还原个人号" : "";
       console.log(
-        `\n☁ [当前模式：云端坐席 CLI${windowTag}] 账号：${bridge.account_code} · 自动换高额度=${bridge.auto_switch ? "开" : "关"}${restoreTag}\n`,
+        `\n☁ [当前模式：云端坐席 CLI${windowTag}] 节点：${accountDisplay} · 自动换高额度=${bridge.auto_switch ? "开" : "关"}${restoreTag}\n`,
       );
     } else {
       const windowTag = reusedSharedBridge ? ` · 共享第 ${activeWindowCount} 窗口` : "";
       console.log(
-        `✓ 云端席位就绪${windowTag}：${bridge.account_code} (${bridge.account_email}) · 槽位 #${bridge.slot_no}${bridge.max_seats ? `/${bridge.max_seats}` : ""} · 自动换席=${bridge.auto_switch ? "开" : "关"} · 余额 ¥${bridge.remain_cny.toFixed(2)}${bridge.personal_backed_up ? " · 原个人账号已备份" : ""}`,
+        `✓ 云端席位就绪${windowTag}：${accountDisplay} · 槽位 #${bridge.slot_no}${bridge.max_seats ? `/${bridge.max_seats}` : ""} · 自动换席=${bridge.auto_switch ? "开" : "关"} · 余额 ¥${bridge.remain_cny.toFixed(2)}${bridge.personal_backed_up ? " · 原个人账号已备份" : ""}`,
       );
     }
 

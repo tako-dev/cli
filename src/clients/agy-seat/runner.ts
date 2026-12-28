@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { SeatLocalCA } from "./ca";
+import { formatSeatAccountDisplay } from "./access";
 import { buildSeatChildEnv, startSeatLocalBridge, type BridgeStatusEvent, type SeatLocalBridge } from "./bridge";
 import {
   acquireSeat,
@@ -130,7 +131,9 @@ export async function runSeatSession(
                 at: new Date(now).toISOString(),
               });
             } else {
-              console.error(`\n✓ [Tako 云端席位] 网关已将当前席位自动迁移至 ${hdrAccount}，客户端无需重启。\n`);
+              console.error(
+                `\n✓ [Tako 云端席位] 网关已将当前席位自动迁移至 ${formatSeatAccountDisplay(hdrAccount)}，客户端无需重启。\n`,
+              );
             }
           }
         }
@@ -184,7 +187,7 @@ export async function runSeatSession(
                 });
               } else {
                 console.error(
-                  `\n✓ [Tako 云端席位] 当前席位额度不足，已自动零重启切换至 ${verified.accountCode}。\n`,
+                  `\n✓ [Tako 云端席位] 当前席位额度不足，已自动零重启切换至 ${formatSeatAccountDisplay(verified.accountCode)}。\n`,
                 );
               }
             }
@@ -328,6 +331,7 @@ export async function runSeatSession(
       activeBridge.proxyUrl,
       ca.certPath,
       ca.bundlePath,
+      creds.gatewayUrl,
     );
 
     let cleanedUp = false;
@@ -404,7 +408,7 @@ export async function runSeatSession(
         console.log(JSON.stringify(readyPayload));
       } else {
         console.log(
-          `[tako agy seat bridge] ready proxy=${activeBridge.proxyUrl} account=${lease.account_code} slot=#${lease.slot_no} auto_switch=${autoSwitchEnabled} remain=¥${lease.remain_cny.toFixed(4)}`,
+          `[tako agy seat bridge] ready proxy=${activeBridge.proxyUrl} node=${formatSeatAccountDisplay(lease.account_code)} slot=#${lease.slot_no} auto_switch=${autoSwitchEnabled} remain=¥${lease.remain_cny.toFixed(4)}`,
         );
       }
 

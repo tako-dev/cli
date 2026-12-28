@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { ResolvedSeatCredentials } from "./gateway-client";
+import { buildSeatDaemonSpawnEnv } from "./network";
 import { formatForeignSeatMessage, isSameSeatOwner } from "./ownership";
 import {
   ForeignSeatOwnerError,
@@ -118,7 +119,7 @@ async function spawnSharedBridgeDaemon(
     stdio: "ignore",
     windowsHide: true,
     env: {
-      ...process.env,
+      ...buildSeatDaemonSpawnEnv(process.env, creds.gatewayUrl),
       [DAEMON_CONFIG_ENV]: JSON.stringify(initConfig),
       [DAEMON_TOKEN_ENV]: creds.token,
       [DAEMON_HANDSHAKE_URL_ENV]: `http://127.0.0.1:${handshakePort}/ready`,

@@ -3,6 +3,7 @@ import https from "node:https";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
 import { SeatLocalCA } from "./ca";
+import { buildSeatNoProxyValue } from "./network";
 
 export const INTERCEPTED_GOOGLE_HOSTS = new Set<string>([
   "daily-cloudcode-pa.googleapis.com",
@@ -96,6 +97,7 @@ export function buildSeatChildEnv(
   proxyUrl: string,
   caCertPath: string,
   caBundlePath: string = caCertPath,
+  gatewayUrl?: string,
 ): { env: Record<string, string>; setEnv: Record<string, string>; unsetEnv: string[] } {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(baseEnv)) {
@@ -104,6 +106,7 @@ export function buildSeatChildEnv(
   for (const k of SEAT_UNSET_ENV_KEYS) {
     delete env[k];
   }
+  const noProxy = buildSeatNoProxyValue(baseEnv, gatewayUrl);
   const setEnv: Record<string, string> = {
     HTTPS_PROXY: proxyUrl,
     https_proxy: proxyUrl,
@@ -111,8 +114,8 @@ export function buildSeatChildEnv(
     // remote calls from the seat child fail closed (404) instead of leaking credentials unencrypted.
     HTTP_PROXY: proxyUrl,
     http_proxy: proxyUrl,
-    NO_PROXY: "localhost,127.0.0.1,::1",
-    no_proxy: "localhost,127.0.0.1,::1",
+    NO_PROXY: noProxy,
+    no_proxy: noProxy,
     NODE_EXTRA_CA_CERTS: caCertPath,
     AGY_CA_CERT: caCertPath,
     AGY_LLM_GATEWAY_CA_CERT: caCertPath,

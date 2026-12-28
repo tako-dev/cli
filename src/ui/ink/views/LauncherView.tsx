@@ -42,8 +42,7 @@ import {
   useLauncherSessionSearch,
 } from "./LauncherSessionPane";
 import { normalizeSessionSearchInput } from "../../../sessions/input";
-import { useSeatWhitelistAccess } from "./SeatMenuView";
-import { buildAgyOptionRows, useAgySeatMode } from "../../../clients/agy-seat/mode";
+import { buildAgyOptionRows, useAgySeatMode, useSeatWhitelistAccessState } from "../../../clients/agy-seat/mode";
 import type { LaunchOption } from "../../../clients";
 
 export type { LauncherResult } from "../../shared/types";
@@ -123,8 +122,9 @@ function LauncherViewInner({
     [current.client.id, currentProv?.id, currentProv?.type],
   );
   const isAgy = current.client.id === "agy";
-  const seatAllowed = useSeatWhitelistAccess();
-  const agySeat = useAgySeatMode(isAgy, seatAllowed);
+  const seatAccess = useSeatWhitelistAccessState();
+  const seatAllowed = seatAccess.allowed;
+  const agySeat = useAgySeatMode(isAgy, seatAllowed, { accessStatus: seatAccess.status, accessNotice: seatAccess.notice, cachedAllowed: seatAccess.preservedFromCacheOrConfig });
   const showProvider = !(isAgy && agySeat.mode !== "proxy");
   const optionRows = React.useMemo(() => {
     const rows = buildOptionRows(options, zh);

@@ -10,6 +10,15 @@ import {
 } from "./hardware-id";
 import { PLACEHOLDER_ACCESS_PREFIX } from "./storage";
 import { canonicalizeSeatPath } from "./ownership";
+import { resolveSeatControlFetch } from "./network";
+export {
+  checkSeatAccess,
+  SEAT_ACCESS_TIMEOUT_MS,
+  SEAT_ACCESS_RETRY_DELAY_MS,
+  type CheckSeatAccessOptions,
+  type SeatAccessResponse,
+  type SeatAccessStatus,
+} from "./access";
 
 export { buildDeviceFingerprint, formatCanonicalHardwareId, resolveHardwareDeviceIdentity, type HardwareDeviceIdentity };
 
@@ -155,11 +164,6 @@ export interface CarpoolVehicleCard {
   my_usable_5h_pct?: number;
   my_usable_7d_pct?: number;
   reset_at?: string;
-}
-
-export interface SeatAccessResponse {
-  allowed: boolean;
-  userId?: number;
 }
 
 export interface PoolSummary {
@@ -383,7 +387,8 @@ export async function acquireSeat(
     ...(hw ?? {}),
     ...req,
   };
-  const resp = await fetchFn(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/acquire`, {
+  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
+  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/acquire`, {
     method: "POST",
     redirect: "manual",
     headers: {
@@ -407,7 +412,8 @@ export async function getMySeat(
   fetchFn: typeof fetch = fetch,
 ): Promise<SeatStatusResponse> {
   const qs = provider ? `?provider=${encodeURIComponent(provider)}` : "";
-  const resp = await fetchFn(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/me${qs}`, {
+  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
+  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/me${qs}`, {
     method: "GET",
     redirect: "manual",
     headers: { Authorization: `Bearer ${takoToken}` },
@@ -425,7 +431,8 @@ export async function getCarpoolHall(
   if (takoToken?.trim()) {
     headers.Authorization = `Bearer ${takoToken.trim()}`;
   }
-  const resp = await fetchFn(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/carpool/hall`, {
+  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
+  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/carpool/hall`, {
     method: "GET",
     redirect: "manual",
     headers,
@@ -505,7 +512,8 @@ export async function switchSeat(
   req: SwitchSeatRequest,
   fetchFn: typeof fetch = fetch,
 ): Promise<SwitchSeatResponse> {
-  const resp = await fetchFn(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/switch`, {
+  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
+  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/switch`, {
     method: "POST",
     redirect: "manual",
     headers: {
@@ -535,7 +543,8 @@ export async function releaseSeat(
   if (opts.leaseToken?.trim()) {
     body.lease_token = opts.leaseToken.trim();
   }
-  const resp = await fetchFn(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/release`, {
+  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
+  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/release`, {
     method: "POST",
     redirect: "manual",
     headers,
@@ -551,7 +560,8 @@ export async function releaseSeatByReceipt(
   req: ReleaseReceiptRequest,
   fetchFn: typeof fetch = fetch,
 ): Promise<ReleaseSeatResponse> {
-  const resp = await fetchFn(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/release-receipt`, {
+  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
+  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/release-receipt`, {
     method: "POST",
     redirect: "manual",
     headers: {
@@ -562,35 +572,4 @@ export async function releaseSeatByReceipt(
   });
   if (!resp.ok) throw await parseError(resp);
   return (await resp.json()) as ReleaseSeatResponse;
-}
-
-export async function checkSeatAccess(
-  gatewayUrl: string,
-  takoToken: string,
-  fetchFn: typeof fetch = fetch,
-): Promise<SeatAccessResponse> {
-  const token = takoToken.trim();
-  if (!token) return { allowed: false };
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
-    try {
-      const resp = await fetchFn(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/carpool/access`, {
-        method: "GET",
-        redirect: "manual",
-        headers: { Authorization: `Bearer ${token}` },
-        signal: controller.signal,
-      });
-      if (!resp.ok) return { allowed: false };
-      const body = (await resp.json()) as { ok?: boolean; allowed?: boolean; user_id?: number };
-      return {
-        allowed: Boolean(body?.ok && body?.allowed),
-        userId: typeof body?.user_id === "number" ? body.user_id : undefined,
-      };
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch {
-    return { allowed: false };
-  }
 }

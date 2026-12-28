@@ -9,6 +9,7 @@ import {
   switchSeat,
   verifySwitchReceipt,
 } from "./gateway-client";
+import { formatSeatAccountDisplay } from "./access";
 import { resolveMySeatSummary } from "./mode";
 import {
   formatForeignSeatMessage,
@@ -317,8 +318,9 @@ export async function runAgySeatCommand(
           const quotaText = v.quota_known
             ? `5h ${v.window_5h_pct.toFixed(0)}% / 周 ${v.window_7d_pct.toFixed(0)}%`
             : "未知/待核验";
+          const nodeDisplay = formatSeatAccountDisplay(v.account_code);
           console.log(
-            ` ${mark} ${v.account_code.padEnd(20)} | ${v.provider.toUpperCase().padEnd(6)} | ${v.tier_label.padEnd(24)} | ${quotaText} | 剩 ${availU}/${totalU} 席 · 拼 ${actC}/${maxC} 人 · 限${maxDev}台 | ¥${unitPrice}/席`,
+            ` ${mark} ${nodeDisplay.padEnd(20)} | ${v.provider.toUpperCase().padEnd(6)} | ${v.tier_label.padEnd(24)} | ${quotaText} | 剩 ${availU}/${totalU} 席 · 拼 ${actC}/${maxC} 人 · 限${maxDev}台 | ¥${unitPrice}/席`,
           );
         }
       }
@@ -362,7 +364,7 @@ export async function runAgySeatCommand(
         }
         if (status.active && status.lease) {
           console.log(
-            `活跃席位: #${status.lease.id} (${status.lease.account_code ?? `account#${status.lease.account_id}`}, 槽位 #${status.lease.slot_no}, 客户端 ${status.lease.client_kind}, 过期 ${status.lease.expires_at})`,
+            `活跃席位: #${status.lease.id} (${formatSeatAccountDisplay(status.lease.account_code)}, 槽位 #${status.lease.slot_no}, 客户端 ${status.lease.client_kind}, 过期 ${status.lease.expires_at})`,
           );
         } else {
           console.log("活跃席位: 无（执行 `tako agy seat` 即可按需分配）");
@@ -406,7 +408,7 @@ export async function runAgySeatCommand(
         console.log(JSON.stringify(resp));
       } else {
         console.log(
-          `✓ 零重启切席成功！当前车号=${verified.accountCode} (槽位 #${resp.lease.slot_no}) — 正在运行的客户端无需重启。`,
+          `✓ 零重启切席成功！当前节点=${formatSeatAccountDisplay(verified.accountCode)} (槽位 #${resp.lease.slot_no}) — 正在运行的客户端无需重启。`,
         );
       }
       return 0;
