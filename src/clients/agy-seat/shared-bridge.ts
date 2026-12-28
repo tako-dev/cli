@@ -28,6 +28,7 @@ import {
   type SharedBridgeRecord,
 } from "./shared-bridge-state";
 import {
+  shouldKeepBridgeAfterInactiveGatewayCheck,
   terminateInvalidatedSharedBridge,
   verifyBridgeLeaseWithGateway,
   waitForPidExit,
@@ -207,19 +208,20 @@ export async function attachOrStartSharedBridge(
           leaseId: inspected.health.lease_id,
         });
         if (gwCheck.state === "inactive") {
-          let refreshedInPlace = false;
-          if (gwCheck.reason === "lease_id_mismatch" && gwCheck.activeLeaseId) {
-            // Re-probe local health in case the daemon finished an in-place lease refresh concurrently.
+          let keepBridge = false;
+          if (gwCheck.reason === "no_active_lease" || gwCheck.reason === "lease_id_mismatch") {
+            // /leases/me may observe the gap between expiry and a concurrent 401/on-demand recovery.
+            // /attach already waits for the daemon's pending acquire and rejects failed recovery.
             const recheck = await probeSharedBridgeHealthDetailed(inspected.record);
-            if (
-              recheck.state === "healthy" &&
-              recheck.health &&
-              recheck.health.lease_id === gwCheck.activeLeaseId
-            ) {
-              refreshedInPlace = true;
+            if (recheck.state === "healthy" && recheck.health) {
+              keepBridge = shouldKeepBridgeAfterInactiveGatewayCheck({
+                gwCheck,
+                previousLeaseId: inspected.health.lease_id,
+                currentHealth: recheck.health,
+              });
             }
           }
-          if (!refreshedInPlace) {
+          if (!keepBridge) {
             shouldTerminateAndReacquire = true;
             terminationReason = gwCheck.reason ?? "gateway_lease_inactive";
           }

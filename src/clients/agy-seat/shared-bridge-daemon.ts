@@ -8,17 +8,13 @@ import {
   acquireSeat,
   buildDeviceFingerprint,
   releaseSeat,
-  switchSeat,
-  verifySwitchReceipt,
   type AcquireSeatResponse,
 } from "./gateway-client";
 import { canonicalizeSeatPath, computeSeatOwnerHash } from "./ownership";
 import {
   acquireSeatLock,
   classifyUpstreamStatus,
-  readSeatReceipt,
   validateSessionContinuity,
-  writeSeatReceipt,
 } from "./session";
 import {
   prepareDesktopAppStorage,
@@ -36,8 +32,11 @@ import {
 import {
   applyLeaseToLocalState,
   canAttemptBridgeReacquire,
+  createOnDemandLeaseGuard,
   finalizeBridgeLocalResources,
   isLeaseInvalidationGatewayError,
+  switchBridgeSeatLease,
+  syncSeatReceiptAccount,
 } from "./shared-bridge-lease";
 import { createSharedBridgeControlServer } from "./shared-bridge-control";
 import {
@@ -143,13 +142,6 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       { sessionId: cfg.initialSessionId, pid: cfg.initialPid, clientKind: cfg.clientKind, restoreOnExit: cfg.restoreOnExit, releaseOnExit: cfg.releaseOnExit, attachedAt: Date.now() },
     ]]);
 
-    const syncReceiptAccount = (accountCode: string) => {
-      try {
-        const cur = readSeatReceipt(cfg.homeDir);
-        if (cur) writeSeatReceipt(cfg.homeDir, { ...cur, account_code: accountCode });
-      } catch { /* best-effort */ }
-    };
-
     const startedAt = new Date().toISOString();
     let controlPort = 0;
     let tokResult: PlaceholderWriteResult;
@@ -247,6 +239,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         prepareDesktop: desktopPrepared && nextLease.account_email !== currentAccountEmail,
       });
       currentLeaseId = nextLease.lease_id;
+      leaseGuard.resetExpiry(nextLease.expires_at);
       leaseToken = nextToken;
       leaseTokenHash = sha256Hex(nextToken);
       currentAccount = nextLease.account_code;
@@ -314,31 +307,34 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       return reacquireInFlight;
     };
 
+    const leaseGuard = createOnDemandLeaseGuard({
+      gatewayUrl: cfg.gatewayUrl,
+      token: takoToken,
+      initialExpiresAt: lease.expires_at,
+      getCurrentLeaseId: () => currentLeaseId,
+      isUnavailable: () => shuttingDown || reauthRequired,
+      getReacquireInFlight: () => reacquireInFlight,
+      triggerReacquire: triggerInPlaceReacquire,
+    });
+
     const performSeatSwitch = async (opts: {
       targetAccount: string;
       clientKind: string;
       inviteCode?: string;
       requireActualSwitch: boolean;
     }): Promise<void> => {
-      const fromAcc = currentAccount;
-      const resp = await switchSeat(cfg.gatewayUrl, takoToken, {
-        provider: "gemini",
-        account_code: opts.targetAccount,
-        client_kind: opts.clientKind,
-        device_fingerprint: deviceFp,
-        lease_token: leaseToken,
-        from_account_code: fromAcc,
-        invite_code: opts.inviteCode,
+      const switched = await switchBridgeSeatLease({
+        homeDir: cfg.homeDir,
+        gatewayUrl: cfg.gatewayUrl,
+        takoToken,
+        leaseId: currentLeaseId,
+        leaseToken,
+        deviceFingerprint: deviceFp,
+        fromAccountCode: currentAccount,
+        ...opts,
       });
-      const verified = verifySwitchReceipt(resp, {
-        provider: "gemini",
-        expectedLeaseId: currentLeaseId,
-        fromAccountCode: fromAcc,
-        requireActualSwitch: opts.requireActualSwitch,
-      });
-      currentAccount = verified.accountCode;
-      if (resp.lease?.slot_no) currentSlotNo = resp.lease.slot_no;
-      syncReceiptAccount(verified.accountCode);
+      currentAccount = switched.accountCode;
+      if (switched.slotNo) currentSlotNo = switched.slotNo;
       persistRecord();
     };
 
@@ -350,14 +346,14 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         }
         if (hdrAccount && hdrAccount.toLowerCase() !== currentAccount.toLowerCase()) {
           currentAccount = hdrAccount;
-          syncReceiptAccount(hdrAccount);
+          syncSeatReceiptAccount(cfg.homeDir, hdrAccount);
           persistRecord();
         }
         return;
       }
       if (ev.statusCode !== 401 && hdrAccount && hdrAccount.toLowerCase() !== currentAccount.toLowerCase()) {
         currentAccount = hdrAccount;
-        syncReceiptAccount(hdrAccount);
+        syncSeatReceiptAccount(cfg.homeDir, hdrAccount);
         persistRecord();
       }
       const { event: evName, canSwitch } = classifyUpstreamStatus(ev);
@@ -403,11 +399,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         gatewayUrl: cfg.gatewayUrl,
         leaseToken,
         ca,
-        beforeForward: () => {
-          if (shuttingDown || reauthRequired) return false;
-          if (!reacquireInFlight) return true;
-          return reacquireInFlight.then((ok) => ok && !shuttingDown && !reauthRequired);
-        },
+        beforeForward: () => leaseGuard.beforeForward(),
         onStatus: handleBridgeStatus,
         onProxySuccess: (tokHash) => {
           if (!tokHash || tokHash === leaseTokenHash) leaseSawSuccess = true;
@@ -454,6 +446,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
           ready: healthy,
           shutting_down: shuttingDown,
           lease_valid: !reauthRequired,
+          lease_refreshing: Boolean(reacquireInFlight),
           reauth_required: reauthRequired,
           ...(reauthReason ? { reauth_reason: reauthReason } : {}),
           ...(reauthAt ? { reauth_at: reauthAt } : {}),
@@ -582,13 +575,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
   } catch (err) {
     removeSharedBridgeRecord(cfg.homeDir, canonicalStateDir, instanceId);
     lock?.release();
-    if (controlServer) {
-      try {
-        controlServer.close();
-      } catch {
-        // ignore
-      }
-    }
+    try { controlServer?.close(); } catch { /* ignore */ }
     return notifyFailure(err);
   }
 }

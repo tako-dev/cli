@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { agySeatMenuArgs } from "../src/clients/agy";
 import { checkSeatAccess } from "../src/clients/agy-seat/gateway-client";
 import {
   buildAgyOptionRows,
@@ -119,6 +120,30 @@ describe("agy-seat TUI 3-way run mode & whitelist access", () => {
     const cloudClamped = formatAgySeatSummary({ ...base, mode: "cloud", seatAllowed: false }, true);
     expect(cloudClamped.badge).toContain("Tako 代理");
     expect(cloudClamped.needsPurchase).toBe(false);
+  });
+
+  test("seat menu keeps agy's native effort for a matching Gemini family and preserves overrides", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tako-agy-seat-model-"));
+    const settings = join(dir, "settings.json");
+    const original = ["--continue", "--model", "gemini-4-neon", "--sandbox"];
+    try {
+      expect(agySeatMenuArgs(original, dir)).toEqual(original);
+      for (const model of ["Gemini Neon (XHigh)", "gemini-4-neon-medium"]) {
+        writeFileSync(settings, JSON.stringify({ model }));
+        expect(agySeatMenuArgs(original, dir)).toEqual(["--continue", "--sandbox"]);
+        expect(readFileSync(settings, "utf8")).toBe(JSON.stringify({ model }));
+      }
+      for (const args of [
+        ["--model", "gemini-4-carbon"], ["--model", "gemini-4-neon-high"],
+        ["--model", "my-custom-model"], ["--model=gemini-4-neon"],
+        [...original, "--effort", "low"], [...original, "--settings=other.json"],
+        [...original, "--model", "gemini-4-carbon"], ["--continue"],
+      ]) expect(agySeatMenuArgs(args, dir)).toEqual(args);
+      writeFileSync(settings, "{broken");
+      expect(agySeatMenuArgs(original, dir)).toEqual(original);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("buildAgyOptionRows shows provider row only in proxy mode and hides it in cloud/local modes", () => {

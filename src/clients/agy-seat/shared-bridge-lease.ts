@@ -3,6 +3,8 @@ import {
   getMySeat,
   releaseSeat,
   SeatGatewayError,
+  switchSeat,
+  verifySwitchReceipt,
   type AcquireSeatResponse,
   type SeatLeaseSummary,
   type SeatStatusResponse,
@@ -13,6 +15,7 @@ import {
   clearSeatReceipt,
   isPidAlive,
   readSeatLockInfo,
+  readSeatReceipt,
   readSeatReceiptState,
   seatLockPath,
   writeSeatReceipt,
@@ -20,6 +23,7 @@ import {
 import {
   cleanupSharedBridgeCandidate,
   requestSharedBridgeControl,
+  type SharedBridgeHealth,
   type SharedBridgeRecord,
 } from "./shared-bridge-state";
 import {
@@ -33,11 +37,13 @@ import {
 export const GATEWAY_LEASE_CHECK_TIMEOUT_MS = 4_000;
 export const BRIDGE_REACQUIRE_WINDOW_MS = 60_000;
 export const BRIDGE_REACQUIRE_MAX_ATTEMPTS = 3;
+export const ON_DEMAND_LEASE_RECHECK_FALLBACK_MS = 30_000;
 
 export interface GatewayLeaseCheckResult {
   state: "active" | "inactive" | "unknown";
   reason?: string;
   activeLeaseId?: number;
+  expiresAt?: string;
 }
 
 function isActiveGeminiLeaseSummary(lease: SeatLeaseSummary | undefined | null): lease is SeatLeaseSummary {
@@ -125,7 +131,13 @@ export async function verifyBridgeLeaseWithGateway(opts: {
   timer.unref?.();
   try {
     const status = await getMySeat(opts.gatewayUrl, opts.token, "gemini", opts.fetchFn, ac.signal);
-    return evaluateGatewayLeaseStatus(status, opts.leaseId);
+    const result = evaluateGatewayLeaseStatus(status, opts.leaseId);
+    if (result.state === "active") {
+      const match = status.active_leases?.find((item) => isActiveGeminiLeaseSummary(item) && item.id === opts.leaseId)
+        ?? status.lease;
+      if (match?.expires_at) result.expiresAt = match.expires_at;
+    }
+    return result;
   } catch (err) {
     if (err instanceof SeatGatewayError) {
       if (err.status === 401) {
@@ -145,6 +157,147 @@ export async function verifyBridgeLeaseWithGateway(opts: {
 
 export function isLeaseInvalidationGatewayError(err: unknown): boolean {
   return err instanceof SeatGatewayError && err.status === 401;
+}
+
+export function shouldReacquireOnDemandLeaseStatus(status: GatewayLeaseCheckResult): string | null {
+  if (status.state !== "inactive") return null;
+  if (status.reason === "no_active_lease") return "idle_expiry";
+  if (status.reason === "lease_id_mismatch") return "lease_id_mismatch";
+  return null;
+}
+
+export function shouldKeepBridgeAfterInactiveGatewayCheck(opts: {
+  gwCheck: GatewayLeaseCheckResult;
+  previousLeaseId: number;
+  currentHealth: Pick<SharedBridgeHealth, "lease_id" | "lease_refreshing">;
+}): boolean {
+  const { gwCheck, previousLeaseId, currentHealth } = opts;
+  if (gwCheck.state !== "inactive") return true;
+  if (gwCheck.reason === "no_active_lease") {
+    return currentHealth.lease_refreshing === true || currentHealth.lease_id !== previousLeaseId;
+  }
+  if (gwCheck.reason === "lease_id_mismatch") {
+    return (
+      currentHealth.lease_refreshing === true ||
+      Boolean(gwCheck.activeLeaseId && currentHealth.lease_id === gwCheck.activeLeaseId)
+    );
+  }
+  return false;
+}
+
+export interface OnDemandLeaseGuard {
+  beforeForward(): Promise<boolean> | boolean;
+  resetExpiry(expiresAt: string | undefined): void;
+}
+
+/**
+ * On-demand pre-forward lease verification after the last advertised idle deadline.
+ * The gateway extends idle expiry on activity; this guard sends zero keepalives while idle
+ * and verifies (or reacquires in place) before forwarding any request body once past deadline.
+ */
+export function createOnDemandLeaseGuard(opts: {
+  gatewayUrl: string;
+  token: string;
+  initialExpiresAt?: string;
+  getCurrentLeaseId(): number;
+  isUnavailable(): boolean;
+  getReacquireInFlight(): Promise<boolean> | null;
+  triggerReacquire(reason: string): Promise<boolean>;
+  verifyLease?: typeof verifyBridgeLeaseWithGateway;
+  now?: () => number;
+  fallbackRecheckMs?: number;
+}): OnDemandLeaseGuard {
+  const verifyLease = opts.verifyLease ?? verifyBridgeLeaseWithGateway;
+  const now = opts.now ?? Date.now;
+  const fallbackRecheckMs = opts.fallbackRecheckMs ?? ON_DEMAND_LEASE_RECHECK_FALLBACK_MS;
+  let nextLeaseCheck = Date.parse(opts.initialExpiresAt ?? "");
+  let leaseCheckInFlight: Promise<boolean> | null = null;
+
+  const awaitPendingReacquire = (pending: Promise<boolean>): Promise<boolean> =>
+    pending.then((ok) => ok && !opts.isUnavailable());
+
+  return {
+    resetExpiry(expiresAt: string | undefined) {
+      nextLeaseCheck = Date.parse(expiresAt ?? "");
+    },
+    beforeForward(): Promise<boolean> | boolean {
+      if (opts.isUnavailable()) return false;
+      const pending = opts.getReacquireInFlight();
+      if (pending) return awaitPendingReacquire(pending);
+      if (leaseCheckInFlight) return leaseCheckInFlight;
+      if (!Number.isFinite(nextLeaseCheck) || now() < nextLeaseCheck) return true;
+
+      const checkedId = opts.getCurrentLeaseId();
+      leaseCheckInFlight = verifyLease({
+        gatewayUrl: opts.gatewayUrl,
+        token: opts.token,
+        leaseId: checkedId,
+      })
+        .then((status): Promise<boolean> | boolean => {
+          if (opts.isUnavailable()) return false;
+          const inFlight = opts.getReacquireInFlight();
+          if (inFlight) return awaitPendingReacquire(inFlight);
+          if (opts.getCurrentLeaseId() !== checkedId) return true;
+
+          const reacquireReason = shouldReacquireOnDemandLeaseStatus(status);
+          if (reacquireReason) {
+            return awaitPendingReacquire(opts.triggerReacquire(reacquireReason));
+          }
+          // A transient outage or an older gateway without expiry data must not cause a
+          // per-request status loop. The existing 401 handler remains the fallback.
+          const deadline = Date.parse(status.expiresAt ?? "");
+          const currentNow = now();
+          nextLeaseCheck =
+            Number.isFinite(deadline) && deadline > currentNow ? deadline : currentNow + fallbackRecheckMs;
+          return true;
+        })
+        .finally(() => {
+          leaseCheckInFlight = null;
+        });
+      return leaseCheckInFlight;
+    },
+  };
+}
+
+export function syncSeatReceiptAccount(homeDir: string, accountCode: string): void {
+  try {
+    const cur = readSeatReceipt(homeDir);
+    if (cur) writeSeatReceipt(homeDir, { ...cur, account_code: accountCode });
+  } catch {
+    // best-effort receipt sync
+  }
+}
+
+export async function switchBridgeSeatLease(opts: {
+  homeDir: string;
+  gatewayUrl: string;
+  takoToken: string;
+  leaseId: number;
+  leaseToken: string;
+  deviceFingerprint: string;
+  fromAccountCode: string;
+  targetAccount: string;
+  clientKind: string;
+  inviteCode?: string;
+  requireActualSwitch: boolean;
+}): Promise<{ accountCode: string; slotNo?: number }> {
+  const resp = await switchSeat(opts.gatewayUrl, opts.takoToken, {
+    provider: "gemini",
+    account_code: opts.targetAccount,
+    client_kind: opts.clientKind,
+    device_fingerprint: opts.deviceFingerprint,
+    lease_token: opts.leaseToken,
+    from_account_code: opts.fromAccountCode,
+    invite_code: opts.inviteCode,
+  });
+  const verified = verifySwitchReceipt(resp, {
+    provider: "gemini",
+    expectedLeaseId: opts.leaseId,
+    fromAccountCode: opts.fromAccountCode,
+    requireActualSwitch: opts.requireActualSwitch,
+  });
+  syncSeatReceiptAccount(opts.homeDir, verified.accountCode);
+  return { accountCode: verified.accountCode, slotNo: resp.lease?.slot_no };
 }
 
 export function canAttemptBridgeReacquire(opts: {
