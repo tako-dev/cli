@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import {
   buildDeviceFingerprint,
   getCarpoolHall,
@@ -12,11 +11,17 @@ import {
 } from "./gateway-client";
 import { resolveMySeatSummary } from "./mode";
 import {
+  formatForeignSeatMessage,
+  isSameSeatOwner,
+  resolveSeatBackupStateDir,
+} from "./ownership";
+import {
   acquireSeatLock,
   clearSeatReceipt,
   ForeignSeatOwnerError,
   PendingSeatReceiptError,
   readSeatReceipt,
+  readSeatReceiptState,
   readSwitchProof,
   writeSeatReceipt,
 } from "./session";
@@ -170,28 +175,90 @@ export async function runAgySeatCommand(
   }
 
   if (sub === "restore-personal") {
-    const { homeDir, stateDir } = resolveSeatStateDir();
+    const restoreCreds = resolveSeatCredentials({ token: flags.token, gatewayUrl: flags.gatewayUrl });
+    const { homeDir, stateDir } = restoreCreds;
     let lock: ReturnType<typeof acquireSeatLock> | null = null;
     try {
-      const bridgeState = await stopIdleSharedBridgeOrDescribeActive(stateDir);
+      const bridgeState = await stopIdleSharedBridgeOrDescribeActive(stateDir, homeDir);
       if (bridgeState.activeSessions > 0) {
         throw new Error(
           `当前本机仍有 ${bridgeState.activeSessions} 个 Antigravity 云端坐席窗口正在运行，请先关闭全部窗口后再恢复个人登录态。`,
         );
       }
       lock = acquireSeatLock(homeDir);
-      const receipt = readSeatReceipt(homeDir);
-      const owner = sha256Hex(resolve(stateDir));
-      if (receipt && receipt.owner !== owner) {
-        const live = readLivePlaceholderTokens(homeDir);
-        if (flags.forgetLease || live.hashes.length === 0 || live.hashes[0] === receipt.token_hash) {
-          throw new ForeignSeatOwnerError();
+      const receiptState = readSeatReceiptState(homeDir);
+      const live = readLivePlaceholderTokens(homeDir);
+      const gatewayHash = sha256Hex(restoreCreds.gatewayUrl.replace(/\/+$/, ""));
+      const identityHash = restoreCreds.token ? sha256Hex(restoreCreds.token) : "";
+
+      if (receiptState.status === "corrupt") {
+        if (live.hashes.length > 0 && !flags.claimUntraced && !isPlaceholderOwnedByStateDir(homeDir, stateDir)) {
+          throw new ForeignSeatOwnerError(
+            formatForeignSeatMessage({
+              homeDir,
+              currentStateDir: stateDir,
+              reason: "corrupt",
+              needClaimUntraced: true,
+            }),
+          );
         }
+        const res = restorePersonalOrClearPlaceholder(homeDir, stateDir, {
+          claimUntraced: flags.claimUntraced,
+        });
+        clearSeatReceipt(homeDir);
+        const forgotLease = true;
+        if (flags.json) {
+          console.log(JSON.stringify({ ok: true, ...res, forgot_lease: forgotLease }));
+        } else {
+          console.log(formatRestorePersonalMessage(res, forgotLease));
+        }
+        return 0;
       }
-      const res = restorePersonalOrClearPlaceholder(homeDir, stateDir, {
+
+      const receipt = receiptState.receipt;
+      const sameOwner = receipt ? isSameSeatOwner(receipt.owner, stateDir, homeDir) : true;
+      const sameAccountAndGateway = Boolean(
+        receipt &&
+          receipt.gateway === gatewayHash &&
+          receipt.identity &&
+          identityHash &&
+          receipt.identity === identityHash,
+      );
+      const canManageReceipt = !receipt || sameOwner || sameAccountAndGateway;
+
+      let effectiveStateDir = stateDir;
+      let trustedTokenHash: string | undefined;
+      let forgotLease = false;
+
+      if (receipt && !canManageReceipt) {
+        if (live.hashes.length === 0 && flags.forgetLease) {
+          forgotLease = true;
+        } else if (flags.claimUntraced) {
+          effectiveStateDir = resolveSeatBackupStateDir(homeDir, stateDir, receipt);
+          forgotLease = Boolean(flags.forgetLease);
+        } else {
+          throw new ForeignSeatOwnerError(
+            formatForeignSeatMessage({
+              homeDir,
+              currentStateDir: stateDir,
+              receipt,
+              reason: "foreign_owner",
+              needClaimUntraced: live.hashes.length > 0,
+            }),
+          );
+        }
+      } else {
+        if (receipt) {
+          effectiveStateDir = resolveSeatBackupStateDir(homeDir, stateDir, receipt);
+          if (sameAccountAndGateway) trustedTokenHash = receipt.token_hash;
+        }
+        forgotLease = Boolean(flags.forgetLease);
+      }
+
+      const res = restorePersonalOrClearPlaceholder(homeDir, effectiveStateDir, {
         claimUntraced: flags.claimUntraced,
+        trustedTokenHash,
       });
-      const forgotLease = Boolean(flags.forgetLease && (!receipt || receipt.owner === owner));
       if (forgotLease) {
         clearSeatReceipt(homeDir);
       }
@@ -380,40 +447,77 @@ export async function runAgySeatCommand(
 
     let lock: ReturnType<typeof acquireSeatLock> | null = null;
     try {
-      const bridgeState = await stopIdleSharedBridgeOrDescribeActive(creds.stateDir);
+      const bridgeState = await stopIdleSharedBridgeOrDescribeActive(creds.stateDir, creds.homeDir);
       if (bridgeState.activeSessions > 0) {
         throw new Error(
           `当前本机仍有 ${bridgeState.activeSessions} 个 Antigravity 云端坐席窗口正在运行，请先关闭全部窗口后再归还坐席。`,
         );
       }
       lock = acquireSeatLock(creds.homeDir);
-      const owner = sha256Hex(resolve(creds.stateDir));
       const gatewayHash = sha256Hex(creds.gatewayUrl);
       const identityHash = creds.token ? sha256Hex(creds.token) : "";
-      const receipt = readSeatReceipt(creds.homeDir);
+      const receiptState = readSeatReceiptState(creds.homeDir);
       const live = readLivePlaceholderTokens(creds.homeDir);
 
-      if (live.hasMismatch) {
-        throw new ForeignSeatOwnerError();
+      if (receiptState.status === "corrupt") {
+        throw new ForeignSeatOwnerError(
+          formatForeignSeatMessage({
+            homeDir: creds.homeDir,
+            currentStateDir: creds.stateDir,
+            reason: "corrupt",
+            needClaimUntraced: live.hashes.length > 0,
+          }),
+        );
       }
 
+      const receipt = receiptState.receipt;
       let res: { ok: boolean; released: boolean };
       if (receipt) {
-        if (receipt.owner !== owner) {
-          throw new ForeignSeatOwnerError();
-        }
-        if (receipt.gateway !== gatewayHash) {
+        const sameOwner = isSameSeatOwner(receipt.owner, creds.stateDir, creds.homeDir);
+        const sameGateway = receipt.gateway === gatewayHash;
+        const sameIdentity = Boolean(receipt.identity && identityHash && receipt.identity === identityHash);
+        if (!sameGateway) {
           throw new Error("坐席网关不匹配，请使用领席时的网关地址执行归还。");
         }
-        if (receipt.identity && (!identityHash || receipt.identity !== identityHash)) {
-          throw new PendingSeatReceiptError();
+        if (receipt.identity && !sameIdentity) {
+          if (sameOwner) throw new PendingSeatReceiptError();
+          throw new ForeignSeatOwnerError(
+            formatForeignSeatMessage({
+              homeDir: creds.homeDir,
+              currentStateDir: creds.stateDir,
+              receipt,
+              reason: "foreign_owner",
+              needClaimUntraced: live.hashes.length > 0,
+            }),
+          );
         }
-        if (live.tokens.length > 0) {
-          if (live.hashes[0] !== receipt.token_hash) {
-            throw new ForeignSeatOwnerError();
-          }
+        if (!sameOwner && !sameIdentity) {
+          throw new ForeignSeatOwnerError(
+            formatForeignSeatMessage({
+              homeDir: creds.homeDir,
+              currentStateDir: creds.stateDir,
+              receipt,
+              reason: "foreign_owner",
+              needClaimUntraced: live.hashes.length > 0,
+            }),
+          );
+        }
+
+        const matchingToken = live.tokens.find((tok) => sha256Hex(tok) === receipt.token_hash);
+        if (live.tokens.length > 0 && !matchingToken) {
+          throw new ForeignSeatOwnerError(
+            formatForeignSeatMessage({
+              homeDir: creds.homeDir,
+              currentStateDir: creds.stateDir,
+              receipt,
+              reason: "placeholder_mismatch",
+              needClaimUntraced: true,
+            }),
+          );
+        }
+        if (matchingToken) {
           res = await releaseSeat(creds.gatewayUrl, creds.token, {
-            leaseToken: live.tokens[0]!,
+            leaseToken: matchingToken,
             provider: "gemini",
           });
         } else {
@@ -428,9 +532,13 @@ export async function runAgySeatCommand(
             "网关未确认归还原租约（可能已过期或由其他终端持有），请先运行 `tako agy seat status` 核对；若确认已无活跃席位，可执行 `tako agy seat restore-personal --forget-lease` 还原本地登录态。",
           );
         }
+        const backupStateDir = resolveSeatBackupStateDir(creds.homeDir, creds.stateDir, receipt);
         let restoreErr: unknown = null;
         try {
-          restorePersonalOrClearPlaceholder(creds.homeDir, creds.stateDir);
+          restorePersonalOrClearPlaceholder(creds.homeDir, backupStateDir, {
+            claimUntraced: live.hasMismatch,
+            trustedTokenHash: sameIdentity ? receipt.token_hash : undefined,
+          });
         } catch (err) {
           restoreErr = err;
         }
@@ -438,6 +546,15 @@ export async function runAgySeatCommand(
         if (restoreErr) {
           throw new Error(`云端坐席已归还，但本地个人登录恢复失败，请执行 restore-personal: ${formatSeatError(restoreErr)}`);
         }
+      } else if (live.hasMismatch) {
+        throw new ForeignSeatOwnerError(
+          formatForeignSeatMessage({
+            homeDir: creds.homeDir,
+            currentStateDir: creds.stateDir,
+            reason: "placeholder_mismatch",
+            needClaimUntraced: true,
+          }),
+        );
       } else if (live.tokens.length > 0) {
         if (!isPlaceholderOwnedByStateDir(creds.homeDir, creds.stateDir)) {
           throw new UntracedSeatPlaceholderError();

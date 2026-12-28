@@ -494,7 +494,8 @@ describe("agy-seat multi-window shared bridge reuse & no-silent-exit UX", () => 
       const otherUserErr = await new Response(otherUserProc.stderr).text();
       expect(otherUserErr).toContain("另一 Tako 账号");
 
-      // Different TAKO_HOME must NOT reuse or clobber Config A's active shared bridge
+      // Same Tako account + same gateway from a different TAKO_HOME (e.g. Taco Switch / custom TAKO_HOME)
+      // MUST seamlessly share and reuse the active shared bridge without ForeignSeatOwnerError!
       const otherConfigProc = Bun.spawn(
         [
           process.execPath,
@@ -516,9 +517,41 @@ describe("agy-seat multi-window shared bridge reuse & no-silent-exit UX", () => 
           stderr: "pipe",
         },
       );
-      expect(await otherConfigProc.exited).toBe(1);
-      const otherConfigErr = await new Response(otherConfigProc.stderr).text();
-      expect(otherConfigErr).toContain("TAKO_HOME");
+      spawnedProcs.push(otherConfigProc);
+      const readyOtherCfg = await waitForFileJson<{ proxyUrl: string; initialStatus: number }>(
+        join(ctrlDir, "other-cfg.ready.json"),
+      );
+      expect(readyOtherCfg.initialStatus).toBe(200);
+      expect(readyOtherCfg.proxyUrl).toBe(ready1.proxyUrl);
+      expect(gw.acquireCount).toBe(1);
+      writeFileSync(join(ctrlDir, "other-cfg.stop"), "1", "utf8");
+      expect(await otherConfigProc.exited).toBe(0);
+
+      // Different Tako account AND different TAKO_HOME must still be isolated and rejected!
+      const otherUserAndConfigProc = Bun.spawn(
+        [
+          process.execPath,
+          entryPath,
+          "agy",
+          "seat",
+          "start",
+          "cli",
+          "--bin",
+          process.execPath,
+          "--",
+          mockAgy,
+          ctrlDir,
+          "other-user-cfg",
+        ],
+        {
+          env: { ...baseEnv, TAKO_HOME: join(root, "tako-home-c"), TAKO_API_KEY: "sk-different-user-99" },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      expect(await otherUserAndConfigProc.exited).toBe(1);
+      const otherUserAndConfigErr = await new Response(otherUserAndConfigProc.stderr).text();
+      expect(otherUserAndConfigErr).toContain("另一 Tako 账号");
 
       // Close Window 1 FIRST — shared bridge MUST stay alive for Windows 2 and 3!
       writeFileSync(join(ctrlDir, "win1.stop"), "1", "utf8");

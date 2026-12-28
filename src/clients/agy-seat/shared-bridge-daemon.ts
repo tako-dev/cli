@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { SeatLocalCA } from "./ca";
 import { startSeatLocalBridge, type BridgeStatusEvent, type SeatLocalBridge } from "./bridge";
 import {
@@ -11,6 +11,7 @@ import {
   switchSeat,
   verifySwitchReceipt,
 } from "./gateway-client";
+import { canonicalizeSeatPath, computeSeatOwnerHash } from "./ownership";
 import {
   acquireSeatLock,
   buildSeatReceipt,
@@ -29,9 +30,9 @@ import {
 } from "./tokens";
 import { gatewayClientKind, normalizeClientOs, type SeatClientKind } from "./cli-args";
 import {
-  clearSharedBridgeRecord,
+  persistSharedBridgeRecord,
+  removeSharedBridgeRecord,
   withSeatCoordLock,
-  writeSharedBridgeRecord,
   type SharedBridgeAttachResponse,
   type SharedBridgeDetachResponse,
   type SharedBridgeHealth,
@@ -83,7 +84,8 @@ export async function runSharedBridgeDaemon(): Promise<number> {
 
   const instanceId = randomUUID();
   const bridgeSecret = randomBytes(24).toString("hex");
-  const ownerHash = sha256Hex(resolve(cfg.stateDir));
+  const canonicalStateDir = canonicalizeSeatPath(cfg.stateDir, cfg.homeDir);
+  const ownerHash = computeSeatOwnerHash(canonicalStateDir, cfg.homeDir);
   const gatewayHash = sha256Hex(cfg.gatewayUrl.replace(/\/+$/, ""));
   const identityHash = sha256Hex(takoToken);
   const gwClientKind = gatewayClientKind(cfg.clientKind);
@@ -96,13 +98,21 @@ export async function runSharedBridgeDaemon(): Promise<number> {
   let leaseToken = "";
 
   try {
-    lock = acquireSeatLock(cfg.homeDir, { mode: "shared-bridge", owner: ownerHash, instance_id: instanceId });
+    lock = acquireSeatLock(cfg.homeDir, {
+      mode: "shared-bridge",
+      owner: ownerHash,
+      state_dir: canonicalStateDir,
+      gateway: gatewayHash,
+      identity: identityHash,
+      instance_id: instanceId,
+    });
     const continuity = validateSessionContinuity({
       homeDir: cfg.homeDir,
-      stateDir: cfg.stateDir,
+      stateDir: canonicalStateDir,
       gatewayUrl: cfg.gatewayUrl,
       takoToken,
     });
+    const backupStateDir = continuity.backupStateDir ?? canonicalStateDir;
 
     const requestedAutoSwitch = !cfg.noAutoSwitch;
     const lease = await acquireSeat(cfg.gatewayUrl, takoToken, {
@@ -130,27 +140,16 @@ export async function runSharedBridgeDaemon(): Promise<number> {
     let pendingRestoreOnExit = cfg.restoreOnExit;
     let pendingReleaseOnExit = cfg.releaseOnExit;
 
-    const sessions = new Map<string, AttachedSessionEntry>([
-      [
-        cfg.initialSessionId,
-        {
-          sessionId: cfg.initialSessionId,
-          pid: cfg.initialPid,
-          clientKind: cfg.clientKind,
-          restoreOnExit: cfg.restoreOnExit,
-          releaseOnExit: cfg.releaseOnExit,
-          attachedAt: Date.now(),
-        },
-      ],
-    ]);
+    const sessions = new Map<string, AttachedSessionEntry>([[
+      cfg.initialSessionId,
+      { sessionId: cfg.initialSessionId, pid: cfg.initialPid, clientKind: cfg.clientKind, restoreOnExit: cfg.restoreOnExit, releaseOnExit: cfg.releaseOnExit, attachedAt: Date.now() },
+    ]]);
 
     const syncReceiptAccount = (accountCode: string) => {
       try {
         const cur = readSeatReceipt(cfg.homeDir);
         if (cur) writeSeatReceipt(cfg.homeDir, { ...cur, account_code: accountCode });
-      } catch {
-        // best-effort receipt sync
-      }
+      } catch { /* best-effort receipt sync */ }
     };
 
     const startedAt = new Date().toISOString();
@@ -159,38 +158,20 @@ export async function runSharedBridgeDaemon(): Promise<number> {
     let ca: SeatLocalCA;
 
     const buildRecord = (): SharedBridgeRecord => ({
-      version: 1,
-      instance_id: instanceId,
-      pid: process.pid,
-      owner: ownerHash,
-      gateway: gatewayHash,
-      identity: identityHash,
-      device_fingerprint: deviceFp,
-      proxy_url: bridge!.proxyUrl,
-      control_port: controlPort,
-      bridge_secret: bridgeSecret,
-      ca_cert_path: ca.certPath,
-      ca_bundle_path: ca.bundlePath,
-      lease_id: lease.lease_id,
-      lease_token_hash: leaseTokenHash,
-      account_code: currentAccount,
-      account_email: lease.account_email,
-      slot_no: currentSlotNo,
-      max_seats: lease.max_seats,
-      auto_switch: autoSwitchEnabled,
-      remain_cny: lease.remain_cny,
-      personal_backed_up: tokResult.personalBackedUp,
-      desktop_prepared: desktopPrepared,
+      version: 1, instance_id: instanceId, pid: process.pid, owner: ownerHash,
+      state_dir: canonicalStateDir, gateway: gatewayHash, identity: identityHash,
+      device_fingerprint: deviceFp, proxy_url: bridge!.proxyUrl, control_port: controlPort,
+      bridge_secret: bridgeSecret, ca_cert_path: ca.certPath, ca_bundle_path: ca.bundlePath,
+      lease_id: lease.lease_id, lease_token_hash: leaseTokenHash, account_code: currentAccount,
+      account_email: lease.account_email, slot_no: currentSlotNo, max_seats: lease.max_seats,
+      auto_switch: autoSwitchEnabled, remain_cny: lease.remain_cny,
+      personal_backed_up: tokResult.personalBackedUp, desktop_prepared: desktopPrepared,
       started_at: startedAt,
     });
 
     const persistRecord = () => {
       if (shuttingDown || !bridge || controlPort <= 0) return;
-      try {
-        writeSharedBridgeRecord(cfg.stateDir, buildRecord());
-      } catch {
-        // best effort
-      }
+      try { persistSharedBridgeRecord(cfg.homeDir, canonicalStateDir, buildRecord()); } catch { /* best effort */ }
     };
 
     const handleBridgeStatus = (ev: BridgeStatusEvent) => {
@@ -236,7 +217,8 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       writeSeatReceipt(
         cfg.homeDir,
         buildSeatReceipt({
-          stateDir: cfg.stateDir,
+          stateDir: backupStateDir,
+          homeDir: cfg.homeDir,
           gatewayUrl: cfg.gatewayUrl,
           leaseToken,
           takoToken,
@@ -246,14 +228,14 @@ export async function runSharedBridgeDaemon(): Promise<number> {
           accountCode: lease.account_code,
         }),
       );
-      tokResult = writePlaceholderTokens(cfg.homeDir, cfg.stateDir, leaseToken, lease.account_email);
+      tokResult = writePlaceholderTokens(cfg.homeDir, backupStateDir, leaseToken, lease.account_email);
       injected = true;
-      applyCloudInstallationId(cfg.homeDir, cfg.stateDir, lease.installation_id);
+      applyCloudInstallationId(cfg.homeDir, backupStateDir, lease.installation_id);
       if (cfg.clientKind === "hub" || cfg.clientKind === "ide") {
-        prepareDesktopAppStorage(cfg.homeDir, cfg.stateDir, lease.account_email, true);
+        prepareDesktopAppStorage(cfg.homeDir, backupStateDir, lease.account_email, true);
         desktopPrepared = true;
       }
-      ca = SeatLocalCA.loadOrCreate(join(cfg.stateDir, "ca"));
+      ca = SeatLocalCA.loadOrCreate(join(canonicalStateDir, "ca"));
       bridge = await startSeatLocalBridge({
         gatewayUrl: cfg.gatewayUrl,
         leaseToken,
@@ -266,22 +248,12 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       try {
         const rel = await releaseSeat(cfg.gatewayUrl, takoToken, { leaseToken, provider: "gemini" });
         released = Boolean(rel.ok && rel.released);
-      } catch {
-        released = false;
-      }
+      } catch { released = false; }
       if (injected) {
-        try {
-          restorePersonalOrClearPlaceholder(cfg.homeDir, cfg.stateDir);
-        } catch {
-          // best-effort rollback
-        }
+        try { restorePersonalOrClearPlaceholder(cfg.homeDir, backupStateDir); } catch { /* best-effort */ }
       }
       if (released) {
-        try {
-          clearSeatReceipt(cfg.homeDir);
-        } catch {
-          // ignore
-        }
+        try { clearSeatReceipt(cfg.homeDir); } catch { /* ignore */ }
       }
       throw setupErr;
     }
@@ -300,7 +272,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
           clearInterval(reapTimer);
           reapTimer = null;
         }
-        clearSharedBridgeRecord(cfg.stateDir, instanceId);
+        removeSharedBridgeRecord(cfg.homeDir, canonicalStateDir, instanceId);
         if (switchInFlight) {
           await Promise.race([switchInFlight, new Promise((r) => setTimeout(r, 2_000))]).catch(() => {});
         }
@@ -316,7 +288,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         }
         if (pendingRestoreOnExit || forceRestore) {
           try {
-            restorePersonalOrClearPlaceholder(cfg.homeDir, cfg.stateDir);
+            restorePersonalOrClearPlaceholder(cfg.homeDir, backupStateDir);
           } catch {
             // best-effort restore
           }
@@ -446,7 +418,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
             return;
           }
           if ((kind === "hub" || kind === "ide") && !desktopPrepared) {
-            prepareDesktopAppStorage(cfg.homeDir, cfg.stateDir, lease.account_email, true);
+            prepareDesktopAppStorage(cfg.homeDir, backupStateDir, lease.account_email, true);
             desktopPrepared = true;
             persistRecord();
           }
@@ -535,7 +507,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
     });
     controlPort = (controlServer.address() as AddressInfo).port;
     const record = buildRecord();
-    writeSharedBridgeRecord(cfg.stateDir, record);
+    persistSharedBridgeRecord(cfg.homeDir, canonicalStateDir, record);
 
     const reapMsRaw = Number(process.env[DAEMON_REAP_INTERVAL_ENV] ?? "");
     const reapIntervalMs = Number.isFinite(reapMsRaw) && reapMsRaw >= 30 ? reapMsRaw : 2_000;
@@ -583,7 +555,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
     await exitDone;
     return 0;
   } catch (err) {
-    clearSharedBridgeRecord(cfg.stateDir, instanceId);
+    removeSharedBridgeRecord(cfg.homeDir, canonicalStateDir, instanceId);
     lock?.release();
     if (controlServer) {
       try {

@@ -9,6 +9,7 @@ import {
   type HardwareDeviceIdentity,
 } from "./hardware-id";
 import { PLACEHOLDER_ACCESS_PREFIX } from "./storage";
+import { canonicalizeSeatPath } from "./ownership";
 
 export { buildDeviceFingerprint, formatCanonicalHardwareId, resolveHardwareDeviceIdentity, type HardwareDeviceIdentity };
 
@@ -263,13 +264,9 @@ export function resolveSeatStateDir(env: Record<string, string | undefined> = pr
   takoDir: string;
   stateDir: string;
 } {
-  const homeDir = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
-  const takoDir = resolve(env.TAKO_HOME?.trim() || join(homeDir, ".tako"));
-  return {
-    homeDir,
-    takoDir,
-    stateDir: join(takoDir, "agy-seat"),
-  };
+  const homeDir = canonicalizeSeatPath(env.HOME?.trim() || env.USERPROFILE?.trim() || homedir());
+  const takoDir = canonicalizeSeatPath(env.TAKO_HOME?.trim() || join(homeDir, ".tako"), homeDir);
+  return { homeDir, takoDir, stateDir: join(takoDir, "agy-seat") };
 }
 
 export function readTakoConfigFromDir(takoDir: string): Partial<TakoConfig> {

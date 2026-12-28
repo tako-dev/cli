@@ -325,7 +325,11 @@ export async function readAgyVersion(binPath?: string): Promise<string | null> {
   const resolved = binPath ?? (await findAgyBinary());
   if (!resolved) return null;
   try {
-    const proc = Bun.spawn([resolved, "--version"], { stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn([resolved, "--version"], {
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, TAKO_AGY_SHIM_BYPASS: "1" },
+    });
     const text = `${await new Response(proc.stdout).text()} ${await new Response(proc.stderr).text()}`;
     await proc.exited;
     if (proc.exitCode !== 0) return null;

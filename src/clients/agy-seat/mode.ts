@@ -11,6 +11,7 @@ import {
   type PoolSummary,
 } from "./gateway-client";
 import { syncAgySeatShimForMode, type AgyShimResult } from "./shim";
+import { inspectLocalSeatHealth } from "./shared-bridge-state";
 
 export const SEAT_PURCHASE_URL = "https://tako.shiroha.tech/seats";
 
@@ -245,6 +246,15 @@ export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeS
     let cancelled = false;
     try {
       const creds = resolveSeatCredentials({});
+      const health = inspectLocalSeatHealth({
+        homeDir: creds.homeDir,
+        stateDir: creds.stateDir,
+        gatewayUrl: creds.gatewayUrl,
+        takoToken: creds.token,
+      });
+      if (health.message && mode === "cloud") {
+        setNotice((prev) => prev ?? health.message ?? null);
+      }
       if (!creds.token) {
         setLoaded(true);
         return;
@@ -265,7 +275,7 @@ export function useAgySeatMode(isAgy: boolean, seatAllowed = true): AgySeatModeS
     return () => {
       cancelled = true;
     };
-  }, [isAgy, seatAllowed]);
+  }, [isAgy, seatAllowed, mode]);
 
   const setMode = useCallback(
     (next: AgySeatMode) => {

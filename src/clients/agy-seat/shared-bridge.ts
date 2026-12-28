@@ -2,8 +2,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { resolve } from "node:path";
 import type { ResolvedSeatCredentials } from "./gateway-client";
+import { formatForeignSeatMessage, isSameSeatOwner } from "./ownership";
 import {
   ForeignSeatOwnerError,
   isPidAlive,
@@ -13,9 +13,9 @@ import {
 import { sha256Hex } from "./tokens";
 import type { ParsedFlags, SeatClientKind } from "./cli-args";
 import {
-  clearSharedBridgeRecord,
+  cleanupSharedBridgeCandidate,
+  collectSharedBridgeCandidates,
   inspectSharedBridge,
-  readSharedBridgeRecord,
   requestSharedBridgeControl,
   resolveSeatDaemonCommand,
   withSeatCoordLock,
@@ -251,23 +251,66 @@ export async function attachOrStartSharedBridge(
         if (inspected.mismatchReason === "gateway") {
           throw new Error("本机已有另一坐席网关地址的 Antigravity 窗口正在运行，请先关闭原窗口后再切换网关。");
         }
-        throw new ForeignSeatOwnerError("当前本机已有另一坐席配置正在运行，请先关闭原配置窗口后再启动。");
+        throw new ForeignSeatOwnerError(
+          formatForeignSeatMessage({
+            homeDir: creds.homeDir,
+            currentStateDir: creds.stateDir,
+            receipt: inspected.record
+              ? { owner: inspected.record.owner, state_dir: inspected.record.state_dir }
+              : undefined,
+            activePid: inspected.record?.pid,
+            reason: inspected.mismatchReason === "placeholder_mismatch" ? "placeholder_mismatch" : "foreign_owner",
+            needClaimUntraced: true,
+          }),
+        );
       }
 
       if (inspected.status === "stale") {
-        clearSharedBridgeRecord(creds.stateDir, inspected.record?.instance_id);
+        const staleList = inspected.staleRecords?.length
+          ? inspected.staleRecords
+          : inspected.record
+            ? [inspected.record]
+            : [];
+        for (const staleRec of staleList) {
+          cleanupSharedBridgeCandidate(creds.homeDir, creds.stateDir, staleRec);
+        }
       }
 
       // Check whether another TAKO_HOME or foreground `tako agy seat bridge` holds the live seat lock
       const lockInfo = readSeatLockInfo(creds.homeDir);
       if (lockInfo && lockInfo.alive) {
-        const expectedOwner = sha256Hex(resolve(creds.stateDir));
-        if (lockInfo.owner && lockInfo.owner !== expectedOwner) {
-          throw new ForeignSeatOwnerError(
-            "本机 Antigravity 坐席登录文件正被另一配置（TAKO_HOME）的活跃坐席进程占用，请先关闭原配置窗口后再试。",
+        const expectedGateway = sha256Hex(creds.gatewayUrl.replace(/\/+$/, ""));
+        const expectedIdentity = creds.token ? sha256Hex(creds.token) : "";
+        const sameGateway = Boolean(lockInfo.gateway && lockInfo.gateway === expectedGateway);
+        const sameIdentity = Boolean(
+          lockInfo.identity && expectedIdentity && lockInfo.identity === expectedIdentity,
+        );
+        if (lockInfo.gateway && !sameGateway) {
+          throw new Error(
+            `本机已有另一坐席网关地址的活跃坐席进程正在运行（PID ${lockInfo.pid}），请先关闭原窗口后再切换网关。`,
           );
         }
-        throw new Error("本机 Antigravity 坐席登录文件正被另一前台坐席进程占用，请等待退出或先归还。");
+        if (lockInfo.identity && expectedIdentity && !sameIdentity) {
+          throw new PendingSeatReceiptError(
+            `本机已有另一 Tako 账号的活跃坐席进程正在运行（PID ${lockInfo.pid}），请先关闭原窗口并归还坐席后再切换账号。`,
+          );
+        }
+        const sameOwner = isSameSeatOwner(lockInfo.owner, creds.stateDir, creds.homeDir);
+        if ((sameIdentity && sameGateway) || sameOwner || !lockInfo.owner) {
+          throw new Error(
+            `本机 Antigravity 坐席登录文件正被另一前台坐席进程占用（PID ${lockInfo.pid}），请等待退出或先归还。`,
+          );
+        }
+        throw new ForeignSeatOwnerError(
+          formatForeignSeatMessage({
+            homeDir: creds.homeDir,
+            currentStateDir: creds.stateDir,
+            receipt: { owner: lockInfo.owner, state_dir: lockInfo.state_dir },
+            activePid: lockInfo.pid,
+            reason: "foreign_owner",
+            needClaimUntraced: true,
+          }),
+        );
       }
 
       const started = await spawnSharedBridgeDaemon(creds, flags, clientKind, sessionId);
@@ -338,37 +381,52 @@ export async function detachSharedBridgeSession(
 
 export async function stopIdleSharedBridgeOrDescribeActive(
   stateDir: string,
+  homeDir?: string,
 ): Promise<{ activeSessions: number }> {
-  const rec = readSharedBridgeRecord(stateDir);
-  if (!rec) return { activeSessions: 0 };
-  if (!isPidAlive(rec.pid)) {
-    clearSharedBridgeRecord(stateDir, rec.instance_id);
-    return { activeSessions: 0 };
-  }
-  try {
-    const resp = await requestSharedBridgeControl<{
-      ok: boolean;
-      active_sessions: number;
-      shutting_down: boolean;
-    }>({
-      port: rec.control_port,
-      secret: rec.bridge_secret,
-      method: "POST",
-      path: "/shutdown",
-      timeoutMs: 3_000,
-    });
-    if (resp.status === 200 && resp.data) {
-      if (resp.data.shutting_down) {
-        const deadline = Date.now() + 2_000;
-        while (Date.now() < deadline && isPidAlive(rec.pid)) {
-          await new Promise<void>((r) => setTimeout(r, 40));
-        }
-        return { activeSessions: 0 };
-      }
-      return { activeSessions: resp.data.active_sessions };
+  const candidates = collectSharedBridgeCandidates(homeDir, stateDir);
+  if (candidates.length === 0) return { activeSessions: 0 };
+
+  for (const cand of candidates) {
+    const rec = cand.record;
+    if (!isPidAlive(rec.pid)) {
+      cleanupSharedBridgeCandidate(homeDir, stateDir, rec);
+      continue;
     }
-  } catch {
-    // fall through to normal lock handling
+    try {
+      const resp = await requestSharedBridgeControl<{
+        ok: boolean;
+        active_sessions: number;
+        shutting_down: boolean;
+      }>({
+        port: rec.control_port,
+        secret: rec.bridge_secret,
+        method: "POST",
+        path: "/shutdown",
+        timeoutMs: 3_000,
+      });
+      if (resp.status === 200 && resp.data) {
+        if (resp.data.shutting_down) {
+          const deadline = Date.now() + 2_000;
+          while (Date.now() < deadline && isPidAlive(rec.pid)) {
+            await new Promise<void>((r) => setTimeout(r, 40));
+          }
+          for (const other of candidates) {
+            if (other.record.instance_id !== rec.instance_id) {
+              cleanupSharedBridgeCandidate(homeDir, stateDir, other.record);
+            }
+          }
+          return { activeSessions: 0 };
+        }
+        for (const other of candidates) {
+          if (other.record.instance_id !== rec.instance_id) {
+            cleanupSharedBridgeCandidate(homeDir, stateDir, other.record);
+          }
+        }
+        return { activeSessions: resp.data.active_sessions };
+      }
+    } catch {
+      // Unreachable or non-bridge process on reused PID/port; probe remaining candidates
+    }
   }
   return { activeSessions: 0 };
 }
