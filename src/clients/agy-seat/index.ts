@@ -97,7 +97,9 @@ export {
   type UpstreamClassificationEvent,
 } from "./session";
 export {
+  cleanupSharedBridgeCandidate,
   clearSharedBridgeRecord,
+  collectSharedBridgeCandidates,
   findLiveSharedBridgeRecord,
   inspectLocalSeatHealth,
   inspectSharedBridge,
@@ -113,6 +115,7 @@ export {
   type LocalSeatHealth,
   type LocalSeatHealthStatus,
   type SharedBridgeAttachResponse,
+  type SharedBridgeCandidate,
   type SharedBridgeDetachResponse,
   type SharedBridgeHealth,
   type SharedBridgeInspection,

@@ -55,6 +55,19 @@ export interface SeatMenuItem {
   accent: string;
 }
 
+export function assertSeatReleaseConfirmed(
+  res: { ok: boolean; released: boolean } | null,
+  zh: boolean,
+): void {
+  if (res && (!res.ok || !res.released)) {
+    throw new Error(
+      zh
+        ? "网关未确认归还原租约，请先核对坐席状态或使用本地清理恢复选项。"
+        : "Gateway did not confirm lease release; check seat status or use local cleanup.",
+    );
+  }
+}
+
 export function buildSeatMenuItems(
   status: SeatStatusResponse | null,
   hall: CarpoolHallResponse | null,
@@ -397,15 +410,17 @@ export function SeatMenuView({
           const receiptState = readSeatReceiptState(creds.homeDir);
           const receipt = receiptState.receipt;
           const devFp = buildDeviceFingerprint(creds.homeDir);
+          let relRes: { ok: boolean; released: boolean } | null = null;
           if (receipt) {
-            await releaseSeatByReceipt(creds.gatewayUrl, creds.token, {
+            relRes = await releaseSeatByReceipt(creds.gatewayUrl, creds.token, {
               provider: "gemini",
               device_fingerprint: receipt.device_fingerprint || devFp,
               expected_token_hash: receipt.token_hash,
             });
           } else if (creds.token) {
-            await releaseSeat(creds.gatewayUrl, creds.token, "gemini");
+            relRes = await releaseSeat(creds.gatewayUrl, creds.token, { provider: "gemini" });
           }
+          assertSeatReleaseConfirmed(relRes, zh);
           const backupStateDir = resolveSeatBackupStateDir(creds.homeDir, creds.stateDir, receipt);
           const sameIdentity = Boolean(
             receipt?.identity && creds.token && receipt.identity === sha256Hex(creds.token),

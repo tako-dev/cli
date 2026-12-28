@@ -15,25 +15,33 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   acquireSeatLock,
+  attachOrStartSharedBridge,
   buildSeatReceipt,
   canonicalizeSeatPath,
   computeSeatOwnerHash,
   ForeignSeatOwnerError,
+  homeSharedBridgeRecordPath,
   inspectLocalSeatHealth,
+  inspectSharedBridge,
   isSameSeatOwner,
   PendingSeatReceiptError,
+  readHomeSharedBridgeRecord,
   readSeatReceipt,
   readSeatReceiptState,
+  readSharedBridgeRecord,
   resolveSeatStateDir,
   restorePersonalOrClearPlaceholder,
   seatReceiptPath,
   sha256Hex,
+  stopIdleSharedBridgeOrDescribeActive,
   validateSessionContinuity,
   writePlaceholderTokens,
   writeSeatReceipt,
+  writeSharedBridgeRecord,
+  type SharedBridgeRecord,
 } from "../src/clients/agy-seat";
 import { installAgySeatShim } from "../src/clients/agy-seat/shim";
-import { buildSeatMenuItems } from "../src/ui/ink/views/SeatMenuView";
+import { assertSeatReleaseConfirmed, buildSeatMenuItems } from "../src/ui/ink/views/SeatMenuView";
 
 const tempDirs: string[] = [];
 const spawnedProcs: Array<{ kill: (sig?: number | NodeJS.Signals) => void }> = [];
@@ -887,5 +895,393 @@ describe("agy-seat ownership canonicalization, cross-entry sharing & deadlock se
     } finally {
       lock.release();
     }
+  });
+
+  test("stale local/home shared-bridge record with live reused PID never shadows healthy bridge or active count", async () => {
+    if (process.platform === "win32") return;
+    const root = makeTempDir("tako-seat-dual-bridge-");
+    const homeDir = join(root, "home");
+    const takoHomeA = join(root, "tako-a");
+    const takoHomeB = join(root, "tako-b");
+    const stateA = join(takoHomeA, "agy-seat");
+    const stateB = join(takoHomeB, "agy-seat");
+    const ctrlDir = join(root, "ctrl");
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(takoHomeA, { recursive: true });
+    mkdirSync(takoHomeB, { recursive: true });
+    mkdirSync(ctrlDir, { recursive: true });
+
+    const gw = await startSimpleSeatGateway();
+    // Dummy non-bridge HTTP server simulating an unrelated process listening on a stale bridge's old port
+    const dummySrv = http.createServer((_req, res) => {
+      res.writeHead(404);
+      res.end("not a bridge");
+    });
+    await new Promise<void>((r) => dummySrv.listen(0, "127.0.0.1", r));
+    const dummyPort = (dummySrv.address() as AddressInfo).port;
+
+    const mockAgyTs = writeStayMockAgy(root);
+    const entryPath = join(import.meta.dir, "..", "src", "index.ts");
+
+    try {
+      const cleanEnv: Record<string, string | undefined> = { ...process.env };
+      delete cleanEnv.TAKO_AGY_SHIM_BYPASS;
+      delete cleanEnv.TAKO_AGY_SEAT_ACTIVE;
+      delete cleanEnv.TAKO_SEAT_ACTIVE;
+      delete cleanEnv.HTTPS_PROXY;
+      delete cleanEnv.https_proxy;
+      delete cleanEnv.HTTP_PROXY;
+      delete cleanEnv.http_proxy;
+
+      // 1. Start healthy shared bridge from takoHomeA
+      const winA = Bun.spawn(
+        [
+          process.execPath,
+          entryPath,
+          "agy",
+          "seat",
+          "start",
+          "cli",
+          "--bin",
+          process.execPath,
+          "--",
+          mockAgyTs,
+          ctrlDir,
+          "win-a",
+        ],
+        {
+          env: {
+            ...cleanEnv,
+            HOME: homeDir,
+            USERPROFILE: homeDir,
+            TAKO_HOME: takoHomeA,
+            TAKO_API_KEY: "sk-dual-user",
+            TAKO_SEAT_GATEWAY_URL: gw.url,
+            TAKO_DEV: "1",
+            TAKO_NO_PAUSE_ON_ERROR: "1",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      spawnedProcs.push(winA);
+      const readyA = await waitForFileJson<{ proxyUrl: string }>(join(ctrlDir, "win-a.ready.json"));
+      const liveHomeRec = readHomeSharedBridgeRecord(homeDir);
+      expect(liveHomeRec).not.toBeNull();
+
+      const makePoisonedRec = (instanceId: string, stateDir: string): SharedBridgeRecord => ({
+        ...liveHomeRec!,
+        instance_id: instanceId,
+        pid: process.pid, // live unrelated PID (simulates OS PID reuse)
+        state_dir: stateDir,
+        owner: computeSeatOwnerHash(stateDir, homeDir),
+        control_port: dummyPort,
+        bridge_secret: "stale-secret",
+      });
+
+      // 2. Poison stateB/shared-bridge.json -> inspectSharedBridge(stateB) MUST probe homeRec, return healthy, & clean stale localRec
+      writeSharedBridgeRecord(stateB, makePoisonedRec("stale-local-1", stateB));
+      const insp1 = await inspectSharedBridge(homeDir, {
+        stateDir: stateB,
+        gatewayUrl: gw.url,
+        token: "sk-dual-user",
+      });
+      expect(insp1.status).toBe("healthy");
+      expect(insp1.record?.instance_id).toBe(liveHomeRec!.instance_id);
+      expect(readSharedBridgeRecord(stateB)).toBeNull();
+      expect(readHomeSharedBridgeRecord(homeDir)?.instance_id).toBe(liveHomeRec!.instance_id);
+
+      // 3. Re-poison stateB/shared-bridge.json -> stopIdleSharedBridgeOrDescribeActive MUST report activeSessions=1 (not 0!)
+      writeSharedBridgeRecord(stateB, makePoisonedRec("stale-local-2", stateB));
+      const stopCheck = await stopIdleSharedBridgeOrDescribeActive(stateB, homeDir);
+      expect(stopCheck.activeSessions).toBe(1);
+      expect(readSharedBridgeRecord(stateB)).toBeNull();
+
+      // 4. Re-poison stateB/shared-bridge.json -> starting second window from takoHomeB MUST reuse stateA bridge (no ForeignSeatOwnerError)
+      writeSharedBridgeRecord(stateB, makePoisonedRec("stale-local-3", stateB));
+      const winB = Bun.spawn(
+        [
+          process.execPath,
+          entryPath,
+          "agy",
+          "seat",
+          "start",
+          "cli",
+          "--bin",
+          process.execPath,
+          "--",
+          mockAgyTs,
+          ctrlDir,
+          "win-b",
+        ],
+        {
+          env: {
+            ...cleanEnv,
+            HOME: homeDir,
+            USERPROFILE: homeDir,
+            TAKO_HOME: takoHomeB,
+            TAKO_API_KEY: "sk-dual-user",
+            TAKO_SEAT_GATEWAY_URL: gw.url,
+            TAKO_DEV: "1",
+            TAKO_NO_PAUSE_ON_ERROR: "1",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      spawnedProcs.push(winB);
+      const readyB = await waitForFileJson<{ proxyUrl: string }>(join(ctrlDir, "win-b.ready.json"));
+      expect(readyB.proxyUrl).toBe(readyA.proxyUrl);
+      expect(gw.acquireCount).toBe(1);
+
+      // 5. Reverse direction: poison ~/.gemini/.tako-seat-gemini-bridge.json while stateA/shared-bridge.json is healthy -> falls back to localRec & cleans stale homeRec
+      writeFileSync(
+        homeSharedBridgeRecordPath(homeDir),
+        JSON.stringify(makePoisonedRec("stale-home-1", stateB), null, 2) + "\n",
+        "utf8",
+      );
+      const inspRev = await inspectSharedBridge(homeDir, {
+        stateDir: stateA,
+        gatewayUrl: gw.url,
+        token: "sk-dual-user",
+      });
+      expect(inspRev.status).toBe("healthy");
+      expect(inspRev.record?.instance_id).toBe(liveHomeRec!.instance_id);
+      expect(readHomeSharedBridgeRecord(homeDir)).toBeNull();
+      expect(readSharedBridgeRecord(stateA)?.instance_id).toBe(liveHomeRec!.instance_id);
+
+      // Clean shutdown both windows
+      writeFileSync(join(ctrlDir, "win-a.stop"), "1", "utf8");
+      writeFileSync(join(ctrlDir, "win-b.stop"), "1", "utf8");
+      expect(await winA.exited).toBe(0);
+      expect(await winB.exited).toBe(0);
+      await new Promise((r) => setTimeout(r, 150));
+
+      // 6. Both homeRec and localRec stale (distinct instance_ids) -> inspectSharedBridge returns both in staleRecords
+      writeFileSync(
+        homeSharedBridgeRecordPath(homeDir),
+        JSON.stringify(makePoisonedRec("stale-both-home", stateA), null, 2) + "\n",
+        "utf8",
+      );
+      writeSharedBridgeRecord(stateB, makePoisonedRec("stale-both-local", stateB));
+      const inspBothStale = await inspectSharedBridge(homeDir, {
+        stateDir: stateB,
+        gatewayUrl: gw.url,
+        token: "sk-dual-user",
+      });
+      expect(inspBothStale.status).toBe("stale");
+      expect(inspBothStale.staleRecords?.map((r) => r.instance_id)).toEqual([
+        "stale-both-home",
+        "stale-both-local",
+      ]);
+    } finally {
+      await new Promise<void>((r) => dummySrv.close(() => r()));
+      await gw.close();
+    }
+  });
+
+  test("active foreground seat lock distinguishes same-account cross-stateDir, gateway conflict, account conflict, and legacy foreign lock", async () => {
+    const root = makeTempDir("tako-seat-lock-fallback-");
+    const homeDir = join(root, "home");
+    const stateA = join(root, "tako-a", "agy-seat");
+    const stateB = join(root, "tako-b", "agy-seat");
+    mkdirSync(homeDir, { recursive: true });
+
+    const baseFlags = {
+      json: false,
+      noAutoSwitch: false,
+      restoreOnExit: false,
+      releaseOnExit: false,
+      forgetLease: false,
+      claimUntraced: false,
+      dryRun: false,
+      keepPersonal: false,
+      extraArgs: [],
+    };
+    const gwA = "https://seat-a.shiroha.tech";
+    const gwB = "https://seat-b.shiroha.tech";
+
+    // 1. Same user + same gateway holding foreground bridge lock from stateA -> stateB gets plain foreground lock Error (NOT ForeignSeatOwnerError!)
+    const lock1 = acquireSeatLock(homeDir, {
+      mode: "bridge",
+      owner: computeSeatOwnerHash(stateA, homeDir),
+      state_dir: canonicalizeSeatPath(stateA, homeDir),
+      gateway: sha256Hex(gwA),
+      identity: sha256Hex("sk-user-a"),
+    });
+    try {
+      let errSame: Error | null = null;
+      try {
+        await attachOrStartSharedBridge(
+          { homeDir, stateDir: stateB, gatewayUrl: gwA, token: "sk-user-a" },
+          baseFlags,
+          "agy-cli",
+        );
+      } catch (e) {
+        errSame = e as Error;
+      }
+      expect(errSame).not.toBeNull();
+      expect(errSame).not.toBeInstanceOf(ForeignSeatOwnerError);
+      expect(errSame!.message).toContain("前台坐席进程占用");
+
+      // 2. Different gateway -> gateway mismatch Error (NOT ForeignSeatOwnerError!)
+      let errGw: Error | null = null;
+      try {
+        await attachOrStartSharedBridge(
+          { homeDir, stateDir: stateB, gatewayUrl: gwB, token: "sk-user-a" },
+          baseFlags,
+          "agy-cli",
+        );
+      } catch (e) {
+        errGw = e as Error;
+      }
+      expect(errGw).not.toBeNull();
+      expect(errGw).not.toBeInstanceOf(ForeignSeatOwnerError);
+      expect(errGw!.message).toContain("另一坐席网关地址");
+
+      // 3. Different user + same gateway -> PendingSeatReceiptError
+      let errAcct: Error | null = null;
+      try {
+        await attachOrStartSharedBridge(
+          { homeDir, stateDir: stateB, gatewayUrl: gwA, token: "sk-user-b" },
+          baseFlags,
+          "agy-cli",
+        );
+      } catch (e) {
+        errAcct = e as Error;
+      }
+      expect(errAcct).toBeInstanceOf(PendingSeatReceiptError);
+    } finally {
+      lock1.release();
+    }
+
+    // 4. Legacy foreign lock (owner only, no identity/gateway) -> ForeignSeatOwnerError with stateA + active PID
+    const lockLegacy = acquireSeatLock(homeDir, {
+      mode: "bridge",
+      owner: computeSeatOwnerHash(stateA, homeDir),
+      state_dir: canonicalizeSeatPath(stateA, homeDir),
+    });
+    try {
+      let errForeign: Error | null = null;
+      try {
+        await attachOrStartSharedBridge(
+          { homeDir, stateDir: stateB, gatewayUrl: gwA, token: "sk-user-a" },
+          baseFlags,
+          "agy-cli",
+        );
+      } catch (e) {
+        errForeign = e as Error;
+      }
+      expect(errForeign).toBeInstanceOf(ForeignSeatOwnerError);
+      expect(errForeign!.message).toContain(String(process.pid));
+      expect(errForeign!.message).toContain(canonicalizeSeatPath(stateA, homeDir));
+    } finally {
+      lockLegacy.release();
+    }
+  });
+
+  test("restore-personal preserves corrupt-receipt diagnostic on --forget-lease and losslessly restores foreign backup on --claim-untraced", async () => {
+    const root = makeTempDir("tako-seat-restore-edge-");
+    const homeDir = join(root, "home");
+    const takoHomeA = join(root, "tako-a");
+    const takoHomeB = join(root, "tako-b");
+    const stateA = join(takoHomeA, "agy-seat");
+    const cliDir = join(homeDir, ".gemini", "antigravity-cli");
+    mkdirSync(takoHomeA, { recursive: true });
+    mkdirSync(takoHomeB, { recursive: true });
+    mkdirSync(cliDir, { recursive: true });
+
+    const entryPath = join(import.meta.dir, "..", "src", "index.ts");
+    const runCmd = async (args: string[], extraEnv: Record<string, string>) => {
+      const proc = Bun.spawn([process.execPath, entryPath, ...args], {
+        env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir, TAKO_DEV: "1", ...extraEnv },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const exitCode = await proc.exited;
+      return {
+        exitCode,
+        stdout: await new Response(proc.stdout).text(),
+        stderr: await new Response(proc.stderr).text(),
+      };
+    };
+
+    // 3a. Corrupt receipt + live foreign placeholder + `--forget-lease` (WITHOUT `--claim-untraced`)
+    //     MUST emit corrupt-receipt ForeignSeatOwnerError with exact rescue command (NOT generic UntracedSeatPlaceholderError)
+    writePlaceholderTokens(homeDir, stateA, "ya29.tako-seat.corrupt-3a", "other@tako.local");
+    writeFileSync(seatReceiptPath(homeDir), "{corrupted!!!", "utf8");
+
+    const r3aDenied = await runCmd(["agy", "seat", "restore-personal", "--forget-lease", "--json"], {
+      TAKO_HOME: takoHomeB,
+      TAKO_API_KEY: "sk-user-b",
+    });
+    expect(r3aDenied.exitCode).toBe(1);
+    const p3aDenied = JSON.parse(r3aDenied.stdout) as { ok: boolean; error: string };
+    expect(p3aDenied.ok).toBe(false);
+    expect(p3aDenied.error).toContain("已损坏");
+    expect(p3aDenied.error).toContain("tako agy seat restore-personal --forget-lease --claim-untraced");
+    expect(readSeatReceiptState(homeDir).status).toBe("corrupt");
+
+    const r3aRescued = await runCmd(
+      ["agy", "seat", "restore-personal", "--forget-lease", "--claim-untraced", "--json"],
+      { TAKO_HOME: takoHomeB, TAKO_API_KEY: "sk-user-b" },
+    );
+    expect(r3aRescued.exitCode).toBe(0);
+    expect(readSeatReceipt(homeDir)).toBeNull();
+
+    // 3b. Real personal Google login backed up under stateA (with old API key);
+    //     user rotates API key & invokes `--forget-lease --claim-untraced` from takoHomeB (!canManageReceipt)
+    //     -> MUST losslessly restore original personal Google login & unified session from stateA/backup!
+    const unifiedPath = join(cliDir, "antigravity-oauth-token-unified");
+    const unifiedSessionPath = join(cliDir, "antigravity-oauth-token-unified-session");
+    const personalUnified = JSON.stringify({
+      token: { access_token: "ya29.real-shiroha-3b", refresh_token: "1//real-rt-3b", token_type: "Bearer" },
+      auth_method: "consumer",
+      id_token_email: "shiroha@example.com",
+      unified: true,
+    });
+    writeFileSync(unifiedPath, personalUnified, "utf8");
+    writeFileSync(unifiedSessionPath, "real-session-bytes-3b", "utf8");
+
+    writePlaceholderTokens(homeDir, stateA, "ya29.tako-seat.rotated-key-3b", "seat@tako.local");
+    writeSeatReceipt(
+      homeDir,
+      buildSeatReceipt({
+        stateDir: stateA,
+        homeDir,
+        gatewayUrl: "https://seat.shiroha.tech",
+        leaseToken: "ya29.tako-seat.rotated-key-3b",
+        takoToken: "sk-old-rotated-key",
+        clientKind: "agy-cli",
+        deviceFingerprint: "fp-a",
+        leaseId: 777,
+      }),
+    );
+    expect(readFileSync(unifiedPath, "utf8")).not.toBe(personalUnified);
+
+    const r3b = await runCmd(
+      ["agy", "seat", "restore-personal", "--forget-lease", "--claim-untraced", "--json"],
+      { TAKO_HOME: takoHomeB, TAKO_API_KEY: "sk-brand-new-key" },
+    );
+    expect(r3b.exitCode).toBe(0);
+    const p3b = JSON.parse(r3b.stdout) as {
+      ok: boolean;
+      forgot_lease: boolean;
+      restoredCli: boolean;
+      unifiedSessionRestored: boolean;
+    };
+    expect(p3b.ok).toBe(true);
+    expect(p3b.forgot_lease).toBe(true);
+    expect(p3b.restoredCli).toBe(true);
+    expect(p3b.unifiedSessionRestored).toBe(true);
+    expect(readFileSync(unifiedPath, "utf8")).toBe(personalUnified);
+    expect(readFileSync(unifiedSessionPath, "utf8")).toBe("real-session-bytes-3b");
+    expect(readSeatReceipt(homeDir)).toBeNull();
+
+    // P2: assertSeatReleaseConfirmed rejects unconfirmed gateway responses before clearing local receipt
+    expect(() => assertSeatReleaseConfirmed({ ok: true, released: true }, true)).not.toThrow();
+    expect(() => assertSeatReleaseConfirmed(null, true)).not.toThrow();
+    expect(() => assertSeatReleaseConfirmed({ ok: true, released: false }, true)).toThrow("网关未确认归还原租约");
+    expect(() => assertSeatReleaseConfirmed({ ok: false, released: false }, false)).toThrow("did not confirm");
   });
 });

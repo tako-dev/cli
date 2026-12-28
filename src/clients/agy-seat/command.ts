@@ -192,7 +192,7 @@ export async function runAgySeatCommand(
       const identityHash = restoreCreds.token ? sha256Hex(restoreCreds.token) : "";
 
       if (receiptState.status === "corrupt") {
-        if (!flags.forgetLease && !flags.claimUntraced && live.hashes.length > 0) {
+        if (live.hashes.length > 0 && !flags.claimUntraced && !isPlaceholderOwnedByStateDir(homeDir, stateDir)) {
           throw new ForeignSeatOwnerError(
             formatForeignSeatMessage({
               homeDir,
@@ -234,6 +234,7 @@ export async function runAgySeatCommand(
         if (live.hashes.length === 0 && flags.forgetLease) {
           forgotLease = true;
         } else if (flags.claimUntraced) {
+          effectiveStateDir = resolveSeatBackupStateDir(homeDir, stateDir, receipt);
           forgotLease = Boolean(flags.forgetLease);
         } else {
           throw new ForeignSeatOwnerError(

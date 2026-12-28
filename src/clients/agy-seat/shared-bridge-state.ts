@@ -94,9 +94,15 @@ export interface SharedBridgeDetachResponse {
   shutting_down: boolean;
 }
 
+export interface SharedBridgeCandidate {
+  record: SharedBridgeRecord;
+  source: "home" | "local";
+}
+
 export interface SharedBridgeInspection {
   status: "none" | "stale" | "mismatch" | "healthy";
   record?: SharedBridgeRecord;
+  staleRecords?: SharedBridgeRecord[];
   health?: SharedBridgeHealth;
   mismatchReason?: "owner" | "gateway" | "identity" | "placeholder_mismatch";
 }
@@ -143,12 +149,39 @@ export function readHomeSharedBridgeRecord(homeDir: string): SharedBridgeRecord 
   return readSharedBridgeRecordAtPath(homeSharedBridgeRecordPath(homeDir));
 }
 
+export function collectSharedBridgeCandidates(
+  homeDir: string | undefined,
+  stateDir: string,
+): SharedBridgeCandidate[] {
+  const out: SharedBridgeCandidate[] = [];
+  const pushUnique = (record: SharedBridgeRecord | null, source: "home" | "local") => {
+    if (!record) return;
+    if (out.some((c) => c.record.instance_id === record.instance_id)) return;
+    out.push({ record, source });
+  };
+  if (homeDir) pushUnique(readHomeSharedBridgeRecord(homeDir), "home");
+  pushUnique(readSharedBridgeRecord(stateDir), "local");
+  return out;
+}
+
 export function findLiveSharedBridgeRecord(homeDir: string, stateDir: string): SharedBridgeRecord | null {
-  const localRec = readSharedBridgeRecord(stateDir);
-  if (localRec && isPidAlive(localRec.pid)) return localRec;
-  const homeRec = readHomeSharedBridgeRecord(homeDir);
-  if (homeRec && isPidAlive(homeRec.pid)) return homeRec;
-  return localRec ?? homeRec;
+  const candidates = collectSharedBridgeCandidates(homeDir, stateDir);
+  return candidates.find((c) => isPidAlive(c.record.pid))?.record ?? candidates[0]?.record ?? null;
+}
+
+export function cleanupSharedBridgeCandidate(
+  homeDir: string | undefined,
+  stateDir: string,
+  rec: SharedBridgeRecord,
+): void {
+  if (homeDir) {
+    removeSharedBridgeRecord(homeDir, stateDir, rec.instance_id);
+  } else {
+    clearSharedBridgeRecord(stateDir, rec.instance_id);
+  }
+  if (rec.state_dir && rec.state_dir !== stateDir) {
+    clearSharedBridgeRecord(rec.state_dir, rec.instance_id);
+  }
 }
 
 export function writeSharedBridgeRecord(stateDir: string, rec: SharedBridgeRecord): void {
@@ -323,17 +356,8 @@ export async function requestSharedBridgeControl<T = Record<string, unknown>>(op
   });
 }
 
-export async function inspectSharedBridge(
-  homeDir: string,
-  creds: Pick<ResolvedSeatCredentials, "stateDir" | "gatewayUrl" | "token">,
-): Promise<SharedBridgeInspection> {
-  const rec = findLiveSharedBridgeRecord(homeDir, creds.stateDir);
-  if (!rec) return { status: "none" };
-  if (!isPidAlive(rec.pid)) {
-    return { status: "stale", record: rec };
-  }
-
-  let health: SharedBridgeHealth | null = null;
+async function probeSharedBridgeHealth(rec: SharedBridgeRecord): Promise<SharedBridgeHealth | null> {
+  if (!isPidAlive(rec.pid)) return null;
   try {
     const resp = await requestSharedBridgeControl<SharedBridgeHealth>({
       port: rec.control_port,
@@ -350,32 +374,60 @@ export async function inspectSharedBridge(
       !resp.data.shutting_down &&
       resp.data.instance_id === rec.instance_id
     ) {
-      health = resp.data;
+      return resp.data;
     }
   } catch {
-    health = null;
+    // unreachable or unrelated process on reused PID/port
+  }
+  return null;
+}
+
+export async function inspectSharedBridge(
+  homeDir: string,
+  creds: Pick<ResolvedSeatCredentials, "stateDir" | "gatewayUrl" | "token">,
+): Promise<SharedBridgeInspection> {
+  const candidates = collectSharedBridgeCandidates(homeDir, creds.stateDir);
+  if (candidates.length === 0) return { status: "none" };
+
+  let matchedRec: SharedBridgeRecord | null = null;
+  let health: SharedBridgeHealth | null = null;
+  const staleRecords: SharedBridgeRecord[] = [];
+  for (const cand of candidates) {
+    const h = await probeSharedBridgeHealth(cand.record);
+    if (h) {
+      matchedRec = cand.record;
+      health = h;
+      break;
+    }
+    staleRecords.push(cand.record);
   }
 
-  if (!health) {
-    return { status: "stale", record: rec };
+  if (!matchedRec || !health) {
+    return { status: "stale", record: staleRecords[0], staleRecords };
+  }
+
+  for (const other of candidates) {
+    if (other.record.instance_id !== matchedRec.instance_id) {
+      cleanupSharedBridgeCandidate(homeDir, creds.stateDir, other.record);
+    }
   }
 
   const expectedGateway = sha256Hex(creds.gatewayUrl.replace(/\/+$/, ""));
   const expectedIdentity = creds.token ? sha256Hex(creds.token) : "";
 
   if (health.gateway !== expectedGateway) {
-    return { status: "mismatch", record: rec, health, mismatchReason: "gateway" };
+    return { status: "mismatch", record: matchedRec, health, mismatchReason: "gateway" };
   }
   if (!expectedIdentity || health.identity !== expectedIdentity) {
-    return { status: "mismatch", record: rec, health, mismatchReason: "identity" };
+    return { status: "mismatch", record: matchedRec, health, mismatchReason: "identity" };
   }
 
   const live = readLivePlaceholderTokens(homeDir);
   if (live.hasMismatch || live.hashes.length === 0 || live.hashes[0] !== health.lease_token_hash) {
-    return { status: "mismatch", record: rec, health, mismatchReason: "placeholder_mismatch" };
+    return { status: "mismatch", record: matchedRec, health, mismatchReason: "placeholder_mismatch" };
   }
 
-  return { status: "healthy", record: rec, health };
+  return { status: "healthy", record: matchedRec, health };
 }
 
 export type LocalSeatHealthStatus =
@@ -454,54 +506,35 @@ export function inspectLocalSeatHealth(opts: {
     const sameOwner = isSameSeatOwner(receipt.owner, opts.stateDir, opts.homeDir);
     const sameGateway = receipt.gateway === gatewayHash;
     const sameIdentity = Boolean(receipt.identity && identityHash && receipt.identity === identityHash);
-    const receiptStateDir = receipt.state_dir;
-    const receiptOwnerPrefix = receipt.owner.slice(0, 12);
+    const base = {
+      hasLivePlaceholder,
+      hasReceipt: true,
+      activeLockPid,
+      receiptStateDir: receipt.state_dir,
+      receiptOwnerPrefix: receipt.owner.slice(0, 12),
+    };
 
     if (sameIdentity && sameGateway) {
       const bridgeRec = findLiveSharedBridgeRecord(opts.homeDir, opts.stateDir);
-      return {
-        status: bridgeRec && activeLockPid ? "shared_reusable" : "ok",
-        hasLivePlaceholder,
-        hasReceipt: true,
-        activeLockPid,
-        receiptStateDir,
-        receiptOwnerPrefix,
-      };
+      return { ...base, status: bridgeRec && activeLockPid ? "shared_reusable" : "ok" };
     }
-
     if (!sameOwner && !activeLockPid && !hasLivePlaceholder) {
-      return {
-        status: "stale_cleanable",
-        hasLivePlaceholder: false,
-        hasReceipt: true,
-        receiptStateDir,
-        receiptOwnerPrefix,
-      };
+      return { ...base, status: "stale_cleanable" };
     }
-
     if (sameOwner && !sameGateway) {
       const cmd = "tako agy seat restore-personal --forget-lease";
       return {
+        ...base,
         status: "gateway_mismatch",
-        hasLivePlaceholder,
-        hasReceipt: true,
-        activeLockPid,
-        receiptStateDir,
-        receiptOwnerPrefix,
         message: `本地坐席回执与当前网关不一致，可执行 \`${cmd}\` 清理或切回原网关。`,
         recoveryCommand: cmd,
       };
     }
-
     if (sameOwner && receipt.identity && !sameIdentity) {
       const cmd = "tako agy seat restore-personal --forget-lease";
       return {
+        ...base,
         status: "pending_other_account",
-        hasLivePlaceholder,
-        hasReceipt: true,
-        activeLockPid,
-        receiptStateDir,
-        receiptOwnerPrefix,
         message: `本地存在另一 Tako 账号的未归还坐席回执，可执行 \`${cmd}\` 清理恢复。`,
         recoveryCommand: cmd,
       };
@@ -511,12 +544,8 @@ export function inspectLocalSeatHealth(opts: {
       ? "tako agy seat restore-personal --forget-lease --claim-untraced"
       : "tako agy seat restore-personal --forget-lease";
     return {
+      ...base,
       status: "foreign_conflict",
-      hasLivePlaceholder,
-      hasReceipt: true,
-      activeLockPid,
-      receiptStateDir,
-      receiptOwnerPrefix,
       message: activeLockPid
         ? `另一坐席进程正在运行（PID ${activeLockPid}），关闭原窗口后即可继续。`
         : `本地存在另一坐席配置残留回执（${describeReceiptSource(receipt)}），可执行 \`${cmd}\` 自救。`,
