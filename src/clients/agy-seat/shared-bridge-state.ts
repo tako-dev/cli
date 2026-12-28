@@ -51,6 +51,7 @@ export interface SharedBridgeHealth {
   ready: boolean;
   shutting_down?: boolean;
   lease_valid?: boolean;
+  lease_refreshing?: boolean;
   reauth_required?: boolean;
   reauth_reason?: string;
   reauth_at?: string;

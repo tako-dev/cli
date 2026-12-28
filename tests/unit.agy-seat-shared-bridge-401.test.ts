@@ -33,6 +33,11 @@ import {
 } from "../src/clients/agy-seat";
 import { parseSeatArgs } from "../src/clients/agy-seat/cli-args";
 import { canonicalizeSeatPath } from "../src/clients/agy-seat/ownership";
+import {
+  createOnDemandLeaseGuard,
+  shouldKeepBridgeAfterInactiveGatewayCheck,
+  shouldReacquireOnDemandLeaseStatus,
+} from "../src/clients/agy-seat/shared-bridge-lease";
 import { readLivePlaceholderTokens } from "../src/clients/agy-seat/storage";
 
 const tempDirs: string[] = [];
@@ -222,6 +227,8 @@ async function startRevocableSeatGateway() {
   let acquireFailNext: { status: number; code: string; error: string } | null = null;
   let forceProxy401ForAll = false;
   let acquireDelayMs = 0;
+  let acquireBarrier: Promise<void> | undefined;
+  let firstExpiry = "2099-01-01T00:00:00Z";
   const proxyTokensSeen: string[] = [];
 
   const server = http.createServer((req, res) => {
@@ -293,6 +300,11 @@ async function startRevocableSeatGateway() {
 
         if (url === "/api/v1/leases/acquire") {
           acquireCount++;
+          if (acquireBarrier) {
+            const pending = acquireBarrier;
+            acquireBarrier = undefined;
+            await pending;
+          }
           if (acquireDelayMs > 0) {
             await new Promise((r) => setTimeout(r, acquireDelayMs));
           }
@@ -338,7 +350,7 @@ async function startRevocableSeatGateway() {
               auto_switch: true,
               billing_covered: true,
               installation_id: "cloud-iid-401",
-              expires_at: "2099-01-01T00:00:00Z",
+              expires_at: acquireCount === 1 ? firstExpiry : "2099-01-01T00:00:00Z",
               remain_quota: 500_000,
               remain_cny: 100,
               reused_existing: false,
@@ -360,6 +372,11 @@ async function startRevocableSeatGateway() {
           const auth = String(req.headers.authorization || "");
           proxyTokensSeen.push(auth);
           if (forceProxy401ForAll || !currentToken || auth !== `Bearer ${currentToken}`) {
+            if (url === "/proxy/oauth2.googleapis.com/token") {
+              res.writeHead(401, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "invalid_grant", error_description: "TAKO_SEAT_EXPIRED" }));
+              return;
+            }
             res.writeHead(401, {
               "Content-Type": "application/json",
               "X-Tako-Seat-Error-Code": "TAKO_SEAT_EXPIRED",
@@ -399,6 +416,14 @@ async function startRevocableSeatGateway() {
     },
     setForceProxy401ForAll(v: boolean) {
       forceProxy401ForAll = v;
+    },
+    setFirstExpiry(value: string) {
+      firstExpiry = value;
+    },
+    holdNextAcquire() {
+      let release!: () => void;
+      acquireBarrier = new Promise<void>((resolve) => { release = resolve; });
+      return release;
     },
     setAcquireDelayMs(ms: number) {
       acquireDelayMs = ms;
@@ -814,9 +839,10 @@ describe("agy-seat shared bridge 401 self-healing & zombie lease eviction", () =
         }),
         "utf8",
       );
-      const probe1 = await waitForFileJson<{ ok: boolean; status: number }>(join(ctrlDir, "win1.probe.json"));
+      const probe1 = await waitForFileJson<{ ok: boolean; status: number; body: string }>(join(ctrlDir, "win1.probe.json"));
       expect(probe1.ok).toBe(true);
       expect(probe1.status).toBe(401);
+      expect(JSON.parse(probe1.body)).toEqual({ error: "invalid_grant", error_description: "TAKO_SEAT_EXPIRED" });
       rmSync(join(ctrlDir, "win1.probe.json"), { force: true });
 
       // Immediately issue a follow-up OAuth refresh request: beforeForward waits for the in-flight
@@ -889,6 +915,171 @@ describe("agy-seat shared bridge 401 self-healing & zombie lease eviction", () =
     } finally {
       await gw.close();
     }
+  });
+
+  test("a window opened during OAuth lease recovery waits for the existing daemon", async () => {
+    const root = makeTempDir("tako-seat-attach-refresh-");
+    const homeDir = join(root, "home");
+    const takoHome = join(root, "tako");
+    const gw = await startRevocableSeatGateway();
+    const env = {
+      ...process.env, HOME: homeDir, USERPROFILE: homeDir, TAKO_HOME: takoHome,
+      TAKO_API_KEY: "sk-attach-test", TAKO_SEAT_GATEWAY_URL: gw.url, TAKO_DEV: "1",
+    };
+    const mock = writeMockAgyScript(root);
+    const start = (name: string) => {
+      const proc = Bun.spawn([
+        process.execPath, join(import.meta.dir, "../src/index.ts"), "agy", "seat", "start", "cli",
+        "--restore-on-exit", "--bin", process.execPath, "--", mock, root, name,
+      ], { env, stdout: "pipe", stderr: "pipe" });
+      spawnedProcs.push(proc);
+      return proc;
+    };
+    type Ready = { proxyUrl: string; initialStatus: number; initialBody: string };
+    let resume: (() => void) | undefined;
+    try {
+      const first = start("win1");
+      const ready = await waitForFileJson<Ready>(join(root, "win1.ready.json"));
+      expect(ready.initialStatus).toBe(200);
+      const pid = readSharedBridgeRecord(join(takoHome, "agy-seat"))!.pid;
+      gw.revokeCurrentLease();
+      resume = gw.holdNextAcquire();
+      writeFileSync(join(root, "win1.probe"), JSON.stringify({
+        host: "oauth2.googleapis.com", method: "POST", path: "/token", body: "grant_type=refresh_token",
+      }));
+      await waitUntil(() => gw.acquireCount === 2);
+      const second = start("win2");
+      await waitUntil(() => gw.leasesMeCount > 0);
+      // The status endpoint still reports no active lease until acquire completes.
+      await Bun.sleep(100);
+      resume();
+      const next = await waitForFileJson<Ready>(join(root, "win2.ready.json"), 4000);
+      expect(next.proxyUrl).toBe(ready.proxyUrl);
+      expect(next.initialStatus).toBe(200);
+      expect(JSON.parse(next.initialBody).lease_id).toBe(102);
+      expect(readSharedBridgeRecord(join(takoHome, "agy-seat"))?.pid).toBe(pid);
+      expect(gw.acquireCount).toBe(2);
+      writeFileSync(join(root, "win1.stop"), "1");
+      writeFileSync(join(root, "win2.stop"), "1");
+      expect(await first.exited).toBe(0);
+      expect(await second.exited).toBe(0);
+      await waitUntil(() => !isPidAlive(pid));
+    } finally {
+      resume?.();
+      await gw.close();
+    }
+  });
+
+  test("on demand after idle expiry the first request goes through once, reacquiring on absent or mismatched lease", async () => {
+    for (const mode of ["expired", "mismatch", "active"] as const) {
+      const root = makeTempDir(`tako-seat-idle-${mode}-`);
+      const homeDir = join(root, "home");
+      const takoDir = join(root, "tako");
+      const stateDir = join(takoDir, "agy-seat");
+      const gw = await startRevocableSeatGateway();
+      gw.setFirstExpiry(new Date(Date.now() - 60_000).toISOString());
+      const creds = { homeDir, takoDir, stateDir, token: "sk-test-idle", tokenSource: "test", gatewayUrl: gw.url };
+      const flags = parseSeatArgs(["start", "cli", "--restore-on-exit"]);
+      const handle = await attachOrStartSharedBridge(creds, flags, "cli");
+      try {
+        if (mode === "expired") gw.revokeCurrentLease();
+        if (mode === "mismatch") gw.setLeasesMeMode("other_lease");
+        const expectReacquire = mode !== "active";
+        expect(gw.leasesMeCount).toBe(0);
+        expect(gw.acquireCount).toBe(1);
+        const client = Bun.spawn([process.execPath, writeMockAgyScript(root), root, "idle"], {
+          env: { ...process.env, HTTPS_PROXY: handle.bridge.proxy_url, AGY_CA_CERT: handle.bridge.ca_cert_path },
+          stdout: "pipe", stderr: "pipe",
+        });
+        spawnedProcs.push(client);
+        const ready = await waitForFileJson<{ initialStatus: number; initialBody: string }>(join(root, "idle.ready.json"));
+        expect(ready.initialStatus).toBe(200);
+        expect(JSON.parse(ready.initialBody).lease_id).toBe(expectReacquire ? 102 : 101);
+        expect(gw.proxyCount).toBe(1);
+        expect(gw.leasesMeCount).toBe(1);
+        expect(gw.acquireCount).toBe(expectReacquire ? 2 : 1);
+        writeFileSync(join(root, "idle.probe"), "/v1internal:ping");
+        expect((await waitForFileJson<{ status: number }>(join(root, "idle.probe.json"))).status).toBe(200);
+        expect(gw.leasesMeCount).toBe(1);
+        writeFileSync(join(root, "idle.stop"), "1");
+        expect(await client.exited).toBe(0);
+      } finally {
+        await detachSharedBridgeSession(handle);
+        await gw.close();
+      }
+    }
+  }, 20000);
+
+  test("on-demand lease guard handles lease_id_mismatch, no_active_lease, fallback backoff, and refresh preservation", async () => {
+    expect(shouldReacquireOnDemandLeaseStatus({ state: "inactive", reason: "no_active_lease" })).toBe("idle_expiry");
+    expect(
+      shouldReacquireOnDemandLeaseStatus({ state: "inactive", reason: "lease_id_mismatch", activeLeaseId: 202 }),
+    ).toBe("lease_id_mismatch");
+    expect(shouldReacquireOnDemandLeaseStatus({ state: "inactive", reason: "HTTP_401" })).toBeNull();
+    expect(shouldReacquireOnDemandLeaseStatus({ state: "active", activeLeaseId: 101 })).toBeNull();
+
+    expect(
+      shouldKeepBridgeAfterInactiveGatewayCheck({
+        gwCheck: { state: "inactive", reason: "no_active_lease" },
+        previousLeaseId: 101,
+        currentHealth: { lease_id: 101, lease_refreshing: true },
+      }),
+    ).toBe(true);
+    expect(
+      shouldKeepBridgeAfterInactiveGatewayCheck({
+        gwCheck: { state: "inactive", reason: "lease_id_mismatch", activeLeaseId: 202 },
+        previousLeaseId: 101,
+        currentHealth: { lease_id: 101, lease_refreshing: true },
+      }),
+    ).toBe(true);
+    expect(
+      shouldKeepBridgeAfterInactiveGatewayCheck({
+        gwCheck: { state: "inactive", reason: "lease_id_mismatch", activeLeaseId: 202 },
+        previousLeaseId: 101,
+        currentHealth: { lease_id: 101, lease_refreshing: false },
+      }),
+    ).toBe(false);
+
+    let nowMs = 1_700_000_000_000;
+    let leaseId = 101;
+    let verifyCalls = 0;
+    const reacquireReasons: string[] = [];
+    const guard = createOnDemandLeaseGuard({
+      gatewayUrl: "http://127.0.0.1:9999",
+      token: "sk-guard-test",
+      initialExpiresAt: new Date(nowMs - 1_000).toISOString(),
+      getCurrentLeaseId: () => leaseId,
+      isUnavailable: () => false,
+      getReacquireInFlight: () => null,
+      verifyLease: async () => {
+        verifyCalls++;
+        if (verifyCalls === 1) {
+          return { state: "inactive", reason: "lease_id_mismatch", activeLeaseId: 999 };
+        }
+        return { state: "unknown", reason: "HTTP_503" };
+      },
+      triggerReacquire: async (reason) => {
+        reacquireReasons.push(reason);
+        leaseId = 102;
+        guard.resetExpiry(new Date(nowMs + 60_000).toISOString());
+        return true;
+      },
+      now: () => nowMs,
+      fallbackRecheckMs: 30_000,
+    });
+
+    expect(await guard.beforeForward()).toBe(true);
+    expect(verifyCalls).toBe(1);
+    expect(reacquireReasons).toEqual(["lease_id_mismatch"]);
+    expect(guard.beforeForward()).toBe(true);
+    expect(verifyCalls).toBe(1);
+
+    // Advance past refreshed deadline; transient unknown response must back off without looping
+    nowMs += 61_000;
+    expect(await guard.beforeForward()).toBe(true);
+    expect(verifyCalls).toBe(2);
+    expect(guard.beforeForward()).toBe(true);
+    expect(verifyCalls).toBe(2);
   });
 
   test("401 with unrecoverable acquire failure invalidates & exits shared bridge, cleans shared-bridge.json, and lets next window re-acquire cleanly", async () => {

@@ -143,6 +143,24 @@ function readAgySettingsObject(agyHome?: string): Record<string, unknown> | null
   return null;
 }
 
+/** The cloud launcher offers base IDs. Let agy keep its native effort when the selected family matches. */
+export function agySeatMenuArgs(args: string[], agyHome?: string): string[] {
+  const index = args.indexOf("--model");
+  if (index < 0 || index !== args.lastIndexOf("--model")) return args;
+  if (args.some((arg) => /^(?:--effort|--settings)(?:=|$)|^--model=/.test(arg))) return args;
+  const selected = args[index + 1];
+  if (!selected || !/^gemini-4-[a-z0-9]+$/.test(selected)) return args;
+  const saved = readAgySettingsObject(agyHome)?.model;
+  if (typeof saved !== "string") return args;
+  // agy stores either a display label such as Gemini Neon (XHigh) or a native model ID.
+  const label = /^Gemini ([a-z0-9]+) \((?:Low|Medium|High|XHigh)\)$/i.exec(saved.trim());
+  const base = label
+    ? `gemini-4-${label[1]!.toLowerCase()}`
+    : saved.trim().toLowerCase().replace(/-(low|medium|high|xhigh)$/, "");
+  if (base !== selected) return args;
+  return [...args.slice(0, index), ...args.slice(index + 2)];
+}
+
 export function buildAgySkipPermissionsSettings(
   workingDir: string,
   agyHome?: string,
