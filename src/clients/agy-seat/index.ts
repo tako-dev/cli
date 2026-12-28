@@ -11,6 +11,7 @@ export {
   type BridgeStatusEvent,
   type SeatLocalBridge,
 } from "./bridge";
+export { isBlockedSeatNoProxyEntry } from "./bridge-hosts";
 export {
   DEFAULT_NO_PROXY_ENTRIES,
   DEFAULT_SEAT_GATEWAY_HOST,
