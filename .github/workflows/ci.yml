@@ -20,17 +20,22 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # 不在 job 级设 timeout-minutes：GitHub 把排队等 runner 的时间也计入 job 超时，
+    # macos-15-intel 容量紧张时会 0 步取消排队中的 job 并拖红整次运行。
+    # 改用 step 级超时约束真实执行时长（排队时间不计入 step 超时）。
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: ./.github/actions/setup-cli
+        timeout-minutes: 10
 
       - name: Unit tests
+        timeout-minutes: 10
         run: bun run test:unit
 
       - name: Platform tests
+        timeout-minutes: 5
         run: bun run test:platform
 
   build:

@@ -14,26 +14,31 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # 不在 job 级设 timeout-minutes：排队等 runner 的时间会计入 job 超时，
+    # macOS runner 排队超过阈值时会 0 步取消并阻断发布；改用 step 级超时。
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: ./.github/actions/setup-cli
+        timeout-minutes: 10
 
       - name: Installer e2e (codex)
+        timeout-minutes: 15
         uses: ./.github/actions/installer-e2e
         with:
           client: codex
           skip-setup: "true"
 
       - name: Installer e2e (pi)
+        timeout-minutes: 15
         uses: ./.github/actions/installer-e2e
         with:
           client: pi
           skip-setup: "true"
 
       - name: Installer e2e (pi-web)
+        timeout-minutes: 15
         uses: ./.github/actions/installer-e2e
         with:
           client: pi-web
