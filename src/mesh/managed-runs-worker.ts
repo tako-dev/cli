@@ -86,15 +86,66 @@ export async function runManagedLaunchWorker(
     rawStderr: "",
   };
 
+  // Register signal handlers BEFORE persisting workerPid/childPid so a pause/cancel SIGTERM
+  // from another process can never hit the default terminate disposition during startup.
+  let sigTermTimer: ReturnType<typeof setTimeout> | null = null;
+  let sigKillTimer: ReturnType<typeof setTimeout> | null = null;
+  const cancelTermDelayMs = opts?.cancelTermDelayMs ?? DEFAULT_CANCEL_TERM_DELAY_MS;
+  const cancelKillDelayMs = opts?.cancelKillDelayMs ?? DEFAULT_CANCEL_KILL_DELAY_MS;
+
+  let child: ReturnType<typeof spawnSafe> | undefined;
+  let cancelEscalationStarted = false;
+  const isChildStillRunning = (): boolean =>
+    child !== undefined && child.exitCode === null && child.signalCode === null;
+
+  // Three-stage escalation: SIGINT -> cancelTermDelayMs SIGTERM -> cancelKillDelayMs SIGKILL.
+  // Never checks `!child.killed` because Bun/Node sets `child.killed = true` on the very first kill().
+  const startCancelEscalation = () => {
+    if (cancelEscalationStarted || !isChildStillRunning()) return;
+    cancelEscalationStarted = true;
+    try {
+      child?.kill("SIGINT");
+    } catch {}
+    sigTermTimer = setTimeout(() => {
+      try {
+        if (isChildStillRunning()) child?.kill("SIGTERM");
+      } catch {}
+      sigKillTimer = setTimeout(() => {
+        try {
+          if (isChildStillRunning()) child?.kill("SIGKILL");
+        } catch {}
+      }, cancelKillDelayMs);
+      sigKillTimer.unref?.();
+    }, cancelTermDelayMs);
+    sigTermTimer.unref?.();
+  };
+
   const persistMetaSafely = () => {
+    let becameCancelled = false;
     if (!state.cancelled && isCancelledOnDisk()) {
       state.cancelled = true;
+      becameCancelled = true;
     }
     if (state.cancelled && (meta.status === "starting" || meta.status === "running")) {
       meta.status = "cancelled";
     }
     writeManagedRunMetaSync(meta, effectiveHome, runFilePath);
+    // Disk may have been marked cancelled by pause-session without us receiving its signal
+    // (or the signal may arrive later); escalate as soon as we observe cancellation.
+    if (becameCancelled) startCancelEscalation();
   };
+
+  const onSignal = () => {
+    if (!state.cancelled) {
+      state.cancelled = true;
+      meta.status = "cancelled";
+      meta.updatedAt = Date.now();
+      persistMetaSafely();
+    }
+    startCancelEscalation();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
 
   meta.workerPid = process.pid;
   meta.status = state.cancelled ? "cancelled" : "running";
@@ -102,6 +153,8 @@ export async function runManagedLaunchWorker(
   persistMetaSafely();
 
   if (state.cancelled) {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
     return finalizePreCancelledWorkerRun(meta, { dbPath, streamPath, persistMetaSafely });
   }
 
@@ -116,14 +169,10 @@ export async function runManagedLaunchWorker(
   let idProbeTimer: ReturnType<typeof setTimeout> | null = null;
   let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
   let timeoutKillTimer: ReturnType<typeof setTimeout> | null = null;
-  let sigTermTimer: ReturnType<typeof setTimeout> | null = null;
-  let sigKillTimer: ReturnType<typeof setTimeout> | null = null;
   let exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
   const seenToolCallIds = new Set<string>();
 
   const throttleMs = opts?.activityThrottleMs ?? ACTIVITY_THROTTLE_MS;
-  const cancelTermDelayMs = opts?.cancelTermDelayMs ?? DEFAULT_CANCEL_TERM_DELAY_MS;
-  const cancelKillDelayMs = opts?.cancelKillDelayMs ?? DEFAULT_CANCEL_KILL_DELAY_MS;
   const exitCloseGraceMs = opts?.exitCloseGraceMs ?? DEFAULT_EXIT_CLOSE_GRACE_MS;
 
   const flushLiveNow = (
@@ -232,7 +281,18 @@ export async function runManagedLaunchWorker(
     }
   };
 
-  let child;
+  // Re-check cancellation right before spawning: snapshot scanning is synchronous but an
+  // external pause may have marked the run cancelled on disk while it was running.
+  if (state.cancelled || isCancelledOnDisk()) {
+    state.cancelled = true;
+    meta.status = "cancelled";
+    meta.updatedAt = Date.now();
+    persistMetaSafely();
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    return finalizePreCancelledWorkerRun(meta, { dbPath, streamPath, persistMetaSafely });
+  }
+
   try {
     child = spawnSafe(meta.cmd, meta.args, {
       cwd: meta.cwd,
@@ -240,6 +300,8 @@ export async function runManagedLaunchWorker(
       env: buildCleanCrossClientEnv(meta.client),
     });
   } catch (err) {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
     return finalizeSpawnFailedWorkerRun(meta, err, {
       streamPath,
       persistMetaSafely,
@@ -247,12 +309,12 @@ export async function runManagedLaunchWorker(
     });
   }
 
-  const isChildStillRunning = (): boolean => child.exitCode === null && child.signalCode === null;
-
   meta.childPid = child.pid;
   meta.updatedAt = Date.now();
   persistMetaSafely();
   flushLiveNow("running", currentActivity);
+  // Disk may have been marked cancelled between startup and spawn; escalate now.
+  if (state.cancelled) startCancelEscalation();
 
   heartbeatTimer = setInterval(() => {
     flushLiveNow("running", currentActivity);
@@ -305,33 +367,6 @@ export async function runManagedLaunchWorker(
     };
     scheduleNextProbe();
   }
-
-  // Three-stage escalation: SIGINT -> cancelTermDelayMs SIGTERM -> cancelKillDelayMs SIGKILL.
-  // Never checks `!child.killed` because Bun/Node sets `child.killed = true` on the very first kill().
-  const onSignal = () => {
-    if (state.cancelled) return;
-    state.cancelled = true;
-    meta.status = "cancelled";
-    meta.updatedAt = Date.now();
-    persistMetaSafely();
-    try {
-      if (isChildStillRunning()) child.kill("SIGINT");
-    } catch {}
-    sigTermTimer = setTimeout(() => {
-      try {
-        if (isChildStillRunning()) child.kill("SIGTERM");
-      } catch {}
-      sigKillTimer = setTimeout(() => {
-        try {
-          if (isChildStillRunning()) child.kill("SIGKILL");
-        } catch {}
-      }, cancelKillDelayMs);
-      sigKillTimer.unref?.();
-    }, cancelTermDelayMs);
-    sigTermTimer.unref?.();
-  };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
 
   const stdoutDecoder = new StringDecoder("utf8");
   const stderrDecoder = new StringDecoder("utf8");
