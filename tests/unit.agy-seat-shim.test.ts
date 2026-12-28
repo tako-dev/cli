@@ -31,6 +31,7 @@ import {
   restoreAgySeatShim,
   syncAgySeatShimForMode,
 } from "../src/clients/agy-seat/shim";
+import { resolveSeatShimSyncFeedback } from "../src/ui/ink/views/SeatMenuView";
 
 function withTempDir(fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "tako-agy-shim-test-"));
@@ -69,6 +70,7 @@ describe("agy-seat bin shim", () => {
       expect(installRes.originalType).toBe("file");
 
       const paths = getAgyShimPaths(agyPath, "darwin");
+      expect(paths.backupPath).toBe(`${agyPath}.tako-orig`);
       expect(isAgySeatShimFile(agyPath)).toBe(true);
       expect(readFileSync(agyPath, "utf8")).toContain(AGY_SHIM_MARKER);
       expect(readFileSync(paths.backupPath, "utf8")).toBe(realScript);
@@ -142,7 +144,7 @@ describe("agy-seat bin shim", () => {
     });
   });
 
-  it("is idempotent on reinstall and never overwrites agy.real backup", () => {
+  it("is idempotent on reinstall and never overwrites original .tako-orig backup", () => {
     if (process.platform === "win32") return;
     withTempDir((dir) => {
       const agyPath = join(dir, "agy");
@@ -267,13 +269,18 @@ describe("agy-seat bin shim", () => {
   });
 
   it("safely quotes POSIX paths with spaces/quotes and rejects unsafe Windows cmd chars", () => {
-    const posix = renderPosixShimScript("/tmp/my 'agy' dir/agy.real", "/tmp/my tako's bin/tako");
+    expect(getAgyShimPaths("/tmp/bin/agy", "darwin").backupPath).toBe("/tmp/bin/agy.tako-orig");
+    expect(getAgyShimPaths("C:\\Users\\demo\\bin\\agy.cmd", "win32").backupPath).toBe(
+      "C:\\Users\\demo\\bin\\agy.tako-orig.cmd",
+    );
+
+    const posix = renderPosixShimScript("/tmp/my 'agy' dir/agy.tako-orig", "/tmp/my tako's bin/tako");
     expect(posix).toContain(AGY_SHIM_MARKER);
-    expect(posix).toContain("REAL_BIN='/tmp/my '\\''agy'\\'' dir/agy.real'");
+    expect(posix).toContain("REAL_BIN='/tmp/my '\\''agy'\\'' dir/agy.tako-orig'");
     expect(posix).toContain("TAKO_BIN='/tmp/my tako'\\''s bin/tako'");
 
     const winCmd = renderWindowsShimCmd(
-      "C:\\Users\\demo\\bin\\agy.real.cmd",
+      "C:\\Users\\demo\\bin\\agy.tako-orig.cmd",
       "C:\\Users\\demo\\.tako\\bin\\tako.cmd",
     );
     expect(winCmd).toContain(AGY_SHIM_WIN_MARKER);
@@ -340,7 +347,7 @@ describe("agy-seat bin shim", () => {
 
   it("renders Windows shim safely for paths with parentheses and avoids unquoted %~1/echo blocks", () => {
     const winCmd = renderWindowsShimCmd(
-      "C:\\Program Files (x86)\\Antigravity\\agy.real.cmd",
+      "C:\\Program Files (x86)\\Antigravity\\agy.tako-orig.cmd",
       "C:\\Program Files (x86)\\Tako\\tako.cmd",
     );
     expect(winCmd).toContain(AGY_SHIM_WIN_MARKER);
@@ -360,5 +367,218 @@ describe("agy-seat bin shim", () => {
     expect(modeSrc).toContain("rawModeRef");
     expect(modeSrc).toContain("const nextMode = nextAgySeatMode(cur, seatAllowed);");
     expect(modeSrc).not.toMatch(/setRawMode\(\(prev\)\s*=>\s*\{[\s\S]*nextMode\s*=/);
+  });
+
+  it("coexists cleanly with a custom proxy-wrapper agy + pre-existing agy.real binary", () => {
+    if (process.platform === "win32") return;
+    withTempDir((dir) => {
+      const binDir = join(dir, "bin");
+      mkdirSync(binDir, { recursive: true });
+      const agyPath = join(binDir, "agy");
+      const userRealPath = join(binDir, "agy.real");
+      const takoPath = join(binDir, "tako");
+
+      const customWrapper = [
+        "#!/bin/bash",
+        'dir="$(cd "$(dirname "$0")" && pwd)"',
+        'if [ -z "${HTTPS_PROXY:-}" ]; then',
+        '  export HTTPS_PROXY="http://127.0.0.1:18080"',
+        "fi",
+        'exec "$dir/agy.real" "$@"',
+        "",
+      ].join("\n");
+      const userRealBinary = '#!/bin/sh\necho "USER_REAL:PROXY=${HTTPS_PROXY:-none}:ARGS=$*"\n';
+      const takoScript = '#!/bin/sh\necho "TAKO_SEAT:AGY_PATH=${AGY_PATH}:ARGS=$*"\n';
+
+      writeExec(agyPath, customWrapper);
+      writeExec(userRealPath, userRealBinary);
+      writeExec(takoPath, takoScript);
+
+      // Before shim installation, restore must report not_installed and touch neither file.
+      const preRestore = restoreAgySeatShim({ targetPath: agyPath, platform: "darwin" });
+      expect(preRestore.ok).toBe(true);
+      expect(preRestore.status).toBe("not_installed");
+      expect(readFileSync(agyPath, "utf8")).toBe(customWrapper);
+      expect(readFileSync(userRealPath, "utf8")).toBe(userRealBinary);
+
+      // Install backs up customWrapper to agy.tako-orig and leaves user's agy.real untouched.
+      const installRes = installAgySeatShim({ targetPath: agyPath, takoBin: takoPath, platform: "darwin" });
+      expect(installRes.ok).toBe(true);
+      expect(installRes.status).toBe("installed");
+
+      const paths = getAgyShimPaths(agyPath, "darwin");
+      expect(paths.backupPath).toBe(join(binDir, "agy.tako-orig"));
+      expect(installRes.backupPath).toBe(paths.backupPath);
+      expect(readFileSync(paths.backupPath, "utf8")).toBe(customWrapper);
+      expect(readFileSync(userRealPath, "utf8")).toBe(userRealBinary);
+
+      const info = inspectAgySeatShim({ targetPath: agyPath, platform: "darwin" });
+      expect(info.isShim).toBe(true);
+      expect(info.backupExists).toBe(true);
+      expect(info.backupPath).toBe(paths.backupPath);
+      expect(resolveRealAgyBinary(agyPath, "darwin")).toBe(paths.backupPath);
+
+      // Bypass with empty HTTPS_PROXY delegates through custom wrapper -> agy.real with default proxy.
+      const bypassDefaultProxy = spawnSync(agyPath, ["chat", "hello"], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", TAKO_AGY_SHIM_BYPASS: "1" },
+      });
+      expect(bypassDefaultProxy.status).toBe(0);
+      expect(bypassDefaultProxy.stdout.trim()).toBe(
+        "USER_REAL:PROXY=http://127.0.0.1:18080:ARGS=chat hello",
+      );
+
+      // Bypass with preset HTTPS_PROXY preserves the caller's proxy without overriding.
+      const bypassPresetProxy = spawnSync(agyPath, ["chat", "seat"], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TAKO_AGY_SHIM_BYPASS: "1",
+          HTTPS_PROXY: "http://127.0.0.1:19999",
+        },
+      });
+      expect(bypassPresetProxy.status).toBe(0);
+      expect(bypassPresetProxy.stdout.trim()).toBe(
+        "USER_REAL:PROXY=http://127.0.0.1:19999:ARGS=chat seat",
+      );
+
+      // Normal invocation routes to tako with AGY_PATH pointing to agy.tako-orig.
+      const cleanEnv: Record<string, string | undefined> = { ...process.env };
+      delete cleanEnv.TAKO_AGY_SHIM_BYPASS;
+      delete cleanEnv.TAKO_AGY_SEAT_ACTIVE;
+      delete cleanEnv.TAKO_SEAT_ACTIVE;
+      const seatRes = spawnSync(agyPath, ["-p", "hi"], { encoding: "utf8", env: cleanEnv });
+      expect(seatRes.status).toBe(0);
+      expect(seatRes.stdout.trim()).toBe(`TAKO_SEAT:AGY_PATH=${paths.backupPath}:ARGS=agy --seat -- -p hi`);
+
+      // Restore restores customWrapper byte-for-byte, preserves agy.real, and cleans shim artifacts.
+      const restoreRes = restoreAgySeatShim({ targetPath: agyPath, platform: "darwin" });
+      expect(restoreRes.ok).toBe(true);
+      expect(restoreRes.status).toBe("restored");
+      expect(readFileSync(agyPath, "utf8")).toBe(customWrapper);
+      expect(readFileSync(userRealPath, "utf8")).toBe(userRealBinary);
+      expect(existsSync(paths.backupPath)).toBe(false);
+      expect(existsSync(paths.metadataPath)).toBe(false);
+    });
+  });
+
+  it("never reports overwritten_externally without metadata even when unmanaged backup file exists", () => {
+    if (process.platform === "win32") return;
+    withTempDir((dir) => {
+      const agyPath = join(dir, "agy");
+      const unmanagedOrig = `${agyPath}.tako-orig`;
+      const unmanagedReal = `${agyPath}.real`;
+      writeExec(agyPath, "#!/bin/sh\necho WRAPPER\n");
+      writeExec(unmanagedOrig, "#!/bin/sh\necho UNMANAGED_ORIG\n");
+      writeExec(unmanagedReal, "#!/bin/sh\necho UNMANAGED_REAL\n");
+
+      const res = restoreAgySeatShim({ targetPath: agyPath, platform: "darwin" });
+      expect(res.ok).toBe(true);
+      expect(res.status).toBe("not_installed");
+      expect(existsSync(unmanagedOrig)).toBe(true);
+      expect(existsSync(unmanagedReal)).toBe(true);
+    });
+  });
+
+  it("returns not_installed when metadata exists for an overwritten target whose backup is missing", () => {
+    if (process.platform === "win32") return;
+    withTempDir((dir) => {
+      const agyPath = join(dir, "agy");
+      const takoPath = join(dir, "tako");
+      writeExec(agyPath, "#!/bin/sh\necho OLD\n");
+      writeExec(takoPath, "#!/bin/sh\necho TAKO\n");
+
+      expect(installAgySeatShim({ targetPath: agyPath, takoBin: takoPath, platform: "darwin" }).ok).toBe(true);
+      const paths = getAgyShimPaths(agyPath, "darwin");
+      rmSync(paths.backupPath);
+      writeExec(agyPath, "#!/bin/sh\necho NEW_EXTERNAL\n");
+
+      const res = restoreAgySeatShim({ targetPath: agyPath, platform: "darwin" });
+      expect(res.ok).toBe(true);
+      expect(res.status).toBe("not_installed");
+      expect(readFileSync(agyPath, "utf8")).toBe("#!/bin/sh\necho NEW_EXTERNAL\n");
+    });
+  });
+
+  it("respects legacy metadata backupPath across inspect, resolve, reinstall, and restore", () => {
+    if (process.platform === "win32") return;
+    withTempDir((dir) => {
+      const agyPath = join(dir, "agy");
+      const takoV1 = join(dir, "tako-v1");
+      const takoV2 = join(dir, "tako-v2");
+      const legacyBackup = join(dir, "agy.real");
+      const metadataPath = join(dir, "agy.tako-shim.json");
+      const originalBytes = "#!/bin/sh\necho LEGACY_ORIGINAL\n";
+
+      writeExec(legacyBackup, originalBytes);
+      writeExec(takoV1, "#!/bin/sh\necho V1\n");
+      writeExec(takoV2, "#!/bin/sh\necho V2\n");
+      writeExec(agyPath, renderPosixShimScript(legacyBackup, takoV1));
+      writeFileSync(
+        metadataPath,
+        JSON.stringify(
+          {
+            version: 1,
+            marker: AGY_SHIM_MARKER,
+            targetPath: agyPath,
+            backupPath: legacyBackup,
+            originalType: "file",
+            takoCommand: takoV1,
+            installedAt: "2026-01-01T00:00:00.000Z",
+          },
+          null,
+          2,
+        ) + "\n",
+        { encoding: "utf8", mode: 0o600 },
+      );
+
+      expect(resolveRealAgyBinary(agyPath, "darwin")).toBe(legacyBackup);
+
+      const info = inspectAgySeatShim({ targetPath: agyPath, platform: "darwin" });
+      expect(info.isShim).toBe(true);
+      expect(info.backupPath).toBe(legacyBackup);
+      expect(info.backupExists).toBe(true);
+
+      const updateRes = installAgySeatShim({ targetPath: agyPath, takoBin: takoV2, platform: "darwin" });
+      expect(updateRes.ok).toBe(true);
+      expect(updateRes.status).toBe("updated");
+      expect(updateRes.backupPath).toBe(legacyBackup);
+      expect(readFileSync(legacyBackup, "utf8")).toBe(originalBytes);
+      expect(readAgyShimMetadata(metadataPath)?.backupPath).toBe(legacyBackup);
+
+      const restoreRes = restoreAgySeatShim({ targetPath: agyPath, platform: "darwin" });
+      expect(restoreRes.ok).toBe(true);
+      expect(restoreRes.status).toBe("restored");
+      expect(readFileSync(agyPath, "utf8")).toBe(originalBytes);
+      expect(existsSync(legacyBackup)).toBe(false);
+      expect(existsSync(metadataPath)).toBe(false);
+    });
+  });
+
+  it("surfaces shim sync errors (including status=error) in SeatMenuView feedback", () => {
+    const errRes = resolveSeatShimSyncFeedback(
+      { ok: false, status: "error", message: "backup collision detected" },
+      true,
+    );
+    expect(errRes).toEqual({ noticeSuffix: "", error: "backup collision detected" });
+
+    const overwrittenRes = resolveSeatShimSyncFeedback(
+      { ok: false, status: "overwritten_externally", message: "externally overwritten" },
+      true,
+    );
+    expect(overwrittenRes).toEqual({ noticeSuffix: "", error: "externally overwritten" });
+
+    const missingRes = resolveSeatShimSyncFeedback(
+      { ok: false, status: "missing_backup", message: "missing backup" },
+      false,
+    );
+    expect(missingRes).toEqual({ noticeSuffix: "", error: "missing backup" });
+
+    expect(
+      resolveSeatShimSyncFeedback({ ok: true, status: "installed", message: "ok" }, true),
+    ).toEqual({ noticeSuffix: "（已接管本机 agy）", error: null });
+    expect(
+      resolveSeatShimSyncFeedback({ ok: true, status: "restored", message: "ok" }, false),
+    ).toEqual({ noticeSuffix: " (agy restored)", error: null });
   });
 });
