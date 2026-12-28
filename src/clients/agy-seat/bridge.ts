@@ -3,46 +3,22 @@ import https from "node:https";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
 import { SeatLocalCA } from "./ca";
-import { buildSeatNoProxyValue } from "./network";
+import {
+  BLOCKED_PRIVACY_HOSTS,
+  INTERCEPTED_GOOGLE_HOSTS,
+  STUB_EMPTY_HOSTS,
+  SWALLOW_TELEMETRY_HOSTS,
+  isBlockedAutoUpdateHost,
+} from "./bridge-hosts";
+import { buildSeatNoProxyValue, deleteEnvKeysCaseInsensitive } from "./network";
 
-export const INTERCEPTED_GOOGLE_HOSTS = new Set<string>([
-  "daily-cloudcode-pa.googleapis.com",
-  "cloudcode-pa.googleapis.com",
-  "aicode.googleapis.com",
-  "agentaicode.googleapis.com",
-  "businessaicode.googleapis.com",
-  "www.googleapis.com",
-  "oauth2.googleapis.com",
-]);
-
-export const STUB_EMPTY_HOSTS = new Set<string>([
-  "lh3.googleusercontent.com",
-  "fonts.googleapis.com",
-  "fonts.gstatic.com",
-]);
-
-export const SWALLOW_TELEMETRY_HOSTS = new Set<string>([
-  "play.googleapis.com",
-  "feedback-pa.googleapis.com",
-  "safebrowsing.googleapis.com",
-]);
-
-export const BLOCKED_PRIVACY_HOSTS = new Set<string>([
-  "drive.googleapis.com",
-  "gmail.googleapis.com",
-  "calendar.googleapis.com",
-  "docs.googleapis.com",
-  "people.googleapis.com",
-  "agentregistry.googleapis.com",
-]);
-
-export function isBlockedAutoUpdateHost(host: string): boolean {
-  const lower = host.trim().toLowerCase();
-  return (
-    lower === "antigravity-hub-auto-updater-974169037036.us-central1.run.app" ||
-    (lower.includes("auto-updater") && lower.endsWith(".run.app"))
-  );
-}
+export {
+  BLOCKED_PRIVACY_HOSTS,
+  INTERCEPTED_GOOGLE_HOSTS,
+  STUB_EMPTY_HOSTS,
+  SWALLOW_TELEMETRY_HOSTS,
+  isBlockedAutoUpdateHost,
+};
 
 const HOP_BY_HOP_HEADERS = new Set<string>([
   "connection",
@@ -103,9 +79,6 @@ export function buildSeatChildEnv(
   for (const [k, v] of Object.entries(baseEnv)) {
     if (v !== undefined) env[k] = v;
   }
-  for (const k of SEAT_UNSET_ENV_KEYS) {
-    delete env[k];
-  }
   const noProxy = buildSeatNoProxyValue(baseEnv, gatewayUrl);
   const setEnv: Record<string, string> = {
     HTTPS_PROXY: proxyUrl,
@@ -125,6 +98,12 @@ export function buildSeatChildEnv(
     TAKO_SEAT_ACTIVE: "1",
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
   };
+  const stripLower = new Set<string>([
+    ...SEAT_UNSET_ENV_KEYS.map((k) => k.toLowerCase()),
+    ...Object.keys(setEnv).map((k) => k.toLowerCase()),
+    "tako_agy_seat_active",
+  ]);
+  deleteEnvKeysCaseInsensitive(env, stripLower);
   Object.assign(env, setEnv);
   return { env, setEnv, unsetEnv: [...SEAT_UNSET_ENV_KEYS] };
 }
