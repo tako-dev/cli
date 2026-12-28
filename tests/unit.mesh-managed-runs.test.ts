@@ -1266,6 +1266,239 @@ describe("5. End-to-end runManagedLaunchWorker with real Bun mock subprocesses",
     db.close();
   });
 
+  it("[P1-regression] disk-cancelled + persistMetaSafely + SIGTERM still escalates quickly to SIGKILL a stubborn child", async () => {
+    if (process.platform === "win32") return;
+    const dir = makeTmpDir("e2e-worker-disk-cancel-");
+    const dbPath = join(dir, "session-index", "sessions.db");
+    const key = "codex:managed-temp-cancel-1";
+    const realThreadId = "0199-disk-cancel-1";
+    const realKey = `codex:${realThreadId}`;
+    const metaPath = getManagedRunMetaPath(key, dir);
+    const streamPath = getManagedRunStreamPath(key, dir);
+
+    // Stubborn child ignores SIGINT/SIGTERM and emits thread.started after 250ms, which makes the
+    // worker call bindRealSessionKey -> persistMetaSafely while the run is already cancelled on disk.
+    const stubbornScript = `
+      process.on("SIGINT", () => {});
+      process.on("SIGTERM", () => {});
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: ${JSON.stringify(realThreadId)} }) + "\\n");
+      }, 250);
+      setInterval(() => {}, 1000);
+    `;
+    const now = Date.now();
+    writeManagedRunMetaSync(
+      {
+        sessionKey: key,
+        client: "codex",
+        cwd: dir,
+        prompt: "stubborn disk cancel",
+        title: "stubborn disk cancel",
+        cmd: process.execPath,
+        args: ["-e", stubbornScript],
+        status: "starting",
+        startedAt: now,
+        updatedAt: now,
+        timeoutMs: 3000,
+        takoHome: dir,
+        dbPath,
+      },
+      dir,
+      metaPath,
+    );
+    appendManagedStreamEventSync(streamPath, { type: "user", text: "stubborn disk cancel", ts: now });
+
+    const workerModulePath = join(import.meta.dir, "..", "src", "mesh", "managed-runs.ts");
+    const workerDriver = `
+      import { runManagedLaunchWorker } from ${JSON.stringify(workerModulePath)};
+      await runManagedLaunchWorker(${JSON.stringify(metaPath)}, {
+        refreshIndexFn: async () => {},
+        cancelTermDelayMs: 60,
+        cancelKillDelayMs: 80,
+      });
+    `;
+    const workerProc = spawn(
+      process.execPath,
+      ["-e", workerDriver, "--", "_run-worker", metaPath],
+      { stdio: "ignore" },
+    );
+    const workerExited = new Promise<number | null>((r) => workerProc.on("close", (code) => r(code)));
+
+    let liveMeta: ManagedRunMeta | null = null;
+    for (let i = 0; i < 80; i++) {
+      liveMeta = readManagedRunMeta(key, dir);
+      if (liveMeta?.childPid && liveMeta.workerPid === workerProc.pid) break;
+      await Bun.sleep(25);
+    }
+    expect(liveMeta?.workerPid).toBe(workerProc.pid);
+    const stubbornPid = liveMeta!.childPid!;
+    expect(stubbornPid).toBeGreaterThan(0);
+    expect(isProcessAlive(stubbornPid)).toBe(true);
+
+    // Simulate pause-session persisting `cancelled` on disk right after signaling the worker.
+    const cancelledMeta = readManagedRunMeta(key, dir)!;
+    cancelledMeta.status = "cancelled";
+    cancelledMeta.updatedAt = Date.now();
+    writeManagedRunMetaSync(cancelledMeta, dir, metaPath);
+
+    // Wait until the worker's persistMetaSafely observed the disk cancellation (aliased key written).
+    let aliasedMeta: ManagedRunMeta | null = null;
+    for (let i = 0; i < 80; i++) {
+      aliasedMeta = readManagedRunMeta(key, dir);
+      if (aliasedMeta?.aliasedSessionKey === realKey) break;
+      await Bun.sleep(25);
+    }
+    expect(aliasedMeta?.aliasedSessionKey).toBe(realKey);
+    expect(aliasedMeta?.status).toBe("cancelled");
+
+    const signaledAt = Date.now();
+    process.kill(workerProc.pid!, "SIGTERM");
+    const exitCode = await Promise.race([
+      workerExited,
+      Bun.sleep(2_000).then(() => "timed-out" as const),
+    ]);
+    const elapsedMs = Date.now() - signaledAt;
+    expect(exitCode).toBe(0);
+    expect(elapsedMs).toBeLessThan(2_000);
+    expect(isProcessAlive(stubbornPid)).toBe(false);
+    expect(readManagedRunMeta(key, dir)?.status).toBe("cancelled");
+  });
+
+  it("[P2-regression] pre-cancelled and spawn-failure early returns do not leak SIGINT/SIGTERM listeners", async () => {
+    const beforeInt = process.listenerCount("SIGINT");
+    const beforeTerm = process.listenerCount("SIGTERM");
+
+    // 1) Pre-cancelled run on disk: returns immediately without spawning.
+    const dir1 = makeTmpDir("e2e-worker-pre-cancelled-");
+    const dbPath1 = join(dir1, "session-index", "sessions.db");
+    const key1 = "grok:pre-cancelled-1";
+    const metaPath1 = getManagedRunMetaPath(key1, dir1);
+    const now1 = Date.now();
+    writeManagedRunMetaSync(
+      {
+        sessionKey: key1,
+        client: "grok",
+        cwd: dir1,
+        prompt: "already cancelled",
+        title: "already cancelled",
+        cmd: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        status: "cancelled",
+        startedAt: now1,
+        updatedAt: now1,
+        takoHome: dir1,
+        dbPath: dbPath1,
+      },
+      dir1,
+      metaPath1,
+    );
+    const preCancelled = await runManagedLaunchWorker(metaPath1, { refreshIndexFn: async () => {} });
+    expect(preCancelled?.status).toBe("cancelled");
+    expect(process.listenerCount("SIGINT")).toBe(beforeInt);
+    expect(process.listenerCount("SIGTERM")).toBe(beforeTerm);
+
+    // 2) Spawn failure: child process errors out and finalize cleans up listeners.
+    const dir2 = makeTmpDir("e2e-worker-spawn-fail-");
+    const dbPath2 = join(dir2, "session-index", "sessions.db");
+    const key2 = "grok:spawn-fail-1";
+    const metaPath2 = getManagedRunMetaPath(key2, dir2);
+    const now2 = Date.now();
+    writeManagedRunMetaSync(
+      {
+        sessionKey: key2,
+        client: "grok",
+        cwd: dir2,
+        prompt: "missing binary",
+        title: "missing binary",
+        cmd: join(dir2, "definitely-missing-binary-xyz"),
+        args: [],
+        status: "starting",
+        startedAt: now2,
+        updatedAt: now2,
+        takoHome: dir2,
+        dbPath: dbPath2,
+      },
+      dir2,
+      metaPath2,
+    );
+    const failed = await runManagedLaunchWorker(metaPath2, { refreshIndexFn: async () => {} });
+    expect(failed?.status).toBe("error");
+    expect(process.listenerCount("SIGINT")).toBe(beforeInt);
+    expect(process.listenerCount("SIGTERM")).toBe(beforeTerm);
+  });
+
+  it("[P0-2-regression] handles SIGTERM arriving immediately after workerPid is published (startup race)", async () => {
+    if (process.platform === "win32") return;
+    const dir = makeTmpDir("e2e-worker-early-sigterm-");
+    const dbPath = join(dir, "session-index", "sessions.db");
+    const key = "grok:early-sigterm-1";
+    const metaPath = getManagedRunMetaPath(key, dir);
+    const streamPath = getManagedRunStreamPath(key, dir);
+
+    const stubbornChildScript = `
+      process.on("SIGINT", () => {});
+      process.on("SIGTERM", () => {});
+      setInterval(() => {}, 1000);
+    `;
+    const now = Date.now();
+    writeManagedRunMetaSync(
+      {
+        sessionKey: key,
+        client: "grok",
+        cwd: dir,
+        prompt: "early cancel",
+        title: "early cancel",
+        cmd: process.execPath,
+        args: ["-e", stubbornChildScript],
+        status: "starting",
+        startedAt: now,
+        updatedAt: now,
+        takoHome: dir,
+        dbPath,
+      },
+      dir,
+      metaPath,
+    );
+    appendManagedStreamEventSync(streamPath, { type: "user", text: "early cancel", ts: now });
+
+    const workerModulePath = join(import.meta.dir, "..", "src", "mesh", "managed-runs.ts");
+    const workerDriver = `
+      import { runManagedLaunchWorker } from ${JSON.stringify(workerModulePath)};
+      await runManagedLaunchWorker(${JSON.stringify(metaPath)}, {
+        refreshIndexFn: async () => {},
+        cancelTermDelayMs: 60,
+        cancelKillDelayMs: 80,
+      });
+    `;
+    const workerProc = spawn(
+      process.execPath,
+      ["-e", workerDriver, "--", "_run-worker", metaPath],
+      { stdio: "ignore" },
+    );
+    const workerExited = new Promise<number | null>((r) => workerProc.on("close", (code) => r(code)));
+
+    // Signal as soon as workerPid is published — BEFORE childPid exists.
+    let liveMeta: ManagedRunMeta | null = null;
+    for (let i = 0; i < 80; i++) {
+      liveMeta = readManagedRunMeta(key, dir);
+      if (liveMeta?.workerPid === workerProc.pid) break;
+      await Bun.sleep(2);
+    }
+    expect(liveMeta?.workerPid).toBe(workerProc.pid);
+    process.kill(workerProc.pid!, "SIGTERM");
+
+    const exitCode = await Promise.race([
+      workerExited,
+      Bun.sleep(2_000).then(() => "timed-out" as const),
+    ]);
+    expect(exitCode).toBe(0);
+    const finalMeta = readManagedRunMeta(key, dir);
+    expect(finalMeta?.status).toBe("cancelled");
+    if (finalMeta?.childPid) {
+      expect(isProcessAlive(finalMeta.childPid)).toBe(false);
+    }
+  });
+
   it("[P1-3 & P1-4] handles in-stream emittedError with exit 0 as error, and finalizes even if a grandchild holds stdout FD open", async () => {
     const dir = makeTmpDir("e2e-worker-err-and-fd-");
     const dbPath = join(dir, "session-index", "sessions.db");

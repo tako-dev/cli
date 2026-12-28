@@ -86,16 +86,6 @@ export async function runManagedLaunchWorker(
     rawStderr: "",
   };
 
-  const persistMetaSafely = () => {
-    if (!state.cancelled && isCancelledOnDisk()) {
-      state.cancelled = true;
-    }
-    if (state.cancelled && (meta.status === "starting" || meta.status === "running")) {
-      meta.status = "cancelled";
-    }
-    writeManagedRunMetaSync(meta, effectiveHome, runFilePath);
-  };
-
   // Register signal handlers BEFORE persisting workerPid/childPid so a pause/cancel SIGTERM
   // from another process can never hit the default terminate disposition during startup.
   let sigTermTimer: ReturnType<typeof setTimeout> | null = null;
@@ -130,12 +120,28 @@ export async function runManagedLaunchWorker(
     sigTermTimer.unref?.();
   };
 
+  const persistMetaSafely = () => {
+    let becameCancelled = false;
+    if (!state.cancelled && isCancelledOnDisk()) {
+      state.cancelled = true;
+      becameCancelled = true;
+    }
+    if (state.cancelled && (meta.status === "starting" || meta.status === "running")) {
+      meta.status = "cancelled";
+    }
+    writeManagedRunMetaSync(meta, effectiveHome, runFilePath);
+    // Disk may have been marked cancelled by pause-session without us receiving its signal
+    // (or the signal may arrive later); escalate as soon as we observe cancellation.
+    if (becameCancelled) startCancelEscalation();
+  };
+
   const onSignal = () => {
-    if (state.cancelled) return;
-    state.cancelled = true;
-    meta.status = "cancelled";
-    meta.updatedAt = Date.now();
-    persistMetaSafely();
+    if (!state.cancelled) {
+      state.cancelled = true;
+      meta.status = "cancelled";
+      meta.updatedAt = Date.now();
+      persistMetaSafely();
+    }
     startCancelEscalation();
   };
   process.on("SIGINT", onSignal);
@@ -274,6 +280,18 @@ export async function runManagedLaunchWorker(
       }
     }
   };
+
+  // Re-check cancellation right before spawning: snapshot scanning is synchronous but an
+  // external pause may have marked the run cancelled on disk while it was running.
+  if (state.cancelled || isCancelledOnDisk()) {
+    state.cancelled = true;
+    meta.status = "cancelled";
+    meta.updatedAt = Date.now();
+    persistMetaSafely();
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    return finalizePreCancelledWorkerRun(meta, { dbPath, streamPath, persistMetaSafely });
+  }
 
   try {
     child = spawnSafe(meta.cmd, meta.args, {
