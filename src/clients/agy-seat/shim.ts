@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { posix as posixPath, resolve, win32 as win32Path } from "node:path";
 import { splitAgyPathEnv } from "../agy";
 import {
   AGY_SHIM_BYPASS_ENV_VARS,
@@ -99,15 +99,37 @@ export function getAgyShimPaths(
   targetPath: string,
   platform: NodeJS.Platform = process.platform,
 ): { targetPath: string; backupPath: string; metadataPath: string } {
-  const dir = dirname(targetPath);
-  const name = basename(targetPath);
-  const ext = platform === "win32" ? extname(name) : "";
+  const pathImpl = platform === "win32" ? win32Path : posixPath;
+  const dir = pathImpl.dirname(targetPath);
+  const name = pathImpl.basename(targetPath);
+  const ext = platform === "win32" ? pathImpl.extname(name) : "";
   const stem = ext ? name.slice(0, -ext.length) : name;
-  const backupName = ext ? `${stem}.real${ext}` : `${name}.real`;
+  // Use a dedicated suffix so we never collide with user-managed `agy.real` wrappers.
+  const backupName = ext ? `${stem}.tako-orig${ext}` : `${name}.tako-orig`;
   return {
     targetPath,
-    backupPath: join(dir, backupName),
-    metadataPath: join(dir, `${stem}.tako-shim.json`),
+    backupPath: pathImpl.join(dir, backupName),
+    metadataPath: pathImpl.join(dir, `${stem}.tako-shim.json`),
+  };
+}
+
+function resolveAgyShimState(
+  targetPath: string,
+  platform: NodeJS.Platform,
+): {
+  paths: { targetPath: string; backupPath: string; metadataPath: string };
+  meta: AgyShimMetadata | null;
+} {
+  const defaults = getAgyShimPaths(targetPath, platform);
+  const meta = readAgyShimMetadata(defaults.metadataPath);
+  const backupPath = meta?.backupPath?.trim() || defaults.backupPath;
+  return {
+    paths: {
+      targetPath: defaults.targetPath,
+      backupPath,
+      metadataPath: defaults.metadataPath,
+    },
+    meta,
   };
 }
 
@@ -184,30 +206,31 @@ export function locateAgyTargetPath(opts: AgyShimOptions = {}): string | null {
   const env = opts.env ?? process.env;
   const home = opts.homeDir || env.HOME || env.USERPROFILE || homedir();
 
+  const pathImpl = platform === "win32" ? win32Path : posixPath;
   const candidates: string[] = [];
   if (platform === "win32") {
-    const localAppData = env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
+    const localAppData = env.LOCALAPPDATA?.trim() || pathImpl.join(home, "AppData", "Local");
     candidates.push(
-      join(home, ".local", "bin", "agy.cmd"),
-      join(home, ".local", "bin", "agy.exe"),
-      join(localAppData, "agy", "bin", "agy.exe"),
-      join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"),
+      pathImpl.join(home, ".local", "bin", "agy.cmd"),
+      pathImpl.join(home, ".local", "bin", "agy.exe"),
+      pathImpl.join(localAppData, "agy", "bin", "agy.exe"),
+      pathImpl.join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"),
     );
   } else {
-    candidates.push(join(home, ".local", "bin", "agy"));
+    candidates.push(pathImpl.join(home, ".local", "bin", "agy"));
   }
 
   const pathVar = env.PATH ?? env.Path ?? "";
   if (pathVar) {
     const names = platform === "win32" ? ["agy.cmd", "agy.exe", "agy.bat"] : ["agy"];
     for (const dir of splitAgyPathEnv(pathVar, platform)) {
-      for (const name of names) candidates.push(join(dir, name));
+      for (const name of names) candidates.push(pathImpl.join(dir, name));
     }
   }
 
   if (platform !== "win32") {
     candidates.push(
-      join(home, ".gemini", "bin", "agy"),
+      pathImpl.join(home, ".gemini", "bin", "agy"),
       "/usr/local/bin/agy",
       "/opt/homebrew/bin/agy",
     );
@@ -230,12 +253,13 @@ export function resolveTakoCommandForShim(opts: AgyShimOptions = {}): string {
   const env = opts.env ?? process.env;
   const home = opts.homeDir || env.HOME || env.USERPROFILE || homedir();
 
+  const pathImpl = platform === "win32" ? win32Path : posixPath;
   const pathVar = env.PATH ?? env.Path ?? "";
   const names = platform === "win32" ? ["tako.cmd", "tako.exe", "tako"] : ["tako"];
   if (pathVar) {
     for (const dir of splitAgyPathEnv(pathVar, platform)) {
       for (const name of names) {
-        const cand = join(dir, name);
+        const cand = pathImpl.join(dir, name);
         if (isExecutableOnPath(cand, platform)) return cand;
       }
     }
@@ -243,8 +267,8 @@ export function resolveTakoCommandForShim(opts: AgyShimOptions = {}): string {
 
   const standard =
     platform === "win32"
-      ? [join(home, ".tako", "bin", "tako.cmd"), join(home, ".tako", "bin", "tako.exe")]
-      : [join(home, ".tako", "bin", "tako")];
+      ? [pathImpl.join(home, ".tako", "bin", "tako.cmd"), pathImpl.join(home, ".tako", "bin", "tako.exe")]
+      : [pathImpl.join(home, ".tako", "bin", "tako")];
   for (const cand of standard) {
     if (isExecutableOnPath(cand, platform)) return cand;
   }
@@ -303,7 +327,7 @@ export function inspectAgySeatShim(opts: AgyShimOptions = {}): AgyShimInspection
       platform,
     };
   }
-  const paths = getAgyShimPaths(targetPath, platform);
+  const { paths, meta } = resolveAgyShimState(targetPath, platform);
   return {
     targetPath: paths.targetPath,
     backupPath: paths.backupPath,
@@ -311,7 +335,7 @@ export function inspectAgySeatShim(opts: AgyShimOptions = {}): AgyShimInspection
     targetExists: Boolean(lstatSafe(paths.targetPath)),
     isShim: isAgySeatShimFile(paths.targetPath),
     backupExists: Boolean(lstatSafe(paths.backupPath)),
-    metadata: readAgyShimMetadata(paths.metadataPath),
+    metadata: meta,
     platform,
   };
 }
@@ -321,7 +345,7 @@ export function resolveRealAgyBinary(
   platform: NodeJS.Platform = process.platform,
 ): string {
   if (!isAgySeatShimFile(binPath)) return binPath;
-  const paths = getAgyShimPaths(binPath, platform);
+  const { paths } = resolveAgyShimState(binPath, platform);
   return lstatSafe(paths.backupPath) ? paths.backupPath : binPath;
 }
 
@@ -336,7 +360,7 @@ export function installAgySeatShim(opts: AgyShimOptions = {}): AgyShimResult {
     };
   }
 
-  const paths = getAgyShimPaths(targetPath, platform);
+  const { paths, meta: existingMeta } = resolveAgyShimState(targetPath, platform);
   const targetStat = lstatSafe(paths.targetPath);
   if (!targetStat) {
     return {
@@ -348,7 +372,7 @@ export function installAgySeatShim(opts: AgyShimOptions = {}): AgyShimResult {
   }
 
   if (platform === "win32") {
-    const ext = extname(paths.targetPath).toLowerCase();
+    const ext = win32Path.extname(paths.targetPath).toLowerCase();
     if (ext !== ".cmd" && ext !== ".bat") {
       return {
         ok: false,
@@ -382,7 +406,6 @@ export function installAgySeatShim(opts: AgyShimOptions = {}): AgyShimResult {
       }
       const nextContent = renderShim();
       const prevContent = readFileSync(paths.targetPath, "utf8");
-      const existingMeta = readAgyShimMetadata(paths.metadataPath);
       const nextMeta: AgyShimMetadata = {
         version: 1,
         marker: platform === "win32" ? AGY_SHIM_WIN_MARKER : AGY_SHIM_MARKER,
@@ -480,10 +503,9 @@ export function restoreAgySeatShim(opts: AgyShimOptions = {}): AgyShimResult {
     };
   }
 
-  const paths = getAgyShimPaths(targetPath, platform);
+  const { paths, meta } = resolveAgyShimState(targetPath, platform);
   const targetStat = lstatSafe(paths.targetPath);
   const backupStat = lstatSafe(paths.backupPath);
-  const meta = readAgyShimMetadata(paths.metadataPath);
 
   if (!targetStat && !backupStat) {
     return {
@@ -496,13 +518,13 @@ export function restoreAgySeatShim(opts: AgyShimOptions = {}): AgyShimResult {
   }
 
   if (targetStat && !isAgySeatShimFile(paths.targetPath)) {
-    if (!backupStat && !meta) {
+    if (!meta || !backupStat) {
       return {
         ok: true,
         status: "not_installed",
         message: "当前 agy 为原始可执行文件，无需还原。",
         ...paths,
-        backupExists: false,
+        backupExists: Boolean(backupStat),
       };
     }
     return {
@@ -510,7 +532,7 @@ export function restoreAgySeatShim(opts: AgyShimOptions = {}): AgyShimResult {
       status: "overwritten_externally",
       message: `检测到当前 ${paths.targetPath} 已被外部程序升级或覆盖，已拒绝误删新版文件；原备份保留在 ${paths.backupPath}。`,
       ...paths,
-      backupExists: Boolean(backupStat),
+      backupExists: true,
     };
   }
 

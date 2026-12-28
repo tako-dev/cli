@@ -28,6 +28,7 @@ import {
   SEAT_PURCHASE_URL,
   type AgySeatMode,
 } from "../../../clients/agy-seat/mode";
+import type { AgyShimResult } from "../../../clients/agy-seat/shim";
 import {
   acquireSeatLock,
   clearSeatReceipt,
@@ -146,6 +147,28 @@ export function useSeatWhitelistAccess(): boolean {
   return allowed;
 }
 
+export function resolveSeatShimSyncFeedback(
+  shimRes: AgyShimResult | null,
+  zh: boolean,
+): { noticeSuffix: string; error: string | null } {
+  if (!shimRes) return { noticeSuffix: "", error: null };
+  if (shimRes.ok && (shimRes.status === "installed" || shimRes.status === "updated")) {
+    return { noticeSuffix: zh ? "（已接管本机 agy）" : " (agy shim active)", error: null };
+  }
+  if (shimRes.ok && shimRes.status === "restored") {
+    return { noticeSuffix: zh ? "（已无损还原 agy）" : " (agy restored)", error: null };
+  }
+  if (
+    !shimRes.ok &&
+    (shimRes.status === "overwritten_externally" ||
+      shimRes.status === "missing_backup" ||
+      shimRes.status === "error")
+  ) {
+    return { noticeSuffix: "", error: shimRes.message };
+  }
+  return { noticeSuffix: "", error: null };
+}
+
 export function SeatMenuView({
   gatewayUrl,
   token,
@@ -224,20 +247,8 @@ export function SeatMenuView({
         setMode(next);
         persistAgySeatMode(next);
         const shimRes = maybeSyncAgySeatShim(next);
-        const shimSuffix = shimRes
-          ? shimRes.ok && (shimRes.status === "installed" || shimRes.status === "updated")
-            ? zh
-              ? "（已接管本机 agy）"
-              : " (agy shim active)"
-            : shimRes.ok && shimRes.status === "restored"
-              ? zh
-                ? "（已无损还原 agy）"
-                : " (agy restored)"
-              : !shimRes.ok &&
-                  (shimRes.status === "overwritten_externally" || shimRes.status === "missing_backup")
-                ? ` · ${shimRes.message}`
-                : ""
-          : "";
+        const feedback = resolveSeatShimSyncFeedback(shimRes, zh);
+        setError(feedback.error);
         setNotice(
           (next === "cloud"
             ? zh
@@ -249,7 +260,7 @@ export function SeatMenuView({
                 : "Switched to Local Google Direct mode"
               : zh
                 ? "已切换回 Tako 代理模式（走服务商按量计费网关）"
-                : "Switched to Tako Proxy mode") + shimSuffix,
+                : "Switched to Tako Proxy mode") + feedback.noticeSuffix,
         );
         return;
       }
