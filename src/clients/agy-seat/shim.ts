@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { posix as posixPath, resolve, win32 as win32Path } from "node:path";
 import { splitAgyPathEnv } from "../agy";
 import {
   AGY_SHIM_BYPASS_ENV_VARS,
@@ -99,16 +99,17 @@ export function getAgyShimPaths(
   targetPath: string,
   platform: NodeJS.Platform = process.platform,
 ): { targetPath: string; backupPath: string; metadataPath: string } {
-  const dir = dirname(targetPath);
-  const name = basename(targetPath);
-  const ext = platform === "win32" ? extname(name) : "";
+  const pathImpl = platform === "win32" ? win32Path : posixPath;
+  const dir = pathImpl.dirname(targetPath);
+  const name = pathImpl.basename(targetPath);
+  const ext = platform === "win32" ? pathImpl.extname(name) : "";
   const stem = ext ? name.slice(0, -ext.length) : name;
   // Use a dedicated suffix so we never collide with user-managed `agy.real` wrappers.
   const backupName = ext ? `${stem}.tako-orig${ext}` : `${name}.tako-orig`;
   return {
     targetPath,
-    backupPath: join(dir, backupName),
-    metadataPath: join(dir, `${stem}.tako-shim.json`),
+    backupPath: pathImpl.join(dir, backupName),
+    metadataPath: pathImpl.join(dir, `${stem}.tako-shim.json`),
   };
 }
 
@@ -205,30 +206,31 @@ export function locateAgyTargetPath(opts: AgyShimOptions = {}): string | null {
   const env = opts.env ?? process.env;
   const home = opts.homeDir || env.HOME || env.USERPROFILE || homedir();
 
+  const pathImpl = platform === "win32" ? win32Path : posixPath;
   const candidates: string[] = [];
   if (platform === "win32") {
-    const localAppData = env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
+    const localAppData = env.LOCALAPPDATA?.trim() || pathImpl.join(home, "AppData", "Local");
     candidates.push(
-      join(home, ".local", "bin", "agy.cmd"),
-      join(home, ".local", "bin", "agy.exe"),
-      join(localAppData, "agy", "bin", "agy.exe"),
-      join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"),
+      pathImpl.join(home, ".local", "bin", "agy.cmd"),
+      pathImpl.join(home, ".local", "bin", "agy.exe"),
+      pathImpl.join(localAppData, "agy", "bin", "agy.exe"),
+      pathImpl.join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"),
     );
   } else {
-    candidates.push(join(home, ".local", "bin", "agy"));
+    candidates.push(pathImpl.join(home, ".local", "bin", "agy"));
   }
 
   const pathVar = env.PATH ?? env.Path ?? "";
   if (pathVar) {
     const names = platform === "win32" ? ["agy.cmd", "agy.exe", "agy.bat"] : ["agy"];
     for (const dir of splitAgyPathEnv(pathVar, platform)) {
-      for (const name of names) candidates.push(join(dir, name));
+      for (const name of names) candidates.push(pathImpl.join(dir, name));
     }
   }
 
   if (platform !== "win32") {
     candidates.push(
-      join(home, ".gemini", "bin", "agy"),
+      pathImpl.join(home, ".gemini", "bin", "agy"),
       "/usr/local/bin/agy",
       "/opt/homebrew/bin/agy",
     );
@@ -251,12 +253,13 @@ export function resolveTakoCommandForShim(opts: AgyShimOptions = {}): string {
   const env = opts.env ?? process.env;
   const home = opts.homeDir || env.HOME || env.USERPROFILE || homedir();
 
+  const pathImpl = platform === "win32" ? win32Path : posixPath;
   const pathVar = env.PATH ?? env.Path ?? "";
   const names = platform === "win32" ? ["tako.cmd", "tako.exe", "tako"] : ["tako"];
   if (pathVar) {
     for (const dir of splitAgyPathEnv(pathVar, platform)) {
       for (const name of names) {
-        const cand = join(dir, name);
+        const cand = pathImpl.join(dir, name);
         if (isExecutableOnPath(cand, platform)) return cand;
       }
     }
@@ -264,8 +267,8 @@ export function resolveTakoCommandForShim(opts: AgyShimOptions = {}): string {
 
   const standard =
     platform === "win32"
-      ? [join(home, ".tako", "bin", "tako.cmd"), join(home, ".tako", "bin", "tako.exe")]
-      : [join(home, ".tako", "bin", "tako")];
+      ? [pathImpl.join(home, ".tako", "bin", "tako.cmd"), pathImpl.join(home, ".tako", "bin", "tako.exe")]
+      : [pathImpl.join(home, ".tako", "bin", "tako")];
   for (const cand of standard) {
     if (isExecutableOnPath(cand, platform)) return cand;
   }
@@ -369,7 +372,7 @@ export function installAgySeatShim(opts: AgyShimOptions = {}): AgyShimResult {
   }
 
   if (platform === "win32") {
-    const ext = extname(paths.targetPath).toLowerCase();
+    const ext = win32Path.extname(paths.targetPath).toLowerCase();
     if (ext !== ".cmd" && ext !== ".bat") {
       return {
         ok: false,
