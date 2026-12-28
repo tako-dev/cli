@@ -29,14 +29,16 @@ import {
   type AgySeatMode,
 } from "../../../clients/agy-seat/mode";
 import type { AgyShimResult } from "../../../clients/agy-seat/shim";
+import { resolveSeatBackupStateDir } from "../../../clients/agy-seat/ownership";
 import {
   acquireSeatLock,
   clearSeatReceipt,
-  readSeatReceipt,
+  readSeatReceiptState,
   readSwitchProof,
 } from "../../../clients/agy-seat/session";
-import { restorePersonalOrClearPlaceholder } from "../../../clients/agy-seat/tokens";
+import { restorePersonalOrClearPlaceholder, sha256Hex } from "../../../clients/agy-seat/tokens";
 import { stopIdleSharedBridgeOrDescribeActive } from "../../../clients/agy-seat/shared-bridge";
+import { inspectLocalSeatHealth, type LocalSeatHealth } from "../../../clients/agy-seat/shared-bridge-state";
 
 export interface SeatTuiLaunchAction {
   client: "cli";
@@ -47,7 +49,7 @@ export interface SeatTuiLaunchAction {
 }
 
 export interface SeatMenuItem {
-  id: "toggle-mode" | "start-cli" | "switch-auto" | "release" | "open-buy";
+  id: "toggle-mode" | "start-cli" | "switch-auto" | "release" | "restore-local" | "open-buy";
   label: string;
   hint: string;
   accent: string;
@@ -58,6 +60,7 @@ export function buildSeatMenuItems(
   hall: CarpoolHallResponse | null,
   mode: AgySeatMode,
   zh: boolean,
+  localHealth?: LocalSeatHealth | null,
 ): SeatMenuItem[] {
   const hasActiveLease = Boolean(status?.active && status.lease);
   const myGem = resolveMySeatSummary(hall?.my_summary, "gemini");
@@ -109,6 +112,23 @@ export function buildSeatMenuItems(
         accent: "yellow",
       },
     );
+  }
+
+  if (
+    localHealth &&
+    (localHealth.status === "corrupt_receipt" ||
+      localHealth.status === "foreign_conflict" ||
+      localHealth.status === "pending_other_account" ||
+      localHealth.status === "gateway_mismatch" ||
+      localHealth.status === "stale_cleanable" ||
+      (!hasActiveLease && (localHealth.hasLivePlaceholder || localHealth.hasReceipt)))
+  ) {
+    items.push({
+      id: "restore-local",
+      label: zh ? "🧹 恢复本地个人号 / 清理残留坐席回执" : "🧹 Restore local login / clear stale receipt",
+      hint: zh ? "修复本地回执冲突或占位" : "local self-heal",
+      accent: "yellow",
+    });
   }
 
   items.push({
@@ -186,6 +206,7 @@ export function SeatMenuView({
   const [mode, setMode] = useState<AgySeatMode>(() => getSavedAgySeatMode());
   const [status, setStatus] = useState<SeatStatusResponse | null>(null);
   const [hall, setHall] = useState<CarpoolHallResponse | null>(null);
+  const [localHealth, setLocalHealth] = useState<LocalSeatHealth | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -197,6 +218,14 @@ export function SeatMenuView({
   const refresh = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setLocalHealth(
+      inspectLocalSeatHealth({
+        homeDir: creds.homeDir,
+        stateDir: creds.stateDir,
+        gatewayUrl: creds.gatewayUrl,
+        takoToken: creds.token,
+      }),
+    );
     try {
       if (!creds.token) {
         setError(zh ? "未检测到 Tako API Key，请先配置凭证。" : "No Tako API key configured.");
@@ -219,7 +248,10 @@ export function SeatMenuView({
     void refresh();
   }, [refresh]);
 
-  const items = useMemo(() => buildSeatMenuItems(status, hall, mode, zh), [status, hall, mode, zh]);
+  const items = useMemo(
+    () => buildSeatMenuItems(status, hall, mode, zh, localHealth),
+    [status, hall, mode, zh, localHealth],
+  );
 
   useEffect(() => {
     if (cursor >= items.length) setCursor(Math.max(0, items.length - 1));
@@ -315,31 +347,73 @@ export function SeatMenuView({
         }
         return;
       }
+      if (id === "restore-local") {
+        setBusy(zh ? "正在清理残留坐席回执并恢复本地个人号..." : "Restoring local login & clearing receipt...");
+        setError(null);
+        setNotice(null);
+        let lock: ReturnType<typeof acquireSeatLock> | null = null;
+        try {
+          const bridgeState = await stopIdleSharedBridgeOrDescribeActive(creds.stateDir, creds.homeDir);
+          if (bridgeState.activeSessions > 0) {
+            throw new Error(
+              `当前本机仍有 ${bridgeState.activeSessions} 个 Antigravity 云端坐席窗口正在运行，请先关闭全部窗口后再恢复个人登录态。`,
+            );
+          }
+          lock = acquireSeatLock(creds.homeDir);
+          const receiptState = readSeatReceiptState(creds.homeDir);
+          const receipt = receiptState.receipt;
+          const backupStateDir = resolveSeatBackupStateDir(creds.homeDir, creds.stateDir, receipt);
+          const sameIdentity = Boolean(
+            receipt?.identity && creds.token && receipt.identity === sha256Hex(creds.token),
+          );
+          restorePersonalOrClearPlaceholder(creds.homeDir, backupStateDir, {
+            claimUntraced: true,
+            trustedTokenHash: sameIdentity ? receipt?.token_hash : undefined,
+          });
+          clearSeatReceipt(creds.homeDir);
+          setNotice(zh ? "已清理本地残留坐席回执并恢复个人登录态" : "Local seat receipt cleared & personal login restored");
+          await refresh();
+        } catch (err) {
+          setError(formatSeatError(err));
+        } finally {
+          lock?.release();
+          setBusy(null);
+        }
+        return;
+      }
       if (id === "release") {
         setBusy(zh ? "正在归还云端坐席并恢复个人号..." : "Releasing cloud seat...");
         setError(null);
         setNotice(null);
         let lock: ReturnType<typeof acquireSeatLock> | null = null;
         try {
-          const bridgeState = await stopIdleSharedBridgeOrDescribeActive(creds.stateDir);
+          const bridgeState = await stopIdleSharedBridgeOrDescribeActive(creds.stateDir, creds.homeDir);
           if (bridgeState.activeSessions > 0) {
             throw new Error(
               `当前本机仍有 ${bridgeState.activeSessions} 个 Antigravity 云端坐席窗口正在运行，请先关闭全部窗口后再归还坐席。`,
             );
           }
           lock = acquireSeatLock(creds.homeDir);
-          const receipt = readSeatReceipt(creds.homeDir);
+          const receiptState = readSeatReceiptState(creds.homeDir);
+          const receipt = receiptState.receipt;
           const devFp = buildDeviceFingerprint(creds.homeDir);
           if (receipt) {
             await releaseSeatByReceipt(creds.gatewayUrl, creds.token, {
               provider: "gemini",
-              device_fingerprint: devFp,
+              device_fingerprint: receipt.device_fingerprint || devFp,
               expected_token_hash: receipt.token_hash,
             });
           } else if (creds.token) {
             await releaseSeat(creds.gatewayUrl, creds.token, "gemini");
           }
-          restorePersonalOrClearPlaceholder(creds.homeDir, creds.stateDir);
+          const backupStateDir = resolveSeatBackupStateDir(creds.homeDir, creds.stateDir, receipt);
+          const sameIdentity = Boolean(
+            receipt?.identity && creds.token && receipt.identity === sha256Hex(creds.token),
+          );
+          restorePersonalOrClearPlaceholder(creds.homeDir, backupStateDir, {
+            claimUntraced: receiptState.status === "corrupt",
+            trustedTokenHash: sameIdentity ? receipt?.token_hash : undefined,
+          });
           clearSeatReceipt(creds.homeDir);
           setNotice(zh ? "已退出云端坐席并恢复本地个人号" : "Cloud seat released and local account restored");
           await refresh();
@@ -435,6 +509,7 @@ export function SeatMenuView({
         {busy && <Text color="yellow">⏳ {busy}</Text>}
         {notice && <Text color="green">✓ {notice}</Text>}
         {error && <Text color="red">✗ {error}</Text>}
+        {!error && !notice && localHealth?.message && <Text color="yellow">⚠ {localHealth.message}</Text>}
 
         <Divider color="cyan" />
         <Box justifyContent="center" gap={2}>

@@ -1,5 +1,5 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname } from "node:path";
 import {
   atomicWriteFile,
   isPlaceholderOwnedByStateDir,
@@ -7,10 +7,32 @@ import {
   sha256Hex,
   UntracedSeatPlaceholderError,
 } from "./storage";
-import type { BridgeStatusEvent } from "./bridge";
+import {
+  canonicalizeSeatPath,
+  computeSeatOwnerHash,
+  formatForeignSeatMessage,
+  isSameSeatOwner,
+  resolveSeatBackupStateDir,
+  seatLockPath,
+  seatReceiptPath,
+} from "./ownership";
+import {
+  classifyUpstreamStatus,
+  type UpstreamClassification,
+  type UpstreamClassificationEvent,
+} from "./status-classifier";
+
+export {
+  classifyUpstreamStatus,
+  seatLockPath,
+  seatReceiptPath,
+  type UpstreamClassification,
+  type UpstreamClassificationEvent,
+};
 
 export interface SeatSessionReceipt {
   owner: string;
+  state_dir?: string;
   gateway: string;
   token_hash: string;
   identity: string;
@@ -20,23 +42,15 @@ export interface SeatSessionReceipt {
   account_code?: string;
 }
 
+export interface SeatReceiptReadState {
+  status: "missing" | "valid" | "corrupt";
+  receipt: SeatSessionReceipt | null;
+  path: string;
+}
+
 export interface SeatProcessLock {
   readonly lockPath: string;
   release(): void;
-}
-
-export type UpstreamClassificationEvent =
-  | ""
-  | "reauth_required"
-  | "access_denied"
-  | "cloud_isolated"
-  | "subscription_required"
-  | "rate_limited"
-  | "quota_exhausted";
-
-export interface UpstreamClassification {
-  event: UpstreamClassificationEvent;
-  canSwitch: boolean;
 }
 
 export class ForeignSeatOwnerError extends Error {
@@ -55,19 +69,14 @@ export class PendingSeatReceiptError extends Error {
   }
 }
 
-export function seatReceiptPath(homeDir: string): string {
-  return join(homeDir, ".gemini", ".tako-seat-gemini-session.json");
-}
-
-export function seatLockPath(homeDir: string): string {
-  return join(homeDir, ".gemini", ".tako-seat-gemini.lock");
-}
-
 export interface SeatLockInfo {
   pid: number;
   alive: boolean;
   mode?: string;
   owner?: string;
+  state_dir?: string;
+  gateway?: string;
+  identity?: string;
   instance_id?: string;
 }
 
@@ -93,6 +102,9 @@ export function readSeatLockInfo(homeDir: string): SeatLockInfo | null {
       pid?: number;
       mode?: string;
       owner?: string;
+      state_dir?: string;
+      gateway?: string;
+      identity?: string;
       instance_id?: string;
     };
     if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) {
@@ -103,6 +115,9 @@ export function readSeatLockInfo(homeDir: string): SeatLockInfo | null {
       alive: isPidAlive(parsed.pid),
       mode: typeof parsed.mode === "string" ? parsed.mode : undefined,
       owner: typeof parsed.owner === "string" ? parsed.owner : undefined,
+      state_dir: typeof parsed.state_dir === "string" ? parsed.state_dir : undefined,
+      gateway: typeof parsed.gateway === "string" ? parsed.gateway : undefined,
+      identity: typeof parsed.identity === "string" ? parsed.identity : undefined,
       instance_id: typeof parsed.instance_id === "string" ? parsed.instance_id : undefined,
     };
   } catch {
@@ -112,7 +127,14 @@ export function readSeatLockInfo(homeDir: string): SeatLockInfo | null {
 
 export function acquireSeatLock(
   homeDir: string,
-  meta?: { mode?: string; owner?: string; instance_id?: string },
+  meta?: {
+    mode?: string;
+    owner?: string;
+    state_dir?: string;
+    gateway?: string;
+    identity?: string;
+    instance_id?: string;
+  },
 ): SeatProcessLock {
   const lockPath = seatLockPath(homeDir);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
@@ -128,6 +150,9 @@ export function acquireSeatLock(
             created_at: new Date().toISOString(),
             ...(meta?.mode ? { mode: meta.mode } : {}),
             ...(meta?.owner ? { owner: meta.owner } : {}),
+            ...(meta?.state_dir ? { state_dir: meta.state_dir } : {}),
+            ...(meta?.gateway ? { gateway: meta.gateway } : {}),
+            ...(meta?.identity ? { identity: meta.identity } : {}),
             ...(meta?.instance_id ? { instance_id: meta.instance_id } : {}),
           }) + "\n",
           {
@@ -197,9 +222,9 @@ export function acquireSeatLock(
   throw new Error("无法获取本机 Antigravity 坐席进程锁。");
 }
 
-export function readSeatReceipt(homeDir: string): SeatSessionReceipt | null {
+export function readSeatReceiptState(homeDir: string): SeatReceiptReadState {
   const path = seatReceiptPath(homeDir);
-  if (!existsSync(path)) return null;
+  if (!existsSync(path)) return { status: "missing", receipt: null, path };
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as SeatSessionReceipt;
     if (
@@ -211,12 +236,21 @@ export function readSeatReceipt(homeDir: string): SeatSessionReceipt | null {
       typeof parsed.token_hash === "string" &&
       parsed.token_hash.length === 64
     ) {
-      return parsed;
+      return { status: "valid", receipt: parsed, path };
     }
   } catch {
     // corrupted receipt handled below
   }
-  throw new ForeignSeatOwnerError("本机坐席回执已损坏或不属于此配置。");
+  return { status: "corrupt", receipt: null, path };
+}
+
+export function readSeatReceipt(homeDir: string): SeatSessionReceipt | null {
+  const state = readSeatReceiptState(homeDir);
+  if (state.status === "missing") return null;
+  if (state.status === "valid") return state.receipt;
+  throw new ForeignSeatOwnerError(
+    `本机坐席回执已损坏或不属于此配置（${state.path}）。确认无活跃坐席进程后，可执行 \`tako agy seat restore-personal --forget-lease --claim-untraced\` 清理恢复。`,
+  );
 }
 
 export function writeSeatReceipt(homeDir: string, receipt: SeatSessionReceipt): void {
@@ -234,6 +268,7 @@ export function clearSeatReceipt(homeDir: string): void {
 
 export function buildSeatReceipt(opts: {
   stateDir: string;
+  homeDir?: string;
   gatewayUrl: string;
   leaseToken: string;
   takoToken: string;
@@ -242,8 +277,10 @@ export function buildSeatReceipt(opts: {
   leaseId?: number;
   accountCode?: string;
 }): SeatSessionReceipt {
+  const canonicalStateDir = canonicalizeSeatPath(opts.stateDir, opts.homeDir);
   return {
-    owner: sha256Hex(resolve(opts.stateDir)),
+    owner: computeSeatOwnerHash(canonicalStateDir, opts.homeDir),
+    state_dir: canonicalStateDir,
     gateway: sha256Hex(opts.gatewayUrl.replace(/\/+$/, "")),
     token_hash: sha256Hex(opts.leaseToken),
     identity: opts.takoToken ? sha256Hex(opts.takoToken) : "",
@@ -256,48 +293,144 @@ export function buildSeatReceipt(opts: {
 
 /**
  * Validates that this terminal/config may start or continue a seat session without clobbering
- * another config's active seat or silently overwriting an unresolved pending release receipt.
- * Returns any reusable active proof token / expected hash for gateway lease continuity.
+ * another account's active seat or silently overwriting an unresolved pending release receipt.
+ * Same-machine + same-Tako-account + same-gateway launches across different entries/stateDirs
+ * share continuity seamlessly; dead stale foreign/corrupt receipts with zero live placeholders
+ * self-heal automatically.
  */
 export function validateSessionContinuity(opts: {
   homeDir: string;
   stateDir: string;
   gatewayUrl: string;
   takoToken: string;
-}): { receipt: SeatSessionReceipt | null; proofToken?: string; expectedTokenHash?: string } {
-  const owner = sha256Hex(resolve(opts.stateDir));
+}): {
+  receipt: SeatSessionReceipt | null;
+  proofToken?: string;
+  expectedTokenHash?: string;
+  backupStateDir?: string;
+} {
   const gatewayHash = sha256Hex(opts.gatewayUrl.replace(/\/+$/, ""));
   const identityHash = opts.takoToken ? sha256Hex(opts.takoToken) : "";
   const live = readLivePlaceholderTokens(opts.homeDir);
+  const lockInfo = readSeatLockInfo(opts.homeDir);
+  const hasOtherLiveProcess = Boolean(lockInfo && lockInfo.alive && lockInfo.pid !== process.pid);
+  const activePid = hasOtherLiveProcess ? lockInfo?.pid : undefined;
+  const receiptState = readSeatReceiptState(opts.homeDir);
 
-  if (live.hasMismatch) {
-    throw new ForeignSeatOwnerError();
+  if (receiptState.status === "corrupt") {
+    if (!hasOtherLiveProcess && live.hashes.length === 0) {
+      clearSeatReceipt(opts.homeDir);
+    } else {
+      throw new ForeignSeatOwnerError(
+        formatForeignSeatMessage({
+          homeDir: opts.homeDir,
+          currentStateDir: opts.stateDir,
+          activePid,
+          reason: "corrupt",
+          needClaimUntraced: live.hashes.length > 0,
+        }),
+      );
+    }
   }
 
-  let receipt = readSeatReceipt(opts.homeDir);
+  let receipt = receiptState.receipt;
   if (receipt) {
-    if (receipt.owner !== owner) {
-      // Another config's receipt only blocks us if its placeholder is still live or we have no live override
-      if (live.hashes.length === 0 || live.hashes[0] === receipt.token_hash) {
-        throw new ForeignSeatOwnerError();
+    const sameOwner = isSameSeatOwner(receipt.owner, opts.stateDir, opts.homeDir);
+    const sameGateway = receipt.gateway === gatewayHash;
+    const sameIdentity = Boolean(receipt.identity && identityHash && receipt.identity === identityHash);
+
+    if (sameIdentity && sameGateway) {
+      const backupStateDir = resolveSeatBackupStateDir(opts.homeDir, opts.stateDir, receipt);
+      if (live.hashes.length === 0) {
+        return { receipt, proofToken: undefined, expectedTokenHash: receipt.token_hash, backupStateDir: opts.stateDir };
       }
-      receipt = null;
-    } else {
-      if (receipt.gateway !== gatewayHash) {
-        throw new Error("坐席网关与本终端未归还租约不匹配，请使用原网关地址或先归还坐席。");
+      if (!live.hasMismatch && live.hashes[0] === receipt.token_hash) {
+        return { receipt, proofToken: live.tokens[0], expectedTokenHash: receipt.token_hash, backupStateDir };
+      }
+      if (!hasOtherLiveProcess) {
+        const matchingToken = live.tokens.find((tok) => sha256Hex(tok) === receipt!.token_hash);
+        if (matchingToken) {
+          return { receipt, proofToken: matchingToken, expectedTokenHash: receipt.token_hash, backupStateDir };
+        }
+        if (
+          !live.hasMismatch &&
+          (isPlaceholderOwnedByStateDir(opts.homeDir, opts.stateDir) ||
+            (receipt.state_dir && isPlaceholderOwnedByStateDir(opts.homeDir, receipt.state_dir)))
+        ) {
+          return { receipt, proofToken: undefined, expectedTokenHash: receipt.token_hash, backupStateDir };
+        }
+      }
+      throw new ForeignSeatOwnerError(
+        formatForeignSeatMessage({
+          homeDir: opts.homeDir,
+          currentStateDir: opts.stateDir,
+          receipt,
+          activePid,
+          reason: "placeholder_mismatch",
+          needClaimUntraced: true,
+        }),
+      );
+    }
+
+    if (sameOwner) {
+      if (!sameGateway) {
+        throw new Error(
+          "坐席网关与本终端未归还租约不匹配，请使用原网关地址或先归还坐席；若确认原租约已失效，可执行 `tako agy seat restore-personal --forget-lease`。",
+        );
       }
       if (receipt.identity && (!identityHash || receipt.identity !== identityHash)) {
         throw new PendingSeatReceiptError();
       }
-      if (live.hashes.length > 0 && live.hashes[0] !== receipt.token_hash) {
-        throw new ForeignSeatOwnerError();
+      if (live.hasMismatch || (live.hashes.length > 0 && live.hashes[0] !== receipt.token_hash)) {
+        throw new ForeignSeatOwnerError(
+          formatForeignSeatMessage({
+            homeDir: opts.homeDir,
+            currentStateDir: opts.stateDir,
+            receipt,
+            activePid,
+            reason: "placeholder_mismatch",
+            needClaimUntraced: true,
+          }),
+        );
       }
       return {
         receipt,
         proofToken: live.tokens[0],
         expectedTokenHash: receipt.token_hash,
+        backupStateDir: opts.stateDir,
       };
     }
+
+    // Foreign stateDir and different account/gateway: stale dead receipt with zero placeholders self-heals.
+    if (!hasOtherLiveProcess && live.hashes.length === 0) {
+      clearSeatReceipt(opts.homeDir);
+      receipt = null;
+    } else if (!hasOtherLiveProcess && !live.hasMismatch && live.hashes[0] !== receipt.token_hash) {
+      receipt = null;
+    } else {
+      throw new ForeignSeatOwnerError(
+        formatForeignSeatMessage({
+          homeDir: opts.homeDir,
+          currentStateDir: opts.stateDir,
+          receipt,
+          activePid,
+          reason: live.hasMismatch ? "placeholder_mismatch" : "foreign_owner",
+          needClaimUntraced: live.hashes.length > 0,
+        }),
+      );
+    }
+  }
+
+  if (live.hasMismatch) {
+    throw new ForeignSeatOwnerError(
+      formatForeignSeatMessage({
+        homeDir: opts.homeDir,
+        currentStateDir: opts.stateDir,
+        activePid,
+        reason: "placeholder_mismatch",
+        needClaimUntraced: true,
+      }),
+    );
   }
 
   if (live.hashes.length > 0 && !isPlaceholderOwnedByStateDir(opts.homeDir, opts.stateDir)) {
@@ -308,6 +441,7 @@ export function validateSessionContinuity(opts: {
     receipt: null,
     proofToken: live.tokens[0],
     expectedTokenHash: live.hashes[0],
+    backupStateDir: opts.stateDir,
   };
 }
 
@@ -331,190 +465,63 @@ export function readSwitchProof(opts: {
   if (!receipt) {
     throw new Error("本终端未找到有效坐席回执，请先在本终端启动 `tako agy seat` 后再换席。");
   }
-  const owner = sha256Hex(resolve(opts.stateDir));
-  if (receipt.owner !== owner) {
-    throw new ForeignSeatOwnerError();
-  }
-  if (receipt.gateway !== sha256Hex(opts.gatewayUrl.replace(/\/+$/, ""))) {
+  const sameOwner = isSameSeatOwner(receipt.owner, opts.stateDir, opts.homeDir);
+  const sameGateway = receipt.gateway === sha256Hex(opts.gatewayUrl.replace(/\/+$/, ""));
+  const identityHash = opts.takoToken ? sha256Hex(opts.takoToken) : "";
+  const sameIdentity = Boolean(receipt.identity && identityHash && receipt.identity === identityHash);
+
+  if (!sameGateway) {
     throw new Error("坐席网关不匹配，请使用领席时的网关地址。");
   }
-  if (receipt.identity && (!opts.takoToken || receipt.identity !== sha256Hex(opts.takoToken))) {
-    throw new PendingSeatReceiptError();
+  if (receipt.identity && !sameIdentity) {
+    if (sameOwner) throw new PendingSeatReceiptError();
+    throw new ForeignSeatOwnerError(
+      formatForeignSeatMessage({
+        homeDir: opts.homeDir,
+        currentStateDir: opts.stateDir,
+        receipt,
+        reason: "foreign_owner",
+        needClaimUntraced: true,
+      }),
+    );
+  }
+  if (!sameOwner && !sameIdentity) {
+    throw new ForeignSeatOwnerError(
+      formatForeignSeatMessage({
+        homeDir: opts.homeDir,
+        currentStateDir: opts.stateDir,
+        receipt,
+        reason: "foreign_owner",
+        needClaimUntraced: true,
+      }),
+    );
   }
   if (!receipt.client_kind?.trim()) {
     throw new Error("无法确认本终端的客户端类型，请先在本终端启动坐席后再换席。");
   }
 
   const live = readLivePlaceholderTokens(opts.homeDir);
-  if (live.hasMismatch) {
-    throw new ForeignSeatOwnerError();
+  const matchingToken = live.tokens.find((tok) => sha256Hex(tok) === receipt.token_hash);
+  if (live.hasMismatch && !(sameIdentity && matchingToken)) {
+    throw new ForeignSeatOwnerError(
+      formatForeignSeatMessage({
+        homeDir: opts.homeDir,
+        currentStateDir: opts.stateDir,
+        receipt,
+        reason: "placeholder_mismatch",
+        needClaimUntraced: true,
+      }),
+    );
   }
-  if (live.tokens.length === 0 || live.hashes[0] !== receipt.token_hash) {
+  if (!matchingToken) {
     throw new Error("本终端未检测到匹配的在线坐席占位凭证，请先启动坐席后再换席。");
   }
 
   return {
-    leaseToken: live.tokens[0]!,
+    leaseToken: matchingToken,
     clientKind: receipt.client_kind,
     deviceFingerprint: receipt.device_fingerprint,
     leaseId: receipt.lease_id,
     accountCode: receipt.account_code,
   };
-}
-
-const PROTECTIVE_RATE_LIMIT_MARKERS = [
-  "TAKO_EMPLOYEE_LOOP_COOLDOWN",
-  "TAKO_CARPOOL_FAIR_SHARE_CAP",
-  "TAKO_ACCOUNT_RPM_PROTECTION",
-  "TAKO_ACCOUNT_CONCURRENCY_BUSY",
-  "TAKO_SEAT_SUBSCRIPTION_REQUIRED",
-  "TAKO_QUOTA_EXHAUSTED",
-  "SEAT_ACCESS_DENIED",
-  "NO_SEAT_AVAILABLE",
-] as const;
-
-function isProtectiveRateLimitCode(upper: string): boolean {
-  return PROTECTIVE_RATE_LIMIT_MARKERS.some((marker) => upper.includes(marker));
-}
-
-function classifyUnmarked429Body(body: string | undefined): UpstreamClassification {
-  const trimmed = (body ?? "").trim();
-  if (!trimmed.startsWith("{")) {
-    return { event: "rate_limited", canSwitch: false };
-  }
-  let parsed: {
-    error?: {
-      code?: unknown;
-      status?: string;
-      message?: string;
-      type?: string;
-      details?: Array<{ reason?: string }>;
-    };
-    code?: string;
-  };
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return { event: "rate_limited", canSwitch: false };
-  }
-  if (!parsed?.error || typeof parsed.error !== "object") {
-    return { event: "rate_limited", canSwitch: false };
-  }
-
-  const msgUpper = String(parsed.error.message ?? "").trim().toUpperCase();
-  const statusUpper = String(parsed.error.status ?? "").trim().toUpperCase();
-  const typeLower = String(parsed.error.type ?? "").trim().toLowerCase();
-  const codeUpper = String(parsed.error.code ?? "").trim().toUpperCase();
-  const topCodeUpper = String(parsed.code ?? "").trim().toUpperCase();
-
-  if (
-    typeLower === "tako_seat_error" ||
-    msgUpper.includes("TAKO_") ||
-    codeUpper.includes("TAKO_") ||
-    isProtectiveRateLimitCode(msgUpper) ||
-    isProtectiveRateLimitCode(codeUpper) ||
-    isProtectiveRateLimitCode(topCodeUpper)
-  ) {
-    return { event: "rate_limited", canSwitch: false };
-  }
-
-  if (statusUpper === "RESOURCE_EXHAUSTED") {
-    return { event: "quota_exhausted", canSwitch: true };
-  }
-  if (Array.isArray(parsed.error.details)) {
-    for (const detail of parsed.error.details) {
-      const reason = String(detail?.reason ?? "").trim().toUpperCase();
-      if (
-        reason === "QUOTA_EXCEEDED" ||
-        reason === "RATE_LIMIT_EXCEEDED" ||
-        reason === "MODEL_CAPACITY_EXHAUSTED" ||
-        reason === "USER_RATE_LIMIT_EXCEEDED"
-      ) {
-        return { event: "quota_exhausted", canSwitch: true };
-      }
-    }
-  }
-  if (codeUpper === "RATE_LIMIT_EXCEEDED" || codeUpper === "INSUFFICIENT_QUOTA" || codeUpper === "USAGE_LIMIT_REACHED") {
-    return { event: "quota_exhausted", canSwitch: true };
-  }
-  return { event: "rate_limited", canSwitch: false };
-}
-
-function isGatewayBilling403(errCode: string, bodyUpper: string): boolean {
-  for (const marker of [
-    "TAKO_SEAT_SUBSCRIPTION_REQUIRED",
-    "SEAT_SUBSCRIPTION_REQUIRED",
-    "TAKO_QUOTA_EXHAUSTED",
-    "QUOTA_EXHAUSTED",
-    "TAKO_DAILY_QUOTA_EXHAUSTED",
-    "DAILY_QUOTA_EXHAUSTED",
-    "TAKO_INSUFFICIENT_BALANCE",
-    "INSUFFICIENT_BALANCE",
-    "TAKO_USER_DISABLED",
-    "TAKO_TOKEN_REVOKED",
-    "TAKO_TOKEN_EXPIRED",
-    "TAKO_TOKEN_INVALID",
-    "TAKO_TOKEN_MISSING",
-    "TAKO_USER_NOT_FOUND",
-    "TAKO_MODEL_NOT_ALLOWED",
-  ]) {
-    if (errCode === marker || bodyUpper.includes(marker)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Classifies cloud-proxied error statuses, mirroring `agy-seat-gateway` (`cmd/tako-agy/session.go`).
- * Strictly separates switchable upstream Google quota exhaustion from auth failures (401),
- * permission/wallet blocks (403), gateway protective throttles (429 TAKO_*), and already-switched replies.
- */
-export function classifyUpstreamStatus(ev: BridgeStatusEvent): UpstreamClassification {
-  const headers = ev.headers ?? {};
-  const errCode = (headers["x-tako-seat-error-code"] ?? "").trim().toUpperCase();
-  const bodyUpper = (ev.body ?? "").toUpperCase();
-
-  switch (ev.statusCode) {
-    case 401:
-      return { event: "reauth_required", canSwitch: false };
-    case 403:
-      if (errCode === "UPSTREAM_FORBIDDEN") {
-        return { event: "", canSwitch: false };
-      }
-      if (errCode === "SEAT_ACCESS_DENIED" || bodyUpper.includes("SEAT_ACCESS_DENIED")) {
-        return { event: "access_denied", canSwitch: false };
-      }
-      if (
-        errCode === "TAKO_SEAT_CLOUD_ISOLATED" ||
-        errCode === "TAKO_UPSTREAM_HOST_NOT_ALLOWED" ||
-        errCode === "TAKO_WRONG_PROVIDER" ||
-        bodyUpper.includes("TAKO_SEAT_CLOUD_ISOLATED") ||
-        bodyUpper.includes("TAKO_UPSTREAM_HOST_NOT_ALLOWED")
-      ) {
-        return { event: "cloud_isolated", canSwitch: false };
-      }
-      if (isGatewayBilling403(errCode, bodyUpper)) {
-        return { event: "subscription_required", canSwitch: false };
-      }
-      return { event: "", canSwitch: false };
-    case 429: {
-      if ((headers["x-tako-seat-switched"] ?? "").trim().toLowerCase() === "true") {
-        return { event: "quota_exhausted", canSwitch: false };
-      }
-      const switchable = (headers["x-tako-seat-switchable"] ?? "").trim().toLowerCase();
-      if (switchable !== "") {
-        if (switchable === "true") {
-          return { event: "quota_exhausted", canSwitch: true };
-        }
-        if (isProtectiveRateLimitCode(errCode) || isProtectiveRateLimitCode(bodyUpper)) {
-          return { event: "rate_limited", canSwitch: false };
-        }
-        return { event: "quota_exhausted", canSwitch: false };
-      }
-      return classifyUnmarked429Body(ev.body);
-    }
-    default:
-      return { event: "", canSwitch: false };
-  }
 }

@@ -2,8 +2,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { resolve } from "node:path";
 import type { ResolvedSeatCredentials } from "./gateway-client";
+import { formatForeignSeatMessage, isSameSeatOwner } from "./ownership";
 import {
   ForeignSeatOwnerError,
   isPidAlive,
@@ -14,8 +14,10 @@ import { sha256Hex } from "./tokens";
 import type { ParsedFlags, SeatClientKind } from "./cli-args";
 import {
   clearSharedBridgeRecord,
+  findLiveSharedBridgeRecord,
   inspectSharedBridge,
   readSharedBridgeRecord,
+  removeSharedBridgeRecord,
   requestSharedBridgeControl,
   resolveSeatDaemonCommand,
   withSeatCoordLock,
@@ -251,23 +253,51 @@ export async function attachOrStartSharedBridge(
         if (inspected.mismatchReason === "gateway") {
           throw new Error("本机已有另一坐席网关地址的 Antigravity 窗口正在运行，请先关闭原窗口后再切换网关。");
         }
-        throw new ForeignSeatOwnerError("当前本机已有另一坐席配置正在运行，请先关闭原配置窗口后再启动。");
+        throw new ForeignSeatOwnerError(
+          formatForeignSeatMessage({
+            homeDir: creds.homeDir,
+            currentStateDir: creds.stateDir,
+            receipt: inspected.record
+              ? { owner: inspected.record.owner, state_dir: inspected.record.state_dir }
+              : undefined,
+            activePid: inspected.record?.pid,
+            reason: inspected.mismatchReason === "placeholder_mismatch" ? "placeholder_mismatch" : "foreign_owner",
+            needClaimUntraced: true,
+          }),
+        );
       }
 
       if (inspected.status === "stale") {
-        clearSharedBridgeRecord(creds.stateDir, inspected.record?.instance_id);
+        removeSharedBridgeRecord(creds.homeDir, creds.stateDir, inspected.record?.instance_id);
+        if (inspected.record?.state_dir && inspected.record.state_dir !== creds.stateDir) {
+          clearSharedBridgeRecord(inspected.record.state_dir, inspected.record.instance_id);
+        }
       }
 
       // Check whether another TAKO_HOME or foreground `tako agy seat bridge` holds the live seat lock
       const lockInfo = readSeatLockInfo(creds.homeDir);
       if (lockInfo && lockInfo.alive) {
-        const expectedOwner = sha256Hex(resolve(creds.stateDir));
-        if (lockInfo.owner && lockInfo.owner !== expectedOwner) {
-          throw new ForeignSeatOwnerError(
-            "本机 Antigravity 坐席登录文件正被另一配置（TAKO_HOME）的活跃坐席进程占用，请先关闭原配置窗口后再试。",
+        const expectedIdentity = creds.token ? sha256Hex(creds.token) : "";
+        if (lockInfo.identity && expectedIdentity && lockInfo.identity !== expectedIdentity) {
+          throw new PendingSeatReceiptError(
+            `本机已有另一 Tako 账号的活跃坐席进程正在运行（PID ${lockInfo.pid}），请先关闭原窗口并归还坐席后再切换账号。`,
           );
         }
-        throw new Error("本机 Antigravity 坐席登录文件正被另一前台坐席进程占用，请等待退出或先归还。");
+        if (lockInfo.owner && !isSameSeatOwner(lockInfo.owner, creds.stateDir, creds.homeDir)) {
+          throw new ForeignSeatOwnerError(
+            formatForeignSeatMessage({
+              homeDir: creds.homeDir,
+              currentStateDir: creds.stateDir,
+              receipt: { owner: lockInfo.owner, state_dir: lockInfo.state_dir },
+              activePid: lockInfo.pid,
+              reason: "foreign_owner",
+              needClaimUntraced: true,
+            }),
+          );
+        }
+        throw new Error(
+          `本机 Antigravity 坐席登录文件正被另一前台坐席进程占用（PID ${lockInfo.pid}），请等待退出或先归还。`,
+        );
       }
 
       const started = await spawnSharedBridgeDaemon(creds, flags, clientKind, sessionId);
@@ -338,11 +368,19 @@ export async function detachSharedBridgeSession(
 
 export async function stopIdleSharedBridgeOrDescribeActive(
   stateDir: string,
+  homeDir?: string,
 ): Promise<{ activeSessions: number }> {
-  const rec = readSharedBridgeRecord(stateDir);
+  const rec = homeDir ? findLiveSharedBridgeRecord(homeDir, stateDir) : readSharedBridgeRecord(stateDir);
   if (!rec) return { activeSessions: 0 };
   if (!isPidAlive(rec.pid)) {
-    clearSharedBridgeRecord(stateDir, rec.instance_id);
+    if (homeDir) {
+      removeSharedBridgeRecord(homeDir, stateDir, rec.instance_id);
+    } else {
+      clearSharedBridgeRecord(stateDir, rec.instance_id);
+    }
+    if (rec.state_dir && rec.state_dir !== stateDir) {
+      clearSharedBridgeRecord(rec.state_dir, rec.instance_id);
+    }
     return { activeSessions: 0 };
   }
   try {

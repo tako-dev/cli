@@ -69,6 +69,8 @@ export interface PlaceholderWriteResult {
 
 export interface RestoreOptions {
   claimUntraced?: boolean;
+  /** Verified receipt token_hash belonging to the same Tako user + gateway (allows cleaning legacy cross-stateDir placeholders). */
+  trustedTokenHash?: string;
   platform?: NodeJS.Platform;
   env?: Record<string, string | undefined>;
 }

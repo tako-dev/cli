@@ -9,6 +9,7 @@ import {
   verifySwitchReceipt,
   type ResolvedSeatCredentials,
 } from "./gateway-client";
+import { canonicalizeSeatPath, computeSeatOwnerHash } from "./ownership";
 import {
   acquireSeatLock,
   buildSeatReceipt,
@@ -22,6 +23,7 @@ import {
   applyCloudInstallationId,
   prepareDesktopAppStorage,
   restorePersonalOrClearPlaceholder,
+  sha256Hex,
   writePlaceholderTokens,
 } from "./tokens";
 import {
@@ -52,13 +54,21 @@ export async function runSeatSession(
   let lock: ReturnType<typeof acquireSeatLock> | null = null;
 
   try {
-    lock = acquireSeatLock(creds.homeDir);
+    const canonicalStateDir = canonicalizeSeatPath(creds.stateDir, creds.homeDir);
+    lock = acquireSeatLock(creds.homeDir, {
+      mode: "bridge",
+      owner: computeSeatOwnerHash(canonicalStateDir, creds.homeDir),
+      state_dir: canonicalStateDir,
+      gateway: sha256Hex(creds.gatewayUrl.replace(/\/+$/, "")),
+      identity: creds.token ? sha256Hex(creds.token) : "",
+    });
     const continuity = validateSessionContinuity({
       homeDir: creds.homeDir,
-      stateDir: creds.stateDir,
+      stateDir: canonicalStateDir,
       gatewayUrl: creds.gatewayUrl,
       takoToken: creds.token,
     });
+    const backupStateDir = continuity.backupStateDir ?? canonicalStateDir;
 
     const requestedAutoSwitch = !flags.noAutoSwitch;
     const lease = await acquireSeat(creds.gatewayUrl, creds.token, {
@@ -252,7 +262,8 @@ export async function runSeatSession(
       writeSeatReceipt(
         creds.homeDir,
         buildSeatReceipt({
-          stateDir: creds.stateDir,
+          stateDir: backupStateDir,
+          homeDir: creds.homeDir,
           gatewayUrl: creds.gatewayUrl,
           leaseToken: lease.lease_token,
           takoToken: creds.token,
@@ -264,16 +275,16 @@ export async function runSeatSession(
       );
       tokResult = writePlaceholderTokens(
         creds.homeDir,
-        creds.stateDir,
+        backupStateDir,
         lease.lease_token,
         lease.account_email,
       );
       injected = true;
-      applyCloudInstallationId(creds.homeDir, creds.stateDir, lease.installation_id);
+      applyCloudInstallationId(creds.homeDir, backupStateDir, lease.installation_id);
       if (clientKind === "hub" || clientKind === "ide") {
-        prepareDesktopAppStorage(creds.homeDir, creds.stateDir, lease.account_email, true);
+        prepareDesktopAppStorage(creds.homeDir, backupStateDir, lease.account_email, true);
       }
-      ca = SeatLocalCA.loadOrCreate(join(creds.stateDir, "ca"));
+      ca = SeatLocalCA.loadOrCreate(join(canonicalStateDir, "ca"));
       bridge = await startSeatLocalBridge({
         gatewayUrl: creds.gatewayUrl,
         leaseToken: lease.lease_token,
@@ -296,7 +307,7 @@ export async function runSeatSession(
       }
       if (injected) {
         try {
-          restorePersonalOrClearPlaceholder(creds.homeDir, creds.stateDir);
+          restorePersonalOrClearPlaceholder(creds.homeDir, backupStateDir);
         } catch {
           // best-effort rollback
         }
@@ -349,7 +360,7 @@ export async function runSeatSession(
       }
       if (flags.restoreOnExit || forceReleaseAndRestore) {
         try {
-          restorePersonalOrClearPlaceholder(creds.homeDir, creds.stateDir);
+          restorePersonalOrClearPlaceholder(creds.homeDir, backupStateDir);
         } catch (restoreErr) {
           console.error(
             `⚠ [Tako 云端席位] 退出时恢复个人登录态失败（${formatSeatError(restoreErr)}），请手动执行 \`tako agy seat restore-personal\`。`,

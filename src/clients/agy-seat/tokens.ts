@@ -312,7 +312,23 @@ export function restorePersonalOrClearPlaceholder(
 
   const livePlaceholders = readLivePlaceholderTokens(homeDir);
   const owned = isPlaceholderOwnedByStateDir(homeDir, stateDir);
-  if (livePlaceholders.hasMismatch || (livePlaceholders.hashes.length > 0 && !owned)) {
+  const manifest = readManifest(stateDir);
+  const trustedMatch = Boolean(
+    opts?.trustedTokenHash &&
+      !livePlaceholders.hasMismatch &&
+      livePlaceholders.hashes.length === 1 &&
+      livePlaceholders.hashes[0] === opts.trustedTokenHash,
+  );
+  const ownedMismatchRecovery = Boolean(
+    livePlaceholders.hasMismatch &&
+      manifest?.tokenHash &&
+      livePlaceholders.hashes.includes(manifest.tokenHash) &&
+      (claimUntraced || opts?.trustedTokenHash === manifest.tokenHash),
+  );
+  if (
+    (livePlaceholders.hasMismatch && !ownedMismatchRecovery) ||
+    (livePlaceholders.hashes.length > 0 && !owned && !trustedMatch && !ownedMismatchRecovery)
+  ) {
     if (!claimUntraced) {
       throw new UntracedSeatPlaceholderError();
     }
@@ -329,8 +345,21 @@ export function restorePersonalOrClearPlaceholder(
     return res;
   }
 
-  const manifest = readManifest(stateDir);
-  if (!manifest) return res;
+  if (!manifest) {
+    if (trustedMatch) {
+      for (const livePath of [p.cliUnifiedTokenPath, p.cliTokenPath, p.hubTokenPath]) {
+        const liveRaw = readOptionalText(livePath);
+        if (liveRaw !== null && isPlaceholderTokenContent(liveRaw)) {
+          if (safeUnlink(livePath)) res.clearedPlaceholders++;
+        }
+      }
+      const emptySession = readOptionalText(p.cliUnifiedSessionPath);
+      if (emptySession !== null && emptySession === "") {
+        safeUnlink(p.cliUnifiedSessionPath);
+      }
+    }
+    return res;
+  }
 
   const backupsToRemove: string[] = [];
   let keepUnifiedSessionForNewLogin = false;
