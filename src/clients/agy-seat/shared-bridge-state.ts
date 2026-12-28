@@ -1,15 +1,6 @@
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { ResolvedSeatCredentials } from "./gateway-client";
 import {
   describeReceiptSource,
@@ -17,6 +8,7 @@ import {
   isSameSeatOwner,
 } from "./ownership";
 import { isPidAlive, readSeatLockInfo, readSeatReceiptState } from "./session";
+import { seatCoordLockPath, withSeatCoordLock } from "./shared-bridge-protocol";
 import {
   atomicWriteFile,
   isPlaceholderOwnedByStateDir,
@@ -25,7 +17,7 @@ import {
   sha256Hex,
 } from "./storage";
 
-export { homeSharedBridgeRecordPath };
+export { homeSharedBridgeRecordPath, seatCoordLockPath, withSeatCoordLock };
 
 export interface SharedBridgeRecord {
   version: 1;
@@ -58,6 +50,10 @@ export interface SharedBridgeHealth {
   ok: boolean;
   ready: boolean;
   shutting_down?: boolean;
+  lease_valid?: boolean;
+  reauth_required?: boolean;
+  reauth_reason?: string;
+  reauth_at?: string;
   instance_id: string;
   pid: number;
   owner: string;
@@ -99,20 +95,19 @@ export interface SharedBridgeCandidate {
   source: "home" | "local";
 }
 
+export type SharedBridgeInvalidationReason = "reauth_required" | "lease_invalid" | "shutting_down";
+
 export interface SharedBridgeInspection {
-  status: "none" | "stale" | "mismatch" | "healthy";
+  status: "none" | "stale" | "mismatch" | "invalidated" | "healthy";
   record?: SharedBridgeRecord;
   staleRecords?: SharedBridgeRecord[];
   health?: SharedBridgeHealth;
   mismatchReason?: "owner" | "gateway" | "identity" | "placeholder_mismatch";
+  invalidationReason?: SharedBridgeInvalidationReason;
 }
 
 export function sharedBridgeRecordPath(stateDir: string): string {
   return join(stateDir, "shared-bridge.json");
-}
-
-export function seatCoordLockPath(homeDir: string): string {
-  return join(homeDir, ".gemini", ".tako-seat-gemini-coord.lock");
 }
 
 function readSharedBridgeRecordAtPath(path: string): SharedBridgeRecord | null {
@@ -216,95 +211,6 @@ export function removeSharedBridgeRecord(homeDir: string, stateDir: string, expe
   clearSharedBridgeRecordAtPath(homeSharedBridgeRecordPath(homeDir), expectedInstanceId);
 }
 
-export async function withSeatCoordLock<T>(
-  homeDir: string,
-  fn: () => Promise<T>,
-  opts?: { timeoutMs?: number; pollMs?: number },
-): Promise<T> {
-  const lockPath = seatCoordLockPath(homeDir);
-  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const timeoutMs = opts?.timeoutMs ?? 30_000;
-  const pollMs = opts?.pollMs ?? 50;
-  const deadline = Date.now() + timeoutMs;
-  const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
-
-  let acquired = false;
-  while (Date.now() <= deadline) {
-    try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      try {
-        writeFileSync(
-          fd,
-          JSON.stringify({ pid: process.pid, token: lockToken, created_at: new Date().toISOString() }) + "\n",
-          { encoding: "utf8" },
-        );
-      } finally {
-        closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
-        throw err;
-      }
-      let stale = false;
-      try {
-        const raw = readFileSync(lockPath, "utf8");
-        if (!raw.trim()) {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > 5_000) stale = true;
-        } else {
-          let parsed: { pid?: number; created_at?: string } | null = null;
-          try {
-            parsed = JSON.parse(raw) as { pid?: number; created_at?: string };
-          } catch {
-            // Corrupt/truncated lock JSON: reclaim after short grace window
-            const st = statSync(lockPath);
-            if (Date.now() - st.mtimeMs > 5_000) stale = true;
-          }
-          if (parsed) {
-            if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
-              stale = true;
-            } else {
-              const st = statSync(lockPath);
-              if (Date.now() - st.mtimeMs > 60_000) stale = true;
-            }
-          }
-        }
-      } catch {
-        // file may have been removed concurrently
-      }
-      if (stale) {
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // ignore race
-        }
-        continue;
-      }
-      await new Promise<void>((r) => setTimeout(r, pollMs));
-    }
-  }
-
-  if (!acquired) {
-    throw new Error("等待本机 Antigravity 坐席共享桥协调锁超时，请稍后重试。");
-  }
-
-  try {
-    return await fn();
-  } finally {
-    try {
-      const raw = readFileSync(lockPath, "utf8");
-      const parsed = JSON.parse(raw) as { pid?: number; token?: string };
-      if (parsed.pid === process.pid && parsed.token === lockToken) {
-        unlinkSync(lockPath);
-      }
-    } catch {
-      // ignore
-    }
-  }
-}
-
 export async function requestSharedBridgeControl<T = Record<string, unknown>>(opts: {
   port: number;
   secret: string;
@@ -356,8 +262,31 @@ export async function requestSharedBridgeControl<T = Record<string, unknown>>(op
   });
 }
 
-async function probeSharedBridgeHealth(rec: SharedBridgeRecord): Promise<SharedBridgeHealth | null> {
-  if (!isPidAlive(rec.pid)) return null;
+interface SharedBridgeProbeOutcome {
+  state: "healthy" | "invalidated" | "unreachable";
+  health?: SharedBridgeHealth;
+  invalidationReason?: SharedBridgeInvalidationReason;
+}
+
+export function classifySharedBridgeHealth(
+  health: SharedBridgeHealth,
+): { healthy: boolean; reason?: SharedBridgeInvalidationReason } {
+  if (health.reauth_required === true) {
+    return { healthy: false, reason: "reauth_required" };
+  }
+  if (health.lease_valid === false) {
+    return { healthy: false, reason: "lease_invalid" };
+  }
+  if (health.shutting_down === true || health.ok !== true || health.ready !== true) {
+    return { healthy: false, reason: "shutting_down" };
+  }
+  return { healthy: true };
+}
+
+export async function probeSharedBridgeHealthDetailed(
+  rec: SharedBridgeRecord,
+): Promise<SharedBridgeProbeOutcome> {
+  if (!isPidAlive(rec.pid)) return { state: "unreachable" };
   try {
     const resp = await requestSharedBridgeControl<SharedBridgeHealth>({
       port: rec.control_port,
@@ -366,20 +295,17 @@ async function probeSharedBridgeHealth(rec: SharedBridgeRecord): Promise<SharedB
       path: "/health",
       timeoutMs: 1_500,
     });
-    if (
-      resp.status === 200 &&
-      resp.data &&
-      resp.data.ok === true &&
-      resp.data.ready === true &&
-      !resp.data.shutting_down &&
-      resp.data.instance_id === rec.instance_id
-    ) {
-      return resp.data;
+    if (resp.status === 200 && resp.data && resp.data.instance_id === rec.instance_id) {
+      const check = classifySharedBridgeHealth(resp.data);
+      if (check.healthy) {
+        return { state: "healthy", health: resp.data };
+      }
+      return { state: "invalidated", health: resp.data, invalidationReason: check.reason ?? "shutting_down" };
     }
   } catch {
     // unreachable or unrelated process on reused PID/port
   }
-  return null;
+  return { state: "unreachable" };
 }
 
 export async function inspectSharedBridge(
@@ -391,18 +317,64 @@ export async function inspectSharedBridge(
 
   let matchedRec: SharedBridgeRecord | null = null;
   let health: SharedBridgeHealth | null = null;
+  let invalidatedCand: {
+    record: SharedBridgeRecord;
+    health: SharedBridgeHealth;
+    reason: SharedBridgeInvalidationReason;
+  } | null = null;
   const staleRecords: SharedBridgeRecord[] = [];
   for (const cand of candidates) {
-    const h = await probeSharedBridgeHealth(cand.record);
-    if (h) {
+    const probe = await probeSharedBridgeHealthDetailed(cand.record);
+    if (probe.state === "healthy" && probe.health) {
       matchedRec = cand.record;
-      health = h;
+      health = probe.health;
       break;
+    }
+    if (probe.state === "invalidated" && probe.health && probe.invalidationReason) {
+      if (!invalidatedCand) {
+        invalidatedCand = { record: cand.record, health: probe.health, reason: probe.invalidationReason };
+      } else {
+        staleRecords.push(cand.record);
+      }
+      continue;
     }
     staleRecords.push(cand.record);
   }
 
+  const expectedGateway = sha256Hex(creds.gatewayUrl.replace(/\/+$/, ""));
+  const expectedIdentity = creds.token ? sha256Hex(creds.token) : "";
+
   if (!matchedRec || !health) {
+    if (invalidatedCand) {
+      for (const other of candidates) {
+        if (other.record.instance_id !== invalidatedCand.record.instance_id) {
+          cleanupSharedBridgeCandidate(homeDir, creds.stateDir, other.record);
+        }
+      }
+      if (invalidatedCand.health.gateway !== expectedGateway) {
+        return {
+          status: "mismatch",
+          record: invalidatedCand.record,
+          health: invalidatedCand.health,
+          mismatchReason: "gateway",
+        };
+      }
+      if (!expectedIdentity || invalidatedCand.health.identity !== expectedIdentity) {
+        return {
+          status: "mismatch",
+          record: invalidatedCand.record,
+          health: invalidatedCand.health,
+          mismatchReason: "identity",
+        };
+      }
+      return {
+        status: "invalidated",
+        record: invalidatedCand.record,
+        health: invalidatedCand.health,
+        staleRecords: staleRecords.length > 0 ? staleRecords : undefined,
+        invalidationReason: invalidatedCand.reason,
+      };
+    }
     return { status: "stale", record: staleRecords[0], staleRecords };
   }
 
@@ -411,9 +383,6 @@ export async function inspectSharedBridge(
       cleanupSharedBridgeCandidate(homeDir, creds.stateDir, other.record);
     }
   }
-
-  const expectedGateway = sha256Hex(creds.gatewayUrl.replace(/\/+$/, ""));
-  const expectedIdentity = creds.token ? sha256Hex(creds.token) : "";
 
   if (health.gateway !== expectedGateway) {
     return { status: "mismatch", record: matchedRec, health, mismatchReason: "gateway" };

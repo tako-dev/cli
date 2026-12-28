@@ -116,3 +116,61 @@ export function isBlockedSeatNoProxyEntry(rawEntry: string): boolean {
   }
   return false;
 }
+
+export function splitHostPort(authority: string): { host: string; port: number } {
+  const trimmed = authority.trim();
+  const idx = trimmed.lastIndexOf(":");
+  if (idx > 0 && !trimmed.endsWith("]")) {
+    const port = Number(trimmed.slice(idx + 1));
+    if (Number.isFinite(port) && port > 0) {
+      return { host: trimmed.slice(0, idx).toLowerCase(), port };
+    }
+  }
+  return { host: trimmed.toLowerCase(), port: 443 };
+}
+
+/**
+ * Rewrites `access_token` query values to the URL-encoded active lease token and strips any
+ * client-injected `key` (Google API key) query parameters on intercepted hosts.
+ */
+export function sanitizeInterceptedPathAndQuery(
+  pathAndQuery: string,
+  leaseToken?: string,
+): { fullPath: string; pathOnly: string } {
+  const qIdx = pathAndQuery.indexOf("?");
+  if (qIdx === -1) {
+    return { fullPath: pathAndQuery, pathOnly: pathAndQuery };
+  }
+  const pathPart = pathAndQuery.slice(0, qIdx);
+  const queryPart = pathAndQuery.slice(qIdx + 1);
+  const encodedLease = leaseToken ? encodeURIComponent(leaseToken) : undefined;
+  const kept: string[] = [];
+
+  for (const part of queryPart.split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    const rawKey = eq > 0 ? part.slice(0, eq) : part;
+    const lowerKey = rawKey.toLowerCase();
+    if (lowerKey === "key") {
+      // Strip personal Google API keys from intercepted seat traffic
+      continue;
+    }
+    if (lowerKey === "access_token" && encodedLease !== undefined) {
+      kept.push(`${rawKey}=${encodedLease}`);
+      continue;
+    }
+    kept.push(part);
+  }
+
+  return {
+    fullPath: kept.length > 0 ? `${pathPart}?${kept.join("&")}` : pathPart,
+    pathOnly: pathPart,
+  };
+}
+
+export function isOAuthTokenRefreshEndpoint(targetHost: string, method: string, pathOnly: string): boolean {
+  if (targetHost !== "oauth2.googleapis.com") return false;
+  if (method.toUpperCase() !== "POST") return false;
+  const clean = pathOnly.replace(/\/+$/, "");
+  return clean === "/token" || clean === "/oauth2/v4/token";
+}
