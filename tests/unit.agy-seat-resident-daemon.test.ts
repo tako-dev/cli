@@ -435,7 +435,7 @@ describe("startResidentSeatDaemon lifecycle & resilience", () => {
     const handle = await startResidentSeatDaemon(
       parseSeatArgs(["--state-dir", join(home, "state"), "--no-placeholders"]),
       makeCreds(home, `http://127.0.0.1:${gwPort}`, "sk-test"),
-      { fetchFn: mockFetch, registerSignals: false, reacquireCooldownMs: 80, log: () => {} },
+      { fetchFn: mockFetch, registerSignals: false, reacquireCooldownMs: 500, log: () => {} },
     );
     handles.push(handle);
 
@@ -453,7 +453,7 @@ describe("startResidentSeatDaemon lifecycle & resilience", () => {
     expect(await sendViaBridge(handle.port, handle.caCertPath)).toBe(401);
     expect(acquireCount).toBe(2);
 
-    await new Promise((r) => setTimeout(r, 95));
+    await new Promise((r) => setTimeout(r, 550));
     expect(await sendViaBridge(handle.port, handle.caCertPath)).toBe(401);
     await waitFor(() => acquireCompleted === 3 && handle.getStatusSnapshot().ready === true, 3_000);
 

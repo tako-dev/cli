@@ -410,7 +410,7 @@ export async function startResidentSeatDaemon(
       client_os: clientOs,
       device_fingerprint: deviceFingerprint,
       lease_token: reuseToken || undefined,
-    }, fetchFn, { timeoutMs: releaseTimeoutMs });
+    }, fetchFn);
 
   const ensureLease = async (leaseOpts: { force?: boolean; invalidateCurrent?: boolean } = {}): Promise<boolean> => {
     if (shuttingDown) return false;
@@ -459,7 +459,10 @@ export async function startResidentSeatDaemon(
     };
     const run = doAcquire();
     inFlightLease = run;
-    void run.finally(() => { if (inFlightLease === run) inFlightLease = null; });
+    void run.finally(() => {
+      if (leaseOpts.invalidateCurrent) lastInvalidReacquireAtMs = Date.now();
+      if (inFlightLease === run) inFlightLease = null;
+    });
     return run;
   };
 
