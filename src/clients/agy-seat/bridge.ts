@@ -16,13 +16,7 @@ import {
 } from "./bridge-hosts";
 import { buildSeatNoProxyValue, deleteEnvKeysCaseInsensitive } from "./network";
 
-export {
-  BLOCKED_PRIVACY_HOSTS,
-  INTERCEPTED_GOOGLE_HOSTS,
-  STUB_EMPTY_HOSTS,
-  SWALLOW_TELEMETRY_HOSTS,
-  isBlockedAutoUpdateHost,
-};
+export { BLOCKED_PRIVACY_HOSTS, INTERCEPTED_GOOGLE_HOSTS, STUB_EMPTY_HOSTS, SWALLOW_TELEMETRY_HOSTS, isBlockedAutoUpdateHost };
 
 const HOP_BY_HOP_HEADERS = new Set<string>([
   "connection",
@@ -72,6 +66,7 @@ export interface SeatLocalBridge {
   readonly port: number;
   readonly caCertPath: string;
   updateLeaseToken(leaseToken: string | undefined): void;
+  getOpenSocketsCount(): number;
   close(): Promise<void>;
 }
 
@@ -151,6 +146,8 @@ export async function startSeatLocalBridge(opts: {
   gatewayUrl: string;
   leaseToken?: string;
   ca: SeatLocalCA;
+  bindPort?: number;
+  getHealthSnapshot?: () => Record<string, unknown>;
   beforeForward?: () => Promise<boolean | void> | boolean | void;
   onStatus?: (ev: BridgeStatusEvent) => void;
   onProxySuccess?: (leaseTokenHash?: string) => void;
@@ -218,7 +215,7 @@ export async function startSeatLocalBridge(opts: {
         }
 
         const seatHeaders = extractSeatHeaders(upRes.headers);
-        const isActionable = statusCode === 401 || statusCode === 403 || statusCode === 429;
+        const isActionable = statusCode === 401 || statusCode === 403 || statusCode === 429 || statusCode === 503;
         const hasSeatHeader = Boolean(seatHeaders["x-tako-seat-account"] || seatHeaders["x-tako-seat-switched"]);
 
         if (opts.onStatus && isActionable) {
@@ -537,11 +534,10 @@ export async function startSeatLocalBridge(opts: {
         return;
       }
 
-      if (method === "GET" && target === "/__tako_seat_health") {
-        const body = JSON.stringify({ ok: true, service: "tako-cli-seat-bridge" });
-        clientSocket.end(
-          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
-        );
+      const targetPath = target.split("?", 1)[0] || target;
+      if (method === "GET" && (targetPath === "/__tako_seat_health" || targetPath === "/__seat_bridge_health")) {
+        const body = JSON.stringify(opts.getHealthSnapshot?.() ?? { ok: true, service: "tako-cli-seat-bridge" });
+        clientSocket.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
         return;
       }
 
@@ -553,7 +549,7 @@ export async function startSeatLocalBridge(opts: {
 
   await new Promise<void>((resolveListen, rejectListen) => {
     proxyServer.once("error", rejectListen);
-    proxyServer.listen(0, "127.0.0.1", () => {
+    proxyServer.listen(opts.bindPort ?? 0, "127.0.0.1", () => {
       proxyServer.off("error", rejectListen);
       resolveListen();
     });
@@ -570,6 +566,7 @@ export async function startSeatLocalBridge(opts: {
       activeLeaseToken = nextToken;
       activeLeaseTokenHash = hashLeaseToken(nextToken);
     },
+    getOpenSocketsCount: () => openSockets.size,
     async close() {
       for (const s of openSockets) { try { s.destroy(); } catch {} }
       const endpoints = await Promise.all([...mitmEndpoints.values()].map((p) => p.catch(() => null)));
