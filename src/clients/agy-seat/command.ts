@@ -35,13 +35,8 @@ import {
   UntracedSeatPlaceholderError,
   type RestoreResult,
 } from "./tokens";
-import {
-  formatSeatError,
-  outputError,
-  parseSeatArgs,
-  printSeatHelp,
-  waitForSeatErrorAck,
-} from "./cli-args";
+import { formatSeatError, outputError, parseSeatArgs, printSeatHelp, waitForSeatErrorAck } from "./cli-args";
+import { runResidentSeatDaemon } from "./resident-daemon";
 import { runSeatSession, type RunSeatSessionOptions } from "./runner";
 import { runSharedBridgeDaemon, stopIdleSharedBridgeOrDescribeActive } from "./shared-bridge";
 import { inspectAgySeatShim, installAgySeatShim, restoreAgySeatShim } from "./shim";
@@ -49,20 +44,8 @@ import { inspectAgySeatShim, installAgySeatShim, restoreAgySeatShim } from "./sh
 export { findDesktopAntigravityBinary, formatSeatError, type SeatClientKind } from "./cli-args";
 
 const KNOWN_SUBCOMMANDS = new Set([
-  "start",
-  "bridge",
-  "_bridge-daemon",
-  "carpool",
-  "hall",
-  "switch",
-  "status",
-  "release",
-  "inspect-personal",
-  "restore-personal",
-  "shim",
-  "help",
-  "-h",
-  "--help",
+  "start", "bridge", "daemon", "_bridge-daemon", "carpool", "hall", "switch", "status",
+  "release", "inspect-personal", "restore-personal", "shim", "help", "-h", "--help",
 ]);
 
 export function formatRestorePersonalMessage(res: RestoreResult, forgotLease: boolean): string {
@@ -108,7 +91,12 @@ export async function runAgySeatCommand(
     return runSharedBridgeDaemon();
   }
 
-  const flags = parseSeatArgs(rest);
+  let flags;
+  try {
+    flags = parseSeatArgs(rest);
+  } catch (err) {
+    return outputError(rest.includes("--json"), err);
+  }
   if (sub === "help" || flags.help) {
     printSeatHelp();
     return 0;
@@ -277,6 +265,9 @@ export async function runAgySeatCommand(
   }
 
   const creds = resolveSeatCredentials({ token: flags.token, gatewayUrl: flags.gatewayUrl });
+  if (sub === "daemon" || (sub === "bridge" && (flags.daemon || flags.keepAlive))) {
+    return runResidentSeatDaemon(flags, creds);
+  }
 
   if (sub === "carpool" || sub === "hall") {
     try {

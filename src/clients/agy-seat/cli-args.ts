@@ -9,12 +9,26 @@ export interface ParsedFlags {
   extraArgs: string[];
   gatewayUrl?: string;
   token?: string;
+  tokenFile?: string;
   binPath?: string;
   client?: string;
   account?: string;
   invite?: string;
+  inviteFile?: string;
   provider?: string;
   leaseToken?: string;
+  profile?: string;
+  port?: number;
+  stateDir?: string;
+  statusFile?: string;
+  placeholderHome?: string;
+  placeholderEmail?: string;
+  noPlaceholders: boolean;
+  keepAlive: boolean;
+  daemon: boolean;
+  renewIntervalMs?: number;
+  retryIntervalMs?: number;
+  heartbeatMs?: number;
   noAutoSwitch: boolean;
   noSkipPermissions: boolean;
   forgetLease: boolean;
@@ -80,7 +94,8 @@ export function printSeatHelp(): void {
   tako agy seat                                           # 交互式云端坐席 TUI 选车面板（TTY）
   tako agy seat start [cli|hub|ide] [选项] [-- <客户端参数...>]
   tako agy --seat [--restore-on-exit] [--release-on-exit] [-- <agy 参数...>]
-  tako agy seat bridge [--client cli|hub|ide] [--json] [--restore-on-exit] [--release-on-exit]
+  tako agy seat bridge [--client cli|hub|ide] [--daemon|--keep-alive] [--json] [--restore-on-exit] [--release-on-exit]
+  tako agy seat daemon [--profile NAME] [--port N] [--state-dir PATH] [--token-file PATH] [选项]
   tako agy seat carpool [--provider all|gemini|gpt] [--json]
   tako agy seat switch [account_code|auto] [--invite CODE] [--json]
   tako agy seat status [--json]
@@ -92,8 +107,21 @@ export function printSeatHelp(): void {
 选项:
   --gateway <URL>      覆盖席位网关地址（默认 https://seat.shiroha.tech）
   --token <sk-...>     显式指定 Tako API Token（默认自动复用 ~/.tako/config.json）
+  --token-file <PATH>  常驻 daemon 动态读取 Tako API Token 文件（支持热轮换）
   --account <CODE>     可选指定拼车车号（留空自动优选高余量车位）
   --invite <CODE>      可选私密拼车房邀请码
+  --invite-file <PATH> 常驻 daemon 动态读取私密拼车房邀请码文件
+  --profile <NAME>     常驻 daemon 隔离实例名（用于稳定设备指纹与状态上报）
+  --port <N>           常驻 daemon 固定本地监听端口（0..65535，默认 0 随机）
+  --state-dir <PATH>   覆盖坐席状态目录（CA / lease.json / status.json）
+  --status-file <PATH> 覆盖 status.json 写入路径
+  --placeholder-home <PATH>  占位凭据目录（默认 HOME）
+  --placeholder-email <EMAIL> 占位凭据 id_token_email
+  --no-placeholders    禁用三文件占位凭据自动守护
+  --keep-alive, --daemon  以 headless 常驻守护模式运行（忽略 stdin EOF）
+  --renew-interval-ms <MS>   主动续租间隔（默认 600000）
+  --retry-interval-ms <MS>   空池/断租重试间隔（默认 30000）
+  --heartbeat-ms <MS>  状态心跳刷盘间隔（默认 10000）
   --no-auto-switch     禁用额度见底自动零重启换席
   --no-skip-permissions  禁用默认 --dangerously-skip-permissions 跳过权限确认
   --bin <PATH>         覆盖本地 agy / Antigravity 可执行文件路径
@@ -107,10 +135,35 @@ export function printSeatHelp(): void {
   凭据读取优先级: --token -> TAKO_SEAT_API_KEY -> TAKO_API_KEY -> ~/.tako/config.json`);
 }
 
+function parsePortFlag(raw: string | undefined): number {
+  if (raw === undefined || !/^\d+$/.test(raw.trim())) {
+    throw new Error(`非法 --port 参数: ${raw ?? ""}（必须是 0..65535 的整数）`);
+  }
+  const n = Number(raw.trim());
+  if (!Number.isInteger(n) || n < 0 || n > 65535) {
+    throw new Error(`非法 --port 参数: ${raw}（必须是 0..65535 的整数）`);
+  }
+  return n;
+}
+
+function parsePositiveMsFlag(flagName: string, raw: string | undefined): number {
+  if (raw === undefined || !/^\d+$/.test(raw.trim())) {
+    throw new Error(`非法 ${flagName} 参数: ${raw ?? ""}（必须是正整数毫秒）`);
+  }
+  const n = Number(raw.trim());
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`非法 ${flagName} 参数: ${raw}（必须是正整数毫秒）`);
+  }
+  return n;
+}
+
 export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
   const out: ParsedFlags = {
     positional: [],
     extraArgs: [],
+    noPlaceholders: false,
+    keepAlive: false,
+    daemon: false,
     noAutoSwitch: false,
     noSkipPermissions: false,
     forgetLease: false,
@@ -144,6 +197,12 @@ export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
       out.noAutoSwitch = true;
     } else if (a === "--no-skip-permissions") {
       out.noSkipPermissions = true;
+    } else if (a === "--no-placeholders") {
+      out.noPlaceholders = true;
+    } else if (a === "--keep-alive") {
+      out.keepAlive = true;
+    } else if (a === "--daemon") {
+      out.daemon = true;
     } else if (a === "--dangerously-skip-permissions") {
       out.extraArgs.push(a);
     } else if (a === "--forget-lease") {
@@ -154,6 +213,8 @@ export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
       out.gatewayUrl = rawArgs[++i];
     } else if (a === "--token" && i + 1 < rawArgs.length) {
       out.token = rawArgs[++i];
+    } else if (a === "--token-file" && i + 1 < rawArgs.length) {
+      out.tokenFile = rawArgs[++i];
     } else if (a === "--bin" && i + 1 < rawArgs.length) {
       out.binPath = rawArgs[++i];
     } else if (a === "--client" && i + 1 < rawArgs.length) {
@@ -162,10 +223,30 @@ export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
       out.account = rawArgs[++i];
     } else if (a === "--invite" && i + 1 < rawArgs.length) {
       out.invite = rawArgs[++i];
+    } else if (a === "--invite-file" && i + 1 < rawArgs.length) {
+      out.inviteFile = rawArgs[++i];
     } else if (a === "--provider" && i + 1 < rawArgs.length) {
       out.provider = rawArgs[++i];
     } else if (a === "--lease-token" && i + 1 < rawArgs.length) {
       out.leaseToken = rawArgs[++i];
+    } else if (a === "--profile" && i + 1 < rawArgs.length) {
+      out.profile = rawArgs[++i];
+    } else if (a === "--port") {
+      out.port = parsePortFlag(rawArgs[++i]);
+    } else if (a === "--state-dir" && i + 1 < rawArgs.length) {
+      out.stateDir = rawArgs[++i];
+    } else if (a === "--status-file" && i + 1 < rawArgs.length) {
+      out.statusFile = rawArgs[++i];
+    } else if (a === "--placeholder-home" && i + 1 < rawArgs.length) {
+      out.placeholderHome = rawArgs[++i];
+    } else if (a === "--placeholder-email" && i + 1 < rawArgs.length) {
+      out.placeholderEmail = rawArgs[++i];
+    } else if (a === "--renew-interval-ms") {
+      out.renewIntervalMs = parsePositiveMsFlag("--renew-interval-ms", rawArgs[++i]);
+    } else if (a === "--retry-interval-ms") {
+      out.retryIntervalMs = parsePositiveMsFlag("--retry-interval-ms", rawArgs[++i]);
+    } else if (a === "--heartbeat-ms") {
+      out.heartbeatMs = parsePositiveMsFlag("--heartbeat-ms", rawArgs[++i]);
     } else {
       out.positional.push(a);
     }
