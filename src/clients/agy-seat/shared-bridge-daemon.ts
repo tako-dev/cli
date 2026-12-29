@@ -23,6 +23,7 @@ import {
 } from "./tokens";
 import { gatewayClientKind, normalizeClientOs } from "./cli-args";
 import {
+  currentBridgeCliVersion,
   persistSharedBridgeRecord,
   removeSharedBridgeRecord,
   withSeatCoordLock,
@@ -147,17 +148,20 @@ export async function runSharedBridgeDaemon(): Promise<number> {
     let tokResult: PlaceholderWriteResult;
     let ca: SeatLocalCA;
 
-    const buildRecord = (): SharedBridgeRecord => ({
-      version: 1, instance_id: instanceId, pid: process.pid, owner: ownerHash,
-      state_dir: canonicalStateDir, gateway: gatewayHash, identity: identityHash,
-      device_fingerprint: deviceFp, proxy_url: bridge!.proxyUrl, control_port: controlPort,
-      bridge_secret: bridgeSecret, ca_cert_path: ca.certPath, ca_bundle_path: ca.bundlePath,
-      lease_id: currentLeaseId, lease_token_hash: leaseTokenHash, account_code: currentAccount,
-      account_email: currentAccountEmail, slot_no: currentSlotNo, max_seats: currentMaxSeats,
-      auto_switch: autoSwitchEnabled, remain_cny: currentRemainCny,
-      personal_backed_up: tokResult.personalBackedUp, desktop_prepared: desktopPrepared,
-      started_at: startedAt,
-    });
+    const buildRecord = (): SharedBridgeRecord => {
+      const cliVersion = currentBridgeCliVersion();
+      return {
+        version: 1, ...(cliVersion ? { cli_version: cliVersion } : {}), instance_id: instanceId, pid: process.pid, owner: ownerHash,
+        state_dir: canonicalStateDir, gateway: gatewayHash, identity: identityHash,
+        device_fingerprint: deviceFp, proxy_url: bridge!.proxyUrl, control_port: controlPort,
+        bridge_secret: bridgeSecret, ca_cert_path: ca.certPath, ca_bundle_path: ca.bundlePath,
+        lease_id: currentLeaseId, lease_token_hash: leaseTokenHash, account_code: currentAccount,
+        account_email: currentAccountEmail, slot_no: currentSlotNo, max_seats: currentMaxSeats,
+        auto_switch: autoSwitchEnabled, remain_cny: currentRemainCny,
+        personal_backed_up: tokResult.personalBackedUp, desktop_prepared: desktopPrepared,
+        started_at: startedAt,
+      };
+    };
 
     const persistRecord = () => {
       if (shuttingDown || reauthRequired || !bridge || controlPort <= 0) return;

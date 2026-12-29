@@ -196,12 +196,22 @@ export function acquireSeatLock(
         } else {
           const parsed = JSON.parse(raw) as { pid?: number; mode?: string };
           if (typeof parsed.mode === "string") existingMode = parsed.mode;
-          if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
+          if (
+            typeof parsed.pid !== "number" ||
+            !Number.isInteger(parsed.pid) ||
+            parsed.pid <= 0 ||
+            !isPidAlive(parsed.pid)
+          ) {
             stale = true;
           }
         }
       } catch {
-        stale = false;
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 5_000) stale = true;
+        } catch {
+          stale = false;
+        }
       }
       if (stale && attempt === 0) {
         try {

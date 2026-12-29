@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { unlinkSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -18,7 +18,9 @@ import type { ParsedFlags, SeatClientKind } from "./cli-args";
 import {
   cleanupSharedBridgeCandidate,
   collectSharedBridgeCandidates,
+  currentBridgeCliVersion,
   inspectSharedBridge,
+  isSharedBridgeVersionOutdated,
   probeSharedBridgeHealthDetailed,
   requestSharedBridgeControl,
   resolveSeatDaemonCommand,
@@ -188,12 +190,33 @@ async function spawnSharedBridgeDaemon(
   }
 }
 
+const SEAT_PROCESS_CMD_RE = /\b(?:tako|bun|node|deno|agy|antigravity|seat)\b/i;
+
+function isLikelyStaleRecycledSeatLockPid(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  if (process.platform === "win32") return false;
+  try {
+    const res = spawnSync("ps", ["-p", String(pid), "-o", "command="], {
+      encoding: "utf8",
+      timeout: 1_000,
+    });
+    if (res.status !== 0) return false;
+    const cmdLine = (res.stdout || "").trim();
+    if (!cmdLine) return false;
+    return !SEAT_PROCESS_CMD_RE.test(cmdLine);
+  } catch {
+    return false;
+  }
+}
+
 export async function attachOrStartSharedBridge(
   creds: ResolvedSeatCredentials,
   flags: ParsedFlags,
   clientKind: SeatClientKind,
+  opts?: { currentCliVersion?: string },
 ): Promise<AttachedSharedBridgeHandle> {
   const sessionId = randomUUID();
+  const currentVersion = opts?.currentCliVersion ?? currentBridgeCliVersion();
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const outcome = await withSeatCoordLock(creds.homeDir, async () => {
@@ -225,6 +248,17 @@ export async function attachOrStartSharedBridge(
             shouldTerminateAndReacquire = true;
             terminationReason = gwCheck.reason ?? "gateway_lease_inactive";
           }
+        } else if (
+          (inspected.health.active_sessions ?? 0) === 0 &&
+          isSharedBridgeVersionOutdated(
+            inspected.health.cli_version ?? inspected.record.cli_version,
+            currentVersion,
+          )
+        ) {
+          // Upgrade idle legacy/older-version shared bridges automatically after CLI updates.
+          // Active bridges with a valid lease keep serving existing windows without disruption.
+          shouldTerminateAndReacquire = true;
+          terminationReason = "cli_version_upgrade";
         }
 
         if (shouldTerminateAndReacquire) {
@@ -348,6 +382,21 @@ export async function attachOrStartSharedBridge(
 
       // Check whether another TAKO_HOME or foreground `tako agy seat bridge` holds the live seat lock
       let lockInfo = readSeatLockInfo(creds.homeDir);
+      if (lockInfo && !lockInfo.alive) {
+        try {
+          unlinkSync(seatLockPath(creds.homeDir));
+        } catch {
+          // ignore race
+        }
+        lockInfo = readSeatLockInfo(creds.homeDir);
+      } else if (lockInfo && lockInfo.alive && isLikelyStaleRecycledSeatLockPid(lockInfo.pid)) {
+        try {
+          unlinkSync(seatLockPath(creds.homeDir));
+        } catch {
+          // ignore race
+        }
+        lockInfo = readSeatLockInfo(creds.homeDir);
+      }
       if (lockInfo && lockInfo.alive) {
         const expectedGateway = sha256Hex(creds.gatewayUrl.replace(/\/+$/, ""));
         const expectedIdentity = creds.token ? sha256Hex(creds.token) : "";

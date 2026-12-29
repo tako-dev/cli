@@ -7,6 +7,7 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { Box, Text, useInput, useStdout } from "ink";
 import { getClientLaunchOptions } from "../../../clients/base";
+import { agySeatMenuArgs } from "../../../clients/agy";
 import { GROK_DEFAULT_MODEL } from "../../../clients/grok";
 import { PI_DEFAULT_MODEL } from "../../../clients/pi";
 import { installAtVersion } from "../../../installer-versions";
@@ -25,13 +26,9 @@ import type { LauncherClientData, LauncherLoadResult, LauncherResult } from "../
 import { nextLauncherFocus, type LauncherFocus } from "../launcher-keys";
 import { ProviderPicker, GroupPicker } from "./LauncherPickers";
 import {
-  CLIENT_STYLE,
-  DEFAULT_STYLE,
-  LauncherClientTabs,
-  LauncherFooter,
-  LauncherOptionsSection,
-  ProviderBadge,
-  QuotaLine,
+  CLIENT_STYLE, DEFAULT_STYLE, LauncherClientTabs, LauncherFooter,
+  LauncherOptionsSection, ProviderBadge, QuotaLine,
+  computeLauncherLayout, sliceVisibleProjects,
 } from "./LauncherChrome";
 import {
   LauncherSessionDetail,
@@ -126,10 +123,17 @@ function LauncherViewInner({
   const seatAllowed = seatAccess.allowed;
   const agySeat = useAgySeatMode(isAgy, seatAllowed, { accessStatus: seatAccess.status, accessNotice: seatAccess.notice, cachedAllowed: seatAccess.preservedFromCacheOrConfig, cachedDenied: seatAccess.cachedDenied });
   const showProvider = !(isAgy && agySeat.mode !== "proxy");
+  const isAgyNativeMode = isAgy && agySeat.mode !== "proxy";
   const optionRows = React.useMemo(() => {
     const rows = buildOptionRows(options, zh);
     return isAgy ? buildAgyOptionRows(rows, agySeat.mode, zh) : rows;
   }, [options, zh, isAgy, agySeat.mode]);
+  const showInstallBanner = !pickingProvider && !pickingGroup && isInstalled === false;
+  const layout = computeLauncherLayout({
+    rows, columns, optionRowCount: optionRows.length, hasProviders,
+    showInstallBanner, hasSeatNotice: Boolean(isAgy && agySeat.notice),
+  });
+  const visibleProjects = sliceVisibleProjects(projects, projectIdx, layout.maxProjects);
   const provName = currentProv?.name || (zh ? "未配置" : "N/A");
 
   const [quota, setQuota] = useState<OfficialQuota | null>(null);
@@ -369,7 +373,7 @@ function LauncherViewInner({
     if (input === "e" && isAgy) { agySeat.toggleMode(); return; }
     if (input === "o" && isAgy && seatAllowed) { agySeat.openPurchasePage(); return; }
     if (input === "v") { onResult({ type: "client-versions", clientId: current.client.id }); return; }
-    if (input === "m") { openGroupPicker("model"); return; }
+    if (input === "m") { if (!isAgyNativeMode) openGroupPicker("model"); return; }
     if (input === "i" && isInstalled === false) { void triggerInstall(false); return; }
 
     const num = parseInt(input, 10);
@@ -413,7 +417,7 @@ function LauncherViewInner({
         });
       } else if (row.kind === "seat-mode") { agySeat.toggleMode();
       } else if (row.kind === "group") {
-        openGroupPicker(row.group);
+        if (row.group !== "model" || !isAgyNativeMode) openGroupPicker(row.group);
       } else {
         setPickerIdx(provIdx);
         setPickingProvider(true);
@@ -425,64 +429,57 @@ function LauncherViewInner({
       if (focus === "options" && optionRows.length > 0) {
         const row = optionRows[optionIdx];
         if (row.kind === "seat-mode") { agySeat.toggleMode(); return; }
-        if (row.kind === "group") { openGroupPicker(row.group); return; }
+        if (row.kind === "group") { if (row.group !== "model" || !isAgyNativeMode) openGroupPicker(row.group); return; }
         if (row.kind === "provider") { setPickerIdx(provIdx); setPickingProvider(true); return; }
       }
-      if (isInstalled === false) {
-        void triggerInstall(true);
-        return;
-      }
+      if (isInstalled === false) { void triggerInstall(true); return; }
       const project = projects[projectIdx];
       const selected = selectedArgs({ launchOptions: options, enabled });
+      const launchArgs = isAgyNativeMode ? agySeatMenuArgs(selected.args) : selected.args;
       if (isAgy && seatAllowed && agySeat.mode === "cloud") {
         if (agySeat.loaded && agySeat.totalSeats <= 0) { agySeat.showNeedSeatNotice(zh); return; }
-        onResult({ type: "seat-launch", client: "cli", projectPath: project.path, restoreOnExit: true, args: selected.args, selectedOptionIds: selected.selectedOptionIds }); return;
+        onResult({ type: "seat-launch", client: "cli", projectPath: project.path, restoreOnExit: true, args: launchArgs, selectedOptionIds: selected.selectedOptionIds }); return;
       }
-      onResult({ type: "launch", clientId: current.client.id, projectPath: project.path, ...selected, ...(isAgy && agySeat.mode === "local" ? { directPersonal: true } : {}) });
+      onResult({ type: "launch", clientId: current.client.id, projectPath: project.path, ...selected, args: launchArgs, ...(isAgy && agySeat.mode === "local" ? { directPersonal: true } : {}) });
     }
   }, [
     installingClient, focus, clientIdx, projectIdx, optionIdx, provIdx, provs, current, projects,
     options, optionRows, enabled, clients, onResult, zh, pickingGroup, pickingProvider, pickerIdx,
-    pickCounts, modelQuery, openGroupPicker, enterSearchFocus, triggerInstall, isInstalled, sessionSearch, isAgy, seatAllowed, showProvider, agySeat,
+    pickCounts, modelQuery, openGroupPicker, enterSearchFocus, triggerInstall, isInstalled, sessionSearch, isAgy, isAgyNativeMode, seatAllowed, showProvider, agySeat,
   ]));
 
   return (
     <Box flexDirection="column" paddingX={0} paddingY={0}>
       <Box flexDirection="column" borderStyle="round" borderColor={focus === "search" ? "cyan" : cs.color} paddingX={1} paddingY={0}>
         {/* Header */}
-        <Box justifyContent="space-between">
-          <Box gap={1}>
-            <Text bold>🐙 Tako</Text>
-            <Text dimColor>v{VERSION}</Text>
+        <Box justifyContent="space-between" overflow="hidden">
+          <Box gap={1} overflow="hidden" flexShrink={0}>
+            <Text bold wrap="truncate-end">🐙 Tako</Text>
+            <Text dimColor wrap="truncate-end">v{VERSION}</Text>
             <Text dimColor>│</Text>
             <ProviderBadge provider={currentProv} agyMode={isAgy ? agySeat.mode : undefined} zh={zh} />
           </Box>
-          <Box>
-            {provMsg && <Text color={provMsg.startsWith("✗") || provMsg.startsWith("⚠") ? "yellow" : "green"}>{provMsg}</Text>}
+          <Box marginLeft={1} flexShrink={1} overflow="hidden">
+            {provMsg && <Text color={provMsg.startsWith("✗") || provMsg.startsWith("⚠") ? "yellow" : "green"} wrap="truncate-end">{provMsg}</Text>}
             {!provMsg && quota && <QuotaLine quota={quota} zh={zh} />}
           </Box>
         </Box>
 
         {!hasProviders && (
-          <Box marginTop={1} justifyContent="center" gap={1}>
+          <Box marginTop={rows <= 22 ? 0 : 1} justifyContent="center" gap={1} overflow="hidden">
             <Text color="yellow">⚠</Text>
-            <Text dimColor>
-              {zh
-                ? "未配置服务商 — 按 c 添加 API Key 或 p 管理服务商"
-                : "No provider configured — press c for API Key or p to manage"}
+            <Text dimColor wrap="truncate-end">
+              {zh ? "未配置服务商 — 按 c 添加 API Key 或 p 管理服务商" : "No provider configured — press c for API Key or p to manage"}
             </Text>
           </Box>
         )}
 
         {focus !== "search" && (
           <LauncherClientTabs
-            clients={clients}
-            clientIdx={clientIdx}
-            color={cs.color}
-            showInstallBanner={!pickingProvider && !pickingGroup && isInstalled === false}
+            clients={clients} clientIdx={clientIdx} color={cs.color}
+            showInstallBanner={showInstallBanner}
             installing={installingClient === current.client.id}
-            clientName={current.client.name}
-            zh={zh}
+            clientName={current.client.name} compact={layout.compactTabs} zh={zh}
           />
         )}
 
@@ -490,32 +487,23 @@ function LauncherViewInner({
           <ProviderPicker provs={provs} provIdx={provIdx} pickerIdx={pickerIdx} color={cs.color} zh={zh} />
         ) : pickingGroup ? (
           <GroupPicker
-            group={pickingGroup}
-            options={options}
-            enabled={enabled}
-            pickerIdx={pickerIdx}
-            color={cs.color}
-            zh={zh}
-            pickCounts={pickCounts}
-            query={modelQuery}
+            group={pickingGroup} options={options} enabled={enabled} pickerIdx={pickerIdx}
+            color={cs.color} zh={zh} pickCounts={pickCounts} query={modelQuery}
           />
         ) : (
           <>
-            <LauncherSessionSearchBox
-              active={focus === "search"}
-              sessionQuery={sessionSearch.sessionQuery}
-              indexingSessions={sessionSearch.indexingSessions}
-              sessionIndexError={sessionSearch.sessionIndexError}
-              columns={columns}
-              zh={zh}
-            />
+            {(focus === "search" || layout.searchBoxVisible) && (
+              <LauncherSessionSearchBox
+                active={focus === "search"} sessionQuery={sessionSearch.sessionQuery}
+                indexingSessions={sessionSearch.indexingSessions}
+                sessionIndexError={sessionSearch.sessionIndexError} columns={columns} zh={zh}
+              />
+            )}
 
             {sessionSearch.sessionDetailKey && sessionSearch.sessionDetail ? (
               <LauncherSessionDetail
                 sessionDetailKey={sessionSearch.sessionDetailKey}
-                sessionDetail={sessionSearch.sessionDetail}
-                columns={columns}
-                zh={zh}
+                sessionDetail={sessionSearch.sessionDetail} columns={columns} zh={zh}
               />
             ) : focus === "search" ? (
               <LauncherSessionResults
@@ -524,24 +512,19 @@ function LauncherViewInner({
                 sessionPageSize={sessionSearch.sessionPageSize}
                 sessionResultsLength={sessionSearch.sessionResults.length}
                 sessionHasMore={sessionSearch.sessionHasMore}
-                sessionIdx={sessionSearch.sessionIdx}
-                columns={columns}
-                zh={zh}
+                sessionIdx={sessionSearch.sessionIdx} columns={columns} zh={zh}
               />
             ) : (
-              projects.map((p, i) => {
-                const focused = focus === "projects" && i === projectIdx;
+              visibleProjects.items.map((p, i) => {
+                const realIdx = visibleProjects.start + i;
+                const focused = focus === "projects" && realIdx === projectIdx;
                 return (
-                  <Box key={i} paddingLeft={1}>
-                    <Box flexGrow={1} gap={1}>
-                      <Text color={focused ? cs.color : undefined} bold={focused}>
-                        {focused ? "▸" : " "}
-                      </Text>
-                      <Text bold={focused} color={focused ? cs.color : undefined}>
-                        {p.label}
-                      </Text>
+                  <Box key={realIdx} paddingLeft={1} overflow="hidden">
+                    <Box flexGrow={1} gap={1} overflow="hidden">
+                      <Text color={focused ? cs.color : undefined} bold={focused}>{focused ? "▸" : " "}</Text>
+                      <Text bold={focused} color={focused ? cs.color : undefined} wrap="truncate-end">{p.label}</Text>
                     </Box>
-                    {p.hint ? <Text dimColor>{p.hint}</Text> : null}
+                    {p.hint ? <Box marginLeft={1} flexShrink={1} overflow="hidden"><Text dimColor wrap="truncate-end">{p.hint}</Text></Box> : null}
                   </Box>
                 );
               })
@@ -549,16 +532,10 @@ function LauncherViewInner({
 
             {focus !== "search" && optionRows.length > 0 && (
               <LauncherOptionsSection
-                optionRows={optionRows}
-                options={options}
-                enabled={enabled}
-                focusedArea={focus === "options"}
-                optionIdx={optionIdx}
-                color={cs.color}
-                currentProv={currentProv}
-                provName={provName}
-                agySeat={isAgy ? agySeat : undefined}
-                zh={zh}
+                optionRows={optionRows} options={options} enabled={enabled}
+                focusedArea={focus === "options"} optionIdx={optionIdx} color={cs.color}
+                currentProv={currentProv} provName={provName}
+                agySeat={isAgy ? agySeat : undefined} zh={zh}
               />
             )}
           </>

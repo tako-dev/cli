@@ -122,25 +122,45 @@ describe("agy-seat TUI 3-way run mode & whitelist access", () => {
     expect(cloudClamped.needsPurchase).toBe(false);
   });
 
-  test("seat menu keeps agy's native effort for a matching Gemini family and preserves overrides", () => {
+  test("seat menu strips unsupported bare proxy model IDs while preserving valid native overrides", () => {
     const dir = mkdtempSync(join(tmpdir(), "tako-agy-seat-model-"));
     const settings = join(dir, "settings.json");
     const original = ["--continue", "--model", "gemini-4-neon", "--sandbox"];
     try {
-      expect(agySeatMenuArgs(original, dir)).toEqual(original);
-      for (const model of ["Gemini Neon (XHigh)", "gemini-4-neon-medium"]) {
+      // Missing settings.json must still strip unsupported bare proxy model ID.
+      expect(agySeatMenuArgs(original, dir)).toEqual(["--continue", "--sandbox"]);
+      for (const model of ["Gemini Neon (XHigh)", "gemini-4-neon-medium", "Gemini Carbon (High)"]) {
         writeFileSync(settings, JSON.stringify({ model }));
         expect(agySeatMenuArgs(original, dir)).toEqual(["--continue", "--sandbox"]);
         expect(readFileSync(settings, "utf8")).toBe(JSON.stringify({ model }));
       }
+      // --settings presence must NOT bypass bare proxy model cleanup.
+      expect(agySeatMenuArgs([...original, "--settings=/tmp/s.json"], dir)).toEqual([
+        "--continue",
+        "--sandbox",
+        "--settings=/tmp/s.json",
+      ]);
+      // Other bare proxy IDs and --model= form are stripped too.
+      for (const bare of [
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-argon",
+        "gemini-helium",
+        "claude-opus-5-5",
+      ]) {
+        expect(agySeatMenuArgs(["--model", bare], dir)).toEqual([]);
+        expect(agySeatMenuArgs([`--model=${bare}`], dir)).toEqual([]);
+      }
+      // Valid effort-suffixed native IDs, custom models, and unrelated flags stay untouched.
       for (const args of [
-        ["--model", "gemini-4-carbon"], ["--model", "gemini-4-neon-high"],
-        ["--model", "my-custom-model"], ["--model=gemini-4-neon"],
-        [...original, "--effort", "low"], [...original, "--settings=other.json"],
-        [...original, "--model", "gemini-4-carbon"], ["--continue"],
+        ["--model", "gemini-4-neon-high"],
+        ["--model", "gemini-4-carbon-medium"],
+        ["--model", "claude-opus-5-5-high"],
+        ["--model", "my-custom-model"],
+        ["--continue"],
       ]) expect(agySeatMenuArgs(args, dir)).toEqual(args);
       writeFileSync(settings, "{broken");
-      expect(agySeatMenuArgs(original, dir)).toEqual(original);
+      expect(agySeatMenuArgs(original, dir)).toEqual(["--continue", "--sandbox"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

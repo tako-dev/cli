@@ -207,9 +207,12 @@ export async function launchClientUnified(
     // 恢复路径没有面板的 selectedOptionIds：在这里补危险跳过 flag。
     // 恢复会话用 session.model；快捷启动显式传了 --model 时也用该模型，
     // 两者都按实际模型补上下文窗口 env。
-    const effectiveArgs = options?.resume
+    const rawEffectiveArgs = options?.resume
       ? await withInheritedDangerousFlag(installClient.id, options.args ?? [], { projectPath: workingDir })
       : (options?.args ?? []);
+    const effectiveArgs = directPersonal && installClient.id === "agy"
+      ? (await import("../clients/agy")).agySeatMenuArgs(rawEffectiveArgs)
+      : rawEffectiveArgs;
     const modelId = resolveLaunchModelId(options, effectiveArgs);
     const modelEnv = !directPersonal && modelId && providerContext
       ? installClient.getModelEnvVars?.(providerContext, modelId) ?? {}

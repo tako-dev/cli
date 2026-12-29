@@ -143,22 +143,54 @@ function readAgySettingsObject(agyHome?: string): Record<string, unknown> | null
   return null;
 }
 
-/** The cloud launcher offers base IDs. Let agy keep its native effort when the selected family matches. */
-export function agySeatMenuArgs(args: string[], agyHome?: string): string[] {
-  const index = args.indexOf("--model");
-  if (index < 0 || index !== args.lastIndexOf("--model")) return args;
-  if (args.some((arg) => /^(?:--effort|--settings)(?:=|$)|^--model=/.test(arg))) return args;
-  const selected = args[index + 1];
-  if (!selected || !/^gemini-4-[a-z0-9]+$/.test(selected)) return args;
-  const saved = readAgySettingsObject(agyHome)?.model;
-  if (typeof saved !== "string") return args;
-  // agy stores either a display label such as Gemini Neon (XHigh) or a native model ID.
-  const label = /^Gemini ([a-z0-9]+) \((?:Low|Medium|High|XHigh)\)$/i.exec(saved.trim());
-  const base = label
-    ? `gemini-4-${label[1]!.toLowerCase()}`
-    : saved.trim().toLowerCase().replace(/-(low|medium|high|xhigh)$/, "");
-  if (base !== selected) return args;
-  return [...args.slice(0, index), ...args.slice(index + 2)];
+const NATIVE_AGY_BARE_MODEL_RE =
+  /^(?:gemini-4-[a-z0-9]+|gemini-helium|claude-(?:opus|sonnet|haiku)-\d+(?:-\d+)*)$/i;
+const NATIVE_AGY_EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh|max|minimal)$/i;
+
+/**
+ * Native Google Antigravity (`agy.real`) rejects bare family IDs such as
+ * `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-argon`,
+ * `gemini-helium`, or `claude-opus-5-5` unless an effort suffix is present.
+ */
+export function isUnsupportedNativeAgyBareModelId(modelId: string): boolean {
+  const id = modelId.trim().toLowerCase();
+  if (!id || NATIVE_AGY_EFFORT_SUFFIX_RE.test(id)) return false;
+  return NATIVE_AGY_BARE_MODEL_RE.test(id);
+}
+
+/**
+ * Strip bare proxy catalog model IDs (`--model <bare>` / `--model=<bare>`) on
+ * native agy (cloud seat / local Google direct) launch paths so `agy.real` uses
+ * its own native model settings without emitting "Model ... is not recognized".
+ * Explicit effort-suffixed native IDs (e.g. `gemini-4-neon-high`) and custom
+ * model IDs are preserved untouched; presence of `--settings` never bypasses cleanup.
+ */
+export function agySeatMenuArgs(args: string[], _agyHome?: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--model") {
+      const value = args[i + 1];
+      if (typeof value === "string" && isUnsupportedNativeAgyBareModelId(value)) {
+        i += 1;
+        continue;
+      }
+      out.push(arg);
+      if (typeof value === "string") {
+        out.push(value);
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith("--model=")) {
+      const value = arg.slice("--model=".length);
+      if (isUnsupportedNativeAgyBareModelId(value)) {
+        continue;
+      }
+    }
+    out.push(arg);
+  }
+  return out;
 }
 
 export function buildAgySkipPermissionsSettings(

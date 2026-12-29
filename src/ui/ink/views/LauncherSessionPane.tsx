@@ -277,12 +277,12 @@ export function LauncherSessionSearchBox({
 }) {
   if (!active) {
     return (
-      <Box paddingLeft={1}>
-        <Text>  ⌕ </Text>
-        <Text dimColor>
-          {zh ? "搜索历史会话...（按 / 搜索）" : "Search previous sessions... (press /)"}
+      <Box paddingLeft={1} overflow="hidden">
+        <Text wrap="truncate-end">
+          {"  ⌕ "}
+          <Text dimColor>{zh ? "搜索历史会话...（按 / 搜索）" : "Search previous sessions... (press /)"}</Text>
+          {indexingSessions && <Text dimColor>{zh ? "  索引中" : "  indexing"}</Text>}
         </Text>
-        {indexingSessions && <Text dimColor>  {zh ? "索引中" : "indexing"}</Text>}
       </Box>
     );
   }
