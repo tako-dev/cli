@@ -1,4 +1,11 @@
-import { createHash, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import {
+  createHash,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  sign,
+  X509Certificate,
+} from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { rootCertificates } from "node:tls";
@@ -163,11 +170,83 @@ function encodeSanExtension(dnsNames: string[]): Buffer {
   return derExt("2.5.29.17", false, derSeq(...entries));
 }
 
+const DEFAULT_CA_CN = "Tako Antigravity Seat Local CA";
+const DEFAULT_CA_ORG = "Tako Enterprise Seat Bridge";
+
+function unescapeX509Value(value: string): string {
+  return value.replace(/\\([,+="<>#;\\])/g, "$1");
+}
+
+function parseCaIssuer(certPem: string): { issuerCn: string; issuerOrg: string } {
+  try {
+    const subject = new X509Certificate(certPem).subject;
+    let issuerCn = "";
+    let issuerOrg = "";
+    for (const rawLine of subject.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith("CN=")) {
+        issuerCn = unescapeX509Value(line.slice(3));
+      } else if (line.startsWith("O=")) {
+        issuerOrg = unescapeX509Value(line.slice(2));
+      }
+    }
+    return {
+      issuerCn: issuerCn || DEFAULT_CA_CN,
+      issuerOrg: issuerOrg || DEFAULT_CA_ORG,
+    };
+  } catch {
+    return { issuerCn: DEFAULT_CA_CN, issuerOrg: DEFAULT_CA_ORG };
+  }
+}
+
+function readDerTlv(buf: Buffer, offset: number): { tag: number; contentStart: number; end: number } | null {
+  if (offset + 2 > buf.length) return null;
+  const tag = buf[offset]!;
+  let len = buf[offset + 1]!;
+  let contentStart = offset + 2;
+  if (len & 0x80) {
+    const numBytes = len & 0x7f;
+    if (numBytes === 0 || numBytes > 4 || contentStart + numBytes > buf.length) return null;
+    len = 0;
+    for (let i = 0; i < numBytes; i++) {
+      len = (len << 8) | buf[contentStart + i]!;
+    }
+    contentStart += numBytes;
+  }
+  const end = contentStart + len;
+  if (end > buf.length) return null;
+  return { tag, contentStart, end };
+}
+
+function extractSubjectDer(certDer: Buffer): Buffer | undefined {
+  const cert = readDerTlv(certDer, 0);
+  if (!cert || cert.tag !== 0x30) return undefined;
+  const tbs = readDerTlv(certDer, cert.contentStart);
+  if (!tbs || tbs.tag !== 0x30) return undefined;
+
+  let off = tbs.contentStart;
+  let field = readDerTlv(certDer, off);
+  if (!field) return undefined;
+  if (field.tag === 0xa0) {
+    off = field.end;
+    field = readDerTlv(certDer, off);
+    if (!field) return undefined;
+  }
+  for (let i = 0; i < 4; i++) {
+    off = field.end;
+    field = readDerTlv(certDer, off);
+    if (!field || field.end > tbs.end) return undefined;
+  }
+  if (field.tag !== 0x30) return undefined;
+  return Buffer.from(certDer.subarray(off, field.end));
+}
+
 function buildSignedCert(opts: {
   subjectCn: string;
   subjectOrg: string;
   issuerCn: string;
   issuerOrg: string;
+  issuerNameDer?: Buffer;
   subjectSpkiDer: Buffer;
   issuerKeyPem: string;
   issuerKeyId: Buffer;
@@ -207,7 +286,7 @@ function buildSignedCert(opts: {
     derExplicit(0, derSmallInt(2)), // v3
     derInt(randomSerial()),
     ECDSA_SHA256_ALG,
-    derName(opts.issuerCn, opts.issuerOrg),
+    opts.issuerNameDer ?? derName(opts.issuerCn, opts.issuerOrg),
     derSeq(derUtcTime(notBefore), derUtcTime(notAfter)),
     derName(opts.subjectCn, opts.subjectOrg),
     opts.subjectSpkiDer,
@@ -256,6 +335,9 @@ export class SeatLocalCA {
   readonly bundlePath: string;
   readonly keyPath: string;
   readonly certPem: string;
+  readonly issuerCn: string;
+  readonly issuerOrg: string;
+  private readonly issuerNameDer?: Buffer;
   private readonly keyPem: string;
   private readonly caKeyId: Buffer;
   private readonly leafCache = new Map<string, LeafCert>();
@@ -267,6 +349,9 @@ export class SeatLocalCA {
     certPem: string,
     keyPem: string,
     caKeyId: Buffer,
+    issuerCn: string = DEFAULT_CA_CN,
+    issuerOrg: string = DEFAULT_CA_ORG,
+    issuerNameDer?: Buffer,
   ) {
     this.certPath = certPath;
     this.bundlePath = bundlePath;
@@ -274,6 +359,9 @@ export class SeatLocalCA {
     this.certPem = certPem;
     this.keyPem = keyPem;
     this.caKeyId = caKeyId;
+    this.issuerCn = issuerCn;
+    this.issuerOrg = issuerOrg;
+    this.issuerNameDer = issuerNameDer;
   }
 
   static loadOrCreate(caDir: string): SeatLocalCA {
@@ -293,8 +381,20 @@ export class SeatLocalCA {
           const caKeyId = keyIdFromSpki(spkiDer);
           const certDer = pemToDer(certPem);
           if (certDer.includes(caKeyId)) {
+            const { issuerCn, issuerOrg } = parseCaIssuer(certPem);
+            const issuerNameDer = extractSubjectDer(certDer);
             writeCaBundle(bundlePath, certPem);
-            return new SeatLocalCA(certPath, bundlePath, keyPath, certPem, keyPem, caKeyId);
+            return new SeatLocalCA(
+              certPath,
+              bundlePath,
+              keyPath,
+              certPem,
+              keyPem,
+              caKeyId,
+              issuerCn,
+              issuerOrg,
+              issuerNameDer,
+            );
           }
         }
       } catch {
@@ -308,10 +408,10 @@ export class SeatLocalCA {
     const caKeyId = keyIdFromSpki(spkiDer);
 
     const certPem = buildSignedCert({
-      subjectCn: "Tako Antigravity Seat Local CA",
-      subjectOrg: "Tako Enterprise Seat Bridge",
-      issuerCn: "Tako Antigravity Seat Local CA",
-      issuerOrg: "Tako Enterprise Seat Bridge",
+      subjectCn: DEFAULT_CA_CN,
+      subjectOrg: DEFAULT_CA_ORG,
+      issuerCn: DEFAULT_CA_CN,
+      issuerOrg: DEFAULT_CA_ORG,
       subjectSpkiDer: spkiDer,
       issuerKeyPem: keyPem,
       issuerKeyId: caKeyId,
@@ -322,7 +422,16 @@ export class SeatLocalCA {
     writeFileSync(keyPath, keyPem, { mode: 0o600 });
     writeFileSync(certPath, certPem, { mode: 0o644 });
     writeCaBundle(bundlePath, certPem);
-    return new SeatLocalCA(certPath, bundlePath, keyPath, certPem, keyPem, caKeyId);
+    return new SeatLocalCA(
+      certPath,
+      bundlePath,
+      keyPath,
+      certPem,
+      keyPem,
+      caKeyId,
+      DEFAULT_CA_CN,
+      DEFAULT_CA_ORG,
+    );
   }
 
   issueLeaf(hostname: string): LeafCert {
@@ -336,9 +445,10 @@ export class SeatLocalCA {
 
     const certPem = buildSignedCert({
       subjectCn: cleanHost,
-      subjectOrg: "Tako Enterprise Seat Bridge",
-      issuerCn: "Tako Antigravity Seat Local CA",
-      issuerOrg: "Tako Enterprise Seat Bridge",
+      subjectOrg: DEFAULT_CA_ORG,
+      issuerCn: this.issuerCn,
+      issuerOrg: this.issuerOrg,
+      issuerNameDer: this.issuerNameDer,
       subjectSpkiDer: spkiDer,
       issuerKeyPem: this.keyPem,
       issuerKeyId: this.caKeyId,
