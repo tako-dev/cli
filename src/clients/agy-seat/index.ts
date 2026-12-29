@@ -163,6 +163,8 @@ export {
   type SharedBridgeRecord,
 } from "./shared-bridge-state";
 export {
+  BRIDGE_ATTACH_CLIENT_TIMEOUT_MS,
+  BRIDGE_ATTACH_WAIT_FOR_REACQUIRE_MS,
   canAttemptBridgeReacquire,
   cleanupInvalidatedLeaseFiles,
   evaluateGatewayLeaseStatus,

@@ -26,6 +26,8 @@ import {
   type SharedBridgeRecord,
 } from "./shared-bridge-state";
 import {
+  BRIDGE_ATTACH_CLIENT_TIMEOUT_MS,
+  isFreshLeaseRefresh,
   shouldKeepBridgeAfterInactiveGatewayCheck,
   terminateInvalidatedSharedBridge,
   verifyBridgeLeaseWithGateway,
@@ -91,6 +93,7 @@ export async function attachOrStartSharedBridge(
       if (inspected.status === "healthy" && inspected.record && inspected.health) {
         let shouldTerminateAndReacquire = false;
         let terminationReason: string | undefined;
+        let terminationLeaseInvalidated = false;
 
         emitProgress("verifying_existing");
         const gwCheck = await verifyBridgeLeaseWithGateway({
@@ -115,6 +118,8 @@ export async function attachOrStartSharedBridge(
           if (!keepBridge) {
             shouldTerminateAndReacquire = true;
             terminationReason = gwCheck.reason ?? "gateway_lease_inactive";
+            // The gateway definitively reported no active lease for this bridge.
+            terminationLeaseInvalidated = true;
           }
         } else if (
           inspected.health.active_sessions === 0 &&
@@ -127,6 +132,8 @@ export async function attachOrStartSharedBridge(
           // Active bridges with a valid lease keep serving existing windows without disruption.
           shouldTerminateAndReacquire = true;
           terminationReason = "cli_version_upgrade";
+          // Lease is still valid; exit through the normal path so release_on_exit is honored.
+          terminationLeaseInvalidated = false;
         }
 
         if (shouldTerminateAndReacquire) {
@@ -136,7 +143,7 @@ export async function attachOrStartSharedBridge(
             stateDir: creds.stateDir,
             record: inspected.record,
             reason: terminationReason,
-            verifiedLiveInstance: true,
+            leaseInvalidated: terminationLeaseInvalidated,
           });
         } else {
           let resp: {
@@ -160,16 +167,50 @@ export async function attachOrStartSharedBridge(
                 restore_on_exit: flags.restoreOnExit,
                 release_on_exit: flags.releaseOnExit,
               },
-              timeoutMs: 8_000,
+              timeoutMs: BRIDGE_ATTACH_CLIENT_TIMEOUT_MS,
             });
-          } catch {
+          } catch (attachErr) {
+            // A timeout or network failure on /attach does NOT prove the lease is invalid.
+            // Re-probe the bridge before deciding: a bridge that is alive and actively refreshing
+            // its lease within the grace window must never be torn down by a late window.
+            const recheck = await probeSharedBridgeHealthDetailed(inspected.record);
+            if (recheck.state === "healthy" && recheck.health) {
+              if (isFreshLeaseRefresh(recheck.health, Date.now())) {
+                throw new Error("本机坐席共享桥正在刷新坐席租约，请稍后重试。");
+              }
+              // Health answers but /attach stayed hung: break the hang through the normal exit
+              // path (lease not invalidated) so release_on_exit still releases the seat.
+              emitProgress("restarting_bridge");
+              await terminateInvalidatedSharedBridge({
+                homeDir: creds.homeDir,
+                stateDir: creds.stateDir,
+                record: inspected.record,
+                reason: "attach_hung_control_plane",
+                leaseInvalidated: false,
+              });
+              return { retry: true as const, dyingPid: inspected.record.pid };
+            }
+            if (recheck.state === "invalidated" && recheck.health) {
+              const invalidationReason = recheck.invalidationReason;
+              emitProgress("restarting_bridge");
+              await terminateInvalidatedSharedBridge({
+                homeDir: creds.homeDir,
+                stateDir: creds.stateDir,
+                record: inspected.record,
+                reason: "attach_failed_invalidated",
+                leaseInvalidated: invalidationReason === "reauth_required" || invalidationReason === "lease_invalid",
+              });
+              return { retry: true as const, dyingPid: inspected.record.pid };
+            }
+            // Unreachable (fully hung/zombie process): kill to break the hang, but never mark the
+            // lease invalid; the daemon's normal exit path still performs any requested release.
             emitProgress("restarting_bridge");
             await terminateInvalidatedSharedBridge({
               homeDir: creds.homeDir,
               stateDir: creds.stateDir,
               record: inspected.record,
-              reason: "attach_failed_or_timeout",
-              verifiedLiveInstance: true,
+              reason: "attach_unreachable_hang",
+              leaseInvalidated: false,
             });
             return { retry: true as const, dyingPid: inspected.record.pid };
           }
@@ -181,7 +222,7 @@ export async function attachOrStartSharedBridge(
                 stateDir: creds.stateDir,
                 record: inspected.record,
                 reason: "attach_lease_invalidated",
-                verifiedLiveInstance: true,
+                leaseInvalidated: true,
               });
             }
             return { retry: true as const, dyingPid: inspected.record.pid };
@@ -213,12 +254,13 @@ export async function attachOrStartSharedBridge(
         for (const staleRec of inspected.staleRecords ?? []) {
           cleanupSharedBridgeCandidate(creds.homeDir, creds.stateDir, staleRec);
         }
+        const invalidationReason = inspected.invalidationReason ?? "shutting_down";
         await terminateInvalidatedSharedBridge({
           homeDir: creds.homeDir,
           stateDir: creds.stateDir,
           record: inspected.record,
-          reason: inspected.invalidationReason ?? "bridge_invalidated",
-          verifiedLiveInstance: true,
+          reason: invalidationReason,
+          leaseInvalidated: invalidationReason === "reauth_required" || invalidationReason === "lease_invalid",
         });
       }
 

@@ -38,6 +38,7 @@ import {
   shouldKeepBridgeAfterInactiveGatewayCheck,
   shouldReacquireOnDemandLeaseStatus,
 } from "../src/clients/agy-seat/shared-bridge-lease";
+import { requestSharedBridgeControl } from "../src/clients/agy-seat/shared-bridge-state";
 import { readLivePlaceholderTokens } from "../src/clients/agy-seat/storage";
 
 const tempDirs: string[] = [];
@@ -220,6 +221,7 @@ async function startRevocableSeatGateway() {
   let acquireCount = 0;
   let leasesMeCount = 0;
   let proxyCount = 0;
+  let releaseCount = 0;
   let currentLeaseId = 0;
   let currentToken = "";
   let currentAccount = "seat-pool-a";
@@ -360,6 +362,7 @@ async function startRevocableSeatGateway() {
         }
 
         if (url === "/api/v1/leases/release") {
+          releaseCount++;
           currentToken = "";
           currentLeaseId = 0;
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -436,6 +439,9 @@ async function startRevocableSeatGateway() {
     },
     get proxyCount() {
       return proxyCount;
+    },
+    get releaseCount() {
+      return releaseCount;
     },
     get currentLeaseId() {
       return currentLeaseId;
@@ -969,6 +975,103 @@ describe("agy-seat shared bridge 401 self-healing & zombie lease eviction", () =
       await gw.close();
     }
   });
+
+  test("refresh that succeeds in 9-11s is not killed by a late window and exit still releases the seat", async () => {
+    const root = makeTempDir("tako-seat-slow-refresh-");
+    const homeDir = join(root, "home");
+    const takoHome = join(root, "tako");
+    const gw = await startRevocableSeatGateway();
+    const env = {
+      ...process.env, HOME: homeDir, USERPROFILE: homeDir, TAKO_HOME: takoHome,
+      TAKO_API_KEY: "sk-slow-refresh-test", TAKO_SEAT_GATEWAY_URL: gw.url, TAKO_DEV: "1",
+    };
+    const mock = writeMockAgyScript(root);
+    const start = (name: string) => {
+      const proc = Bun.spawn([
+        process.execPath, join(import.meta.dir, "../src/index.ts"), "agy", "seat", "start", "cli",
+        "--restore-on-exit", "--release-on-exit", "--bin", process.execPath, "--", mock, root, name,
+      ], { env, stdout: "pipe", stderr: "pipe" });
+      spawnedProcs.push(proc);
+      return proc;
+    };
+    type Ready = { proxyUrl: string; initialStatus: number; initialBody: string };
+    let win1: ReturnType<typeof start> | undefined;
+    let win2: ReturnType<typeof start> | undefined;
+    try {
+      win1 = start("win1");
+      const ready1 = await waitForFileJson<Ready>(join(root, "win1.ready.json"));
+      expect(ready1.initialStatus).toBe(200);
+      const daemonPid = readSharedBridgeRecord(join(takoHome, "agy-seat"))!.pid;
+
+      // Revoke lease 101 and make the in-place refresh take ~9.5s (inside the 12s grace/budget,
+      // but well past the old 8s /attach timeout that used to tear down the live bridge).
+      gw.revokeCurrentLease();
+      gw.setAcquireDelayMs(9_500);
+      writeFileSync(join(root, "win1.probe"), JSON.stringify({
+        host: "oauth2.googleapis.com", method: "POST", path: "/token", body: "grant_type=refresh_token",
+      }));
+      await waitUntil(() => gw.acquireCount === 2, 5_000, "slow refresh acquire started");
+
+      // A second window opens while the refresh is still in flight.
+      win2 = start("win2");
+      const ready2 = await waitForFileJson<Ready>(join(root, "win2.ready.json"), 20_000);
+      expect(ready2.proxyUrl).toBe(ready1.proxyUrl);
+      expect(ready2.initialStatus).toBe(200);
+      expect(JSON.parse(ready2.initialBody).lease_id).toBe(102);
+      // The original bridge survived: same PID, no extra lease acquire, no teardown.
+      expect(readSharedBridgeRecord(join(takoHome, "agy-seat"))?.pid).toBe(daemonPid);
+      expect(isPidAlive(daemonPid)).toBe(true);
+      expect(gw.acquireCount).toBe(2);
+
+      writeFileSync(join(root, "win1.stop"), "1");
+      writeFileSync(join(root, "win2.stop"), "1");
+      expect(await win1.exited).toBe(0);
+      expect(await win2.exited).toBe(0);
+      await waitUntil(() => !isPidAlive(daemonPid), 6_000, "bridge exit");
+      // release_on_exit still returns the seat when the bridge exits normally.
+      expect(gw.releaseCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      await gw.close();
+    }
+  }, 40_000);
+
+  test("force shutdown without lease_invalidated still releases the seat on exit (hang recovery path)", async () => {
+    const root = makeTempDir("tako-seat-force-release-");
+    const homeDir = join(root, "home");
+    const takoHome = join(root, "tako");
+    const gw = await startRevocableSeatGateway();
+    const env = {
+      ...process.env, HOME: homeDir, USERPROFILE: homeDir, TAKO_HOME: takoHome,
+      TAKO_API_KEY: "sk-force-release-test", TAKO_SEAT_GATEWAY_URL: gw.url, TAKO_DEV: "1",
+    };
+    const mock = writeMockAgyScript(root);
+    const win1 = Bun.spawn([
+      process.execPath, join(import.meta.dir, "../src/index.ts"), "agy", "seat", "start", "cli",
+      "--restore-on-exit", "--release-on-exit", "--bin", process.execPath, "--", mock, root, "win1",
+    ], { env, stdout: "pipe", stderr: "pipe" });
+    spawnedProcs.push(win1);
+    try {
+      const ready = await waitForFileJson<{ proxyUrl: string; initialStatus: number }>(join(root, "win1.ready.json"));
+      expect(ready.initialStatus).toBe(200);
+      const rec = readSharedBridgeRecord(join(takoHome, "agy-seat"))!;
+      expect(rec).not.toBeNull();
+      const resp = await requestSharedBridgeControl({
+        port: rec.control_port,
+        secret: rec.bridge_secret,
+        method: "POST",
+        path: "/shutdown",
+        body: { force: true, lease_invalidated: false, reason: "attach_hung_control_plane" },
+        timeoutMs: 3_000,
+      });
+      expect(resp.status).toBe(200);
+      await waitUntil(() => !isPidAlive(rec.pid), 6_000, "forced bridge exit");
+      // Closing a hung bridge must not mark the lease invalid: release_on_exit still returns the seat.
+      expect(gw.releaseCount).toBe(1);
+    } finally {
+      writeFileSync(join(root, "win1.stop"), "1");
+      await gw.close();
+    }
+  }, 20_000);
 
   test("on demand after idle expiry the first request goes through once, reacquiring on absent or mismatched lease", async () => {
     for (const mode of ["expired", "mismatch", "active"] as const) {
