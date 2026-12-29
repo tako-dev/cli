@@ -228,12 +228,21 @@ export function migrateLegacyGeminiStateFiles(homeDir: string, stateDir?: string
 
   const liveLegacyLock = existsSync(legLock) && !isLegacyLockStale(legLock);
   const statePath = seatStateFilePath(homeDir);
+  const stateExists = existsSync(statePath);
+  let stateIsFile = false;
+  if (stateExists) {
+    try { stateIsFile = statSync(statePath).isFile(); } catch { stateIsFile = false; }
+  }
   const currentRaw = readOptionalText(statePath);
   const currentDoc = currentRaw ? parseStateDocumentRaw(currentRaw) : null;
-  const currentCorrupt = currentRaw !== null && currentDoc === null;
+  // An existing but unreadable state.json file must be treated as corrupt so we never overwrite
+  // it or unlink legacy files that could still hold recoverable state. Non-file entries (e.g. a
+  // directory blocking the path) keep the old behavior and surface the write error.
+  const currentCorrupt = (stateIsFile && currentRaw === null) || (currentRaw !== null && currentDoc === null);
   const doc: SeatStateDocument = currentDoc ? { ...currentDoc } : { version: 2 };
   let dirty = false;
   let corruptLegacyStateRaw: string | null = null;
+  let corruptLegacySessionPath: string | null = null;
   const filesToUnlinkAfterWrite: string[] = [];
 
   if (existsSync(legSession)) {
@@ -244,11 +253,12 @@ export function migrateLegacyGeminiStateFiles(homeDir: string, stateDir?: string
         doc.receipt = parsed.receipt;
         dirty = true;
         if (!liveLegacyLock) filesToUnlinkAfterWrite.push(legSession);
-      } else if (parsed === null && raw.trim().length > 0 && !currentCorrupt && !currentDoc && !liveLegacyLock) {
-        // Corrupt legacy receipt with no authoritative state.json: promote the raw bytes into
-        // state.json (atomically, before unlink) so fail-closed corrupt-receipt diagnostics survive.
+      } else if (parsed === null && raw.trim().length > 0) {
+        // Corrupt legacy receipt: preserve fail-closed diagnostics. Defer the unlink decision
+        // until after the bridge loop so we know whether the raw bytes were actually committed
+        // to state.json (strict write-before-unlink).
         corruptLegacyStateRaw = raw;
-        filesToUnlinkAfterWrite.push(legSession);
+        corruptLegacySessionPath = legSession;
       } else if (!liveLegacyLock && !currentCorrupt) {
         filesToUnlinkAfterWrite.push(legSession);
       }
@@ -277,12 +287,25 @@ export function migrateLegacyGeminiStateFiles(homeDir: string, stateDir?: string
   }
 
   // Write-before-unlink: commit state.json atomically before deleting any legacy file.
+  let promotedCorruptLegacyState = false;
   if (dirty) {
     doc.updated_at = new Date().toISOString();
     atomicWriteFile(statePath, JSON.stringify(doc, null, 2) + "\n", 0o600);
-  } else if (corruptLegacyStateRaw !== null) {
+  } else if (corruptLegacyStateRaw !== null && !currentCorrupt && !currentDoc && !liveLegacyLock) {
     atomicWriteFile(statePath, corruptLegacyStateRaw, 0o600);
+    promotedCorruptLegacyState = true;
   }
+
+  // Only unlink a corrupt legacy session receipt when its raw bytes were actually promoted into
+  // state.json, or when state.json already holds a valid authoritative receipt that supersedes
+  // it. Otherwise keep the file intact so fail-closed corrupt-receipt diagnostics are not lost.
+  if (
+    corruptLegacySessionPath &&
+    (promotedCorruptLegacyState || (Boolean(doc.receipt) && !liveLegacyLock && !currentCorrupt))
+  ) {
+    filesToUnlinkAfterWrite.push(corruptLegacySessionPath);
+  }
+
   for (const file of filesToUnlinkAfterWrite) {
     try { safeUnlink(file); } catch { /* ignore */ }
   }

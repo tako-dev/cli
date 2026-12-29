@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   migrateLegacyBackupDir,
   migrateLegacyGeminiStateFiles,
@@ -131,6 +131,74 @@ describe("Wave 2 follow-up: state-store migration unlink safety", () => {
       expect(existsSync(seatStateFilePath(homeE))).toBe(false);
     } finally {
       chmodSync(legSessionE, 0o600);
+    }
+  });
+
+  test("corrupt legacy receipts are preserved when state.json cannot absorb them (live bridge record or existing bridge-only state)", () => {
+    // (a) corrupt legacy session + live legacy bridge record (dirty=true), no state.json:
+    //     migration writes shared_bridge into state.json but must NOT unlink the corrupt legSession.
+    const rootF = makeTempDir("tako-w2f-corrupt-session-live-bridge-");
+    const homeF = join(rootF, "home");
+    mkdirSync(join(homeF, ".gemini"), { recursive: true });
+    const legSessionF = join(homeF, ".gemini", ".tako-seat-gemini-session.json");
+    writeFileSync(legSessionF, "{not-valid-json", "utf8");
+    const legBridgeF = join(homeF, ".gemini", ".tako-seat-gemini-bridge.json");
+    writeFileSync(legBridgeF, JSON.stringify({
+      version: 1,
+      instance_id: "legacy-bridge-instance",
+      pid: process.pid,
+      control_port: 43123,
+      bridge_secret: "legacy-bridge-secret",
+      proxy_url: "http://127.0.0.1:43124",
+    }), "utf8");
+    migrateLegacyGeminiStateFiles(homeF);
+    expect(existsSync(seatStateFilePath(homeF))).toBe(true);
+    expect(existsSync(legSessionF)).toBe(true);
+
+    // (b) pre-existing state.json without a receipt (only shared_bridge) + corrupt legSession:
+    //     the corrupt legSession must be kept rather than silently unlinked.
+    const rootG = makeTempDir("tako-w2f-corrupt-session-existing-bridge-state-");
+    const homeG = join(rootG, "home");
+    mkdirSync(join(homeG, ".gemini"), { recursive: true });
+    const legSessionG = join(homeG, ".gemini", ".tako-seat-gemini-session.json");
+    writeFileSync(legSessionG, "{not-valid-json", "utf8");
+    const stateG = seatStateFilePath(homeG);
+    mkdirSync(dirname(stateG), { recursive: true });
+    writeFileSync(stateG, JSON.stringify({
+      version: 2,
+      shared_bridge: {
+        version: 1,
+        instance_id: "existing-bridge-instance",
+        pid: 999999,
+        control_port: 43223,
+        bridge_secret: "existing-bridge-secret",
+        proxy_url: "http://127.0.0.1:43224",
+      },
+    }), "utf8");
+    migrateLegacyGeminiStateFiles(homeG);
+    expect(existsSync(legSessionG)).toBe(true);
+  });
+
+  test("unreadable existing state.json is treated as corrupt and preserves legacy session files", () => {
+    if (process.platform === "win32") return;
+    if (typeof process.getuid === "function" && process.getuid() === 0) return;
+    const rootH = makeTempDir("tako-w2f-unreadable-state-");
+    const homeH = join(rootH, "home");
+    mkdirSync(join(homeH, ".gemini"), { recursive: true });
+    const legSessionH = join(homeH, ".gemini", ".tako-seat-gemini-session.json");
+    writeFileSync(legSessionH, JSON.stringify({
+      owner: sha256Hex("o"), gateway: sha256Hex("g"), token_hash: sha256Hex("t"), identity: sha256Hex("i"),
+      client_kind: "agy-cli", device_fingerprint: "fp", lease_id: 1,
+    }), "utf8");
+    const stateH = seatStateFilePath(homeH);
+    mkdirSync(dirname(stateH), { recursive: true });
+    writeFileSync(stateH, JSON.stringify({ version: 2 }), "utf8");
+    chmodSync(stateH, 0o000);
+    try {
+      migrateLegacyGeminiStateFiles(homeH);
+      expect(existsSync(legSessionH)).toBe(true);
+    } finally {
+      chmodSync(stateH, 0o600);
     }
   });
 });
