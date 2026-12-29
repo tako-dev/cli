@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { ParsedFlags, SeatClientKind } from "./cli-args";
 import type { ResolvedSeatCredentials } from "./gateway-client";
 import { buildSeatDaemonSpawnEnv } from "./network";
+import { sanitizeDaemonStderr } from "./redact";
 import {
   bridgeSecretMatches,
   DAEMON_CONFIG_ENV,
@@ -18,9 +19,10 @@ import {
 } from "./shared-bridge-protocol";
 import { resolveSeatDaemonCommand, type SharedBridgeRecord } from "./shared-bridge-state";
 
+export { sanitizeDaemonStderr } from "./redact";
+
 export const DAEMON_HANDSHAKE_TIMEOUT_MS = 15_000;
 const MAX_STDERR_BYTES = 2 * 1024;
-const MAX_STDERR_DISPLAY_CHARS = 400;
 
 export function installDaemonPipeErrorGuards(): void {
   process.stderr?.on("error", () => {});
@@ -28,35 +30,6 @@ export function installDaemonPipeErrorGuards(): void {
   if (process.platform !== "win32") {
     process.on("SIGPIPE", () => {});
   }
-}
-
-export function sanitizeDaemonStderr(raw: string): string {
-  const cleaned = raw
-    // URL embedded credentials: scheme://user:pass@host
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@?#]+):([^/\s@?#]+)@/gi, "$1[REDACTED]:[REDACTED]@")
-    // Auth & seat control headers (colon form, preserving trailing fields)
-    .replace(
-      /((?:x-tako-bridge-secret|x-tako-handshake-token|x-api-key)\s*:\s*)[^\s,;"]+/gi,
-      "$1[REDACTED]",
-    )
-    .replace(/Authorization\s*:\s*(?:Bearer|Basic)\s+[^\s,;"]+/gi, "Authorization: [REDACTED]")
-    .replace(/(Bearer|Basic)\s+[^\s,;"]+/gi, "$1 [REDACTED]")
-    .replace(/ya29\.tako-seat\.[A-Za-z0-9._-]+/gi, "ya29.tako-seat.[REDACTED]")
-    .replace(/ya29\.[A-Za-z0-9._-]+/gi, "ya29.[REDACTED]")
-    .replace(/sk-[A-Za-z0-9_-]{6,}/gi, "sk-[REDACTED]")
-    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, "[JWT_REDACTED]")
-    .replace(
-      /("(?:token|lease_token|bridge_token|access_token|refresh_token|api_?key|key|secret|bridge_secret|client_secret|password|pass|authorization)"\s*:\s*")[^"]*"/gi,
-      '$1[REDACTED]"',
-    )
-    .replace(
-      /((?:[?&]|\b)(?:token|lease_token|bridge_token|access_token|refresh_token|api_?key|key|secret|bridge_secret|client_secret|password|pass|authorization)\s*=\s*)[^\s&,"']+/gi,
-      "$1[REDACTED]",
-    )
-    .replace(/\s+/g, " ")
-    .trim();
-  if (cleaned.length <= MAX_STDERR_DISPLAY_CHARS) return cleaned;
-  return `${cleaned.slice(0, MAX_STDERR_DISPLAY_CHARS)}...`;
 }
 
 export async function spawnSharedBridgeDaemon(

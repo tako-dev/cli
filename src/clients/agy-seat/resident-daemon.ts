@@ -14,8 +14,9 @@ import {
   type ResolvedSeatCredentials,
 } from "./gateway-client";
 import { canonicalizeSeatPath } from "./ownership";
+import { sanitizeDaemonStderr } from "./redact";
 import { currentBridgeCliVersion } from "./shared-bridge-state";
-import { installDaemonPipeErrorGuards, sanitizeDaemonStderr } from "./shared-bridge-spawn";
+import { installDaemonPipeErrorGuards } from "./shared-bridge-spawn";
 import {
   atomicWriteFile,
   PLACEHOLDER_ACCESS_PREFIX,
@@ -110,22 +111,13 @@ export function buildResidentDeviceFingerprint(profile: string | undefined, home
   return createHash("sha256").update(`tako-seat-daemon:${hostname()}:${clean}`).digest("hex").slice(0, 32);
 }
 
-function redactSecretValues(text: string, secrets: string[]): string {
-  let out = sanitizeDaemonStderr(text);
-  for (const s of secrets) {
-    const clean = s.trim();
-    if (clean.length >= 4 && out.includes(clean)) out = out.split(clean).join("[REDACTED]");
-  }
-  return out;
-}
-
 function formatSafeError(err: unknown, secrets: string[]): string {
   if (err instanceof SeatGatewayError) {
-    const code = redactSecretValues(err.code, secrets);
-    const msg = redactSecretValues(err.message, secrets);
+    const code = sanitizeDaemonStderr(err.code, { secrets });
+    const msg = sanitizeDaemonStderr(err.message, { secrets });
     return msg && msg !== code ? `${code}: ${msg}` : code;
   }
-  return redactSecretValues(err instanceof Error ? err.message : String(err), secrets);
+  return sanitizeDaemonStderr(err instanceof Error ? err.message : String(err), { secrets });
 }
 
 function readPersistedLease(leaseFile: string): PersistedDaemonLease | null {
@@ -575,7 +567,7 @@ export async function runResidentSeatDaemon(
     return await handle.exited;
   } catch (err) {
     const secrets = [readTrimmedFile(flags.tokenFile), readTrimmedFile(flags.inviteFile), flags.token ?? "", flags.invite ?? "", creds.token ?? ""].filter(Boolean);
-    const msg = redactSecretValues(err instanceof Error ? err.message : String(err), secrets);
+    const msg = sanitizeDaemonStderr(err instanceof Error ? err.message : String(err), { secrets });
     process.stderr?.write?.(`[tako-seat-daemon] fatal: ${msg}\n`);
     return 1;
   }

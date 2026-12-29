@@ -280,33 +280,33 @@ async function quickLaunch(
 }
 
 export async function runCli(main: UiMain): Promise<void> {
-  const args = process.argv.slice(2);
+  const { skipUpdate, args: effectiveArgs } = extractNoUpdateFlag(process.argv.slice(2));
 
   // statusline 命令（被 Claude Code 调用，需要快速响应）
-  if (args[0] === "statusline") {
+  if (effectiveArgs[0] === "statusline") {
     loadCatalog(); // 同步加载模型目录（统计窗口大小用）
     await statusLineCommand();
     return;
   }
 
   // mcp-server 命令（被 agy 等客户端以 stdio JSON-RPC 模式调用，绝不可输出杂讯到 stdout）
-  if (args[0] === "mcp-server") {
+  if (effectiveArgs[0] === "mcp-server") {
     await runTakoMcpServer();
     return;
   }
 
   // mesh 命令：tako mesh <mcp|list|status|whois|hook|hub-sync|daemon>
-  if (args[0] === "mesh") {
+  if (effectiveArgs[0] === "mesh") {
     const { runMeshCommand } = await import("./mesh/cmd");
-    const code = await runMeshCommand(args.slice(1));
+    const code = await runMeshCommand(effectiveArgs.slice(1));
     if (code !== 0) process.exit(code);
     return;
   }
 
   // plugin 命令：tako plugin <list|sync|unsync>
-  if (args[0] === "plugin") {
+  if (effectiveArgs[0] === "plugin") {
     const { runPluginCommand } = await import("./plugins/cmd");
-    const code = await runPluginCommand(args.slice(1));
+    const code = await runPluginCommand(effectiveArgs.slice(1));
     if (code !== 0) process.exit(code);
     return;
   }
@@ -314,24 +314,24 @@ export async function runCli(main: UiMain): Promise<void> {
   // install 命令：tako install <client> [version]
   // - 不带 version：列出 npm registry 上的所有版本
   // - 带 version：安装该版本到 TOOLS_DIR/<client>
-  if (args[0] === "install") {
-    await runInstallCommand(args.slice(1));
+  if (effectiveArgs[0] === "install") {
+    await runInstallCommand(effectiveArgs.slice(1));
     return;
   }
 
   // quota 命令：tako quota
   // 脚本接口，stdout 固定输出 JSON；失败时 runQuotaCommand 返回非 0 code。
-  if (args[0] === "quota") {
+  if (effectiveArgs[0] === "quota") {
     const { runQuotaCommand } = await import("./quota/command");
-    const code = await runQuotaCommand(args.slice(1));
+    const code = await runQuotaCommand(effectiveArgs.slice(1));
     if (code !== 0) process.exit(code);
     return;
   }
 
   // update 命令：tako update [agy [--check] [--force] [--json]]
-  if (args[0] === "update") {
-    if (args[1] === "agy" || args[1] === "antigravity") {
-      const code = await updateAgyClient(args.slice(2));
+  if (effectiveArgs[0] === "update") {
+    if (effectiveArgs[1] === "agy" || effectiveArgs[1] === "antigravity") {
+      const code = await updateAgyClient(effectiveArgs.slice(2));
       if (code !== 0) process.exit(code);
       return;
     }
@@ -340,13 +340,13 @@ export async function runCli(main: UiMain): Promise<void> {
   }
 
   // agy / claude stop-hook 命令：客户端 Stop Hook 回调入口，必须严格只向 stdout 输出 JSON。
-  if ((args[0] === "agy" || args[0] === "antigravity") && args[1] === "stop-hook") {
+  if ((effectiveArgs[0] === "agy" || effectiveArgs[0] === "antigravity") && effectiveArgs[1] === "stop-hook") {
     const { runAgyStopHookCommand } = await import("./clients/agy-stop-hook");
     const code = await runAgyStopHookCommand();
     if (code !== 0) process.exit(code);
     return;
   }
-  if ((args[0] === "claude" || args[0] === "claude-code") && args[1] === "stop-hook") {
+  if ((effectiveArgs[0] === "claude" || effectiveArgs[0] === "claude-code") && effectiveArgs[1] === "stop-hook") {
     const { runClaudeStopHookCommand } = await import("./clients/agy-stop-hook");
     const code = await runClaudeStopHookCommand();
     if (code !== 0) process.exit(code);
@@ -355,13 +355,11 @@ export async function runCli(main: UiMain): Promise<void> {
 
   // agy feedback 命令：tako agy feedback [on|off|status]
   // 持久化用户开关，必须先于 `tako agy` 快捷启动拦截。
-  if ((args[0] === "agy" || args[0] === "antigravity") && args[1] === "feedback") {
-    const code = await runAgyFeedbackCommand(args.slice(2));
+  if ((effectiveArgs[0] === "agy" || effectiveArgs[0] === "antigravity") && effectiveArgs[1] === "feedback") {
+    const code = await runAgyFeedbackCommand(effectiveArgs.slice(2));
     if (code !== 0) process.exit(code);
     return;
   }
-
-  const { skipUpdate, args: effectiveArgs } = extractNoUpdateFlag(args);
 
   // agy seat 命令：tako agy seat [start|bridge|carpool|switch|status|release|inspect-personal|restore-personal]
   // 以及快捷写法 `tako agy --seat [...]`（自动复用 ~/.tako/config.json 凭据）
@@ -381,30 +379,30 @@ export async function runCli(main: UiMain): Promise<void> {
   }
 
   // agent 命令：tako agent <subcmd> [...]
-  if (args[0] === "agent") {
+  if (effectiveArgs[0] === "agent") {
     loadCatalog();
     const { runAgentCommand } = await import("./agent/cmd");
-    await runAgentCommand(args.slice(1));
+    await runAgentCommand(effectiveArgs.slice(1));
     return;
   }
 
-  if (args[0] === "sessions") {
+  if (effectiveArgs[0] === "sessions") {
     const { runSessionsCommand } = await import("./sessions/cmd");
-    await runSessionsCommand(args.slice(1));
+    await runSessionsCommand(effectiveArgs.slice(1));
     return;
   }
 
   // skill 命令：tako skill list | tako skill install <name|--all>
-  if (args[0] === "skill") {
+  if (effectiveArgs[0] === "skill") {
     const { runSkillCommand } = await import("./skills/command");
-    await runSkillCommand(args.slice(1));
+    await runSkillCommand(effectiveArgs.slice(1));
     return;
   }
 
   // models 命令：tako models [list] [--refresh] [--json]
-  if (args[0] === "models") {
+  if (effectiveArgs[0] === "models") {
     const { runModelsCommand } = await import("./models/command");
-    const code = await runModelsCommand(args.slice(1));
+    const code = await runModelsCommand(effectiveArgs.slice(1));
     if (code !== 0) process.exit(code);
     return;
   }

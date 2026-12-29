@@ -6,14 +6,14 @@ import { enterAlternateScreen, leaveAlternateScreen } from "../../../terminal-co
 import { AGY_SKIP_PERMISSIONS_FLAG } from "../../../clients/agy";
 import { formatSeatError } from "../../../clients/agy-seat/cli-args";
 import {
-  buildDeviceFingerprint,
+  executeSeatRelease,
+  executeSeatRestorePersonal,
+  executeSeatSwitch,
+} from "../../../clients/agy-seat/actions";
+import {
   getCarpoolHall,
   getMySeat,
-  releaseSeat,
-  releaseSeatByReceipt,
   resolveSeatCredentials,
-  switchSeat,
-  verifySwitchReceipt,
   type CarpoolHallResponse,
   type SeatStatusResponse,
 } from "../../../clients/agy-seat/gateway-client";
@@ -30,15 +30,6 @@ import {
 } from "../../../clients/agy-seat/mode";
 export { useSeatWhitelistAccess, useSeatWhitelistAccessState } from "../../../clients/agy-seat/mode";
 import type { AgyShimResult } from "../../../clients/agy-seat/shim";
-import { resolveSeatBackupStateDir } from "../../../clients/agy-seat/ownership";
-import {
-  acquireSeatLock,
-  clearSeatReceipt,
-  readSeatReceiptState,
-  readSwitchProof,
-} from "../../../clients/agy-seat/session";
-import { restorePersonalOrClearPlaceholder, sha256Hex } from "../../../clients/agy-seat/tokens";
-import { stopIdleSharedBridgeOrDescribeActive } from "../../../clients/agy-seat/shared-bridge";
 import { inspectLocalSeatHealth, type LocalSeatHealth } from "../../../clients/agy-seat/shared-bridge-state";
 
 export interface SeatTuiLaunchAction {
@@ -298,25 +289,9 @@ export function SeatMenuView({
         setError(null);
         setNotice(null);
         try {
-          const proof = readSwitchProof({
-            homeDir: creds.homeDir,
-            stateDir: creds.stateDir,
-            gatewayUrl: creds.gatewayUrl,
-            takoToken: creds.token,
-          });
-          const switched = await switchSeat(creds.gatewayUrl, creds.token, {
-            provider: "gemini",
-            account_code: "auto",
-            client_kind: "agy-cli",
-            device_fingerprint: proof.deviceFingerprint || buildDeviceFingerprint(creds.homeDir),
-            lease_token: proof.leaseToken,
-            from_account_code: proof.accountCode,
-            auto_switch: true,
-          });
-          verifySwitchReceipt(switched, {
-            provider: "gemini",
-            expectedLeaseId: proof.leaseId,
-            fromAccountCode: proof.accountCode,
+          const { response: switched } = await executeSeatSwitch(creds, {
+            accountCode: "auto",
+            autoSwitch: true,
           });
           setNotice(
             switched.switched
@@ -339,32 +314,16 @@ export function SeatMenuView({
         setBusy(zh ? "正在清理残留坐席回执并恢复本地个人号..." : "Restoring local login & clearing receipt...");
         setError(null);
         setNotice(null);
-        let lock: ReturnType<typeof acquireSeatLock> | null = null;
         try {
-          const bridgeState = await stopIdleSharedBridgeOrDescribeActive(creds.stateDir, creds.homeDir);
-          if (bridgeState.activeSessions > 0) {
-            throw new Error(
-              `当前本机仍有 ${bridgeState.activeSessions} 个 Antigravity 云端坐席窗口正在运行，请先关闭全部窗口后再恢复个人登录态。`,
-            );
-          }
-          lock = acquireSeatLock(creds.homeDir);
-          const receiptState = readSeatReceiptState(creds.homeDir);
-          const receipt = receiptState.receipt;
-          const backupStateDir = resolveSeatBackupStateDir(creds.homeDir, creds.stateDir, receipt);
-          const sameIdentity = Boolean(
-            receipt?.identity && creds.token && receipt.identity === sha256Hex(creds.token),
-          );
-          restorePersonalOrClearPlaceholder(creds.homeDir, backupStateDir, {
-            claimUntraced: true,
-            trustedTokenHash: sameIdentity ? receipt?.token_hash : undefined,
+          await executeSeatRestorePersonal(creds, {
+            claimUntraced: false,
+            forgetLease: true,
           });
-          clearSeatReceipt(creds.homeDir);
           setNotice(zh ? "已清理本地残留坐席回执并恢复个人登录态" : "Local seat receipt cleared & personal login restored");
           await refresh();
         } catch (err) {
           setError(formatSeatError(err));
         } finally {
-          lock?.release();
           setBusy(null);
         }
         return;
@@ -373,44 +332,13 @@ export function SeatMenuView({
         setBusy(zh ? "正在归还云端坐席并恢复个人号..." : "Releasing cloud seat...");
         setError(null);
         setNotice(null);
-        let lock: ReturnType<typeof acquireSeatLock> | null = null;
         try {
-          const bridgeState = await stopIdleSharedBridgeOrDescribeActive(creds.stateDir, creds.homeDir);
-          if (bridgeState.activeSessions > 0) {
-            throw new Error(
-              `当前本机仍有 ${bridgeState.activeSessions} 个 Antigravity 云端坐席窗口正在运行，请先关闭全部窗口后再归还坐席。`,
-            );
-          }
-          lock = acquireSeatLock(creds.homeDir);
-          const receiptState = readSeatReceiptState(creds.homeDir);
-          const receipt = receiptState.receipt;
-          const devFp = buildDeviceFingerprint(creds.homeDir);
-          let relRes: { ok: boolean; released: boolean } | null = null;
-          if (receipt) {
-            relRes = await releaseSeatByReceipt(creds.gatewayUrl, creds.token, {
-              provider: "gemini",
-              device_fingerprint: receipt.device_fingerprint || devFp,
-              expected_token_hash: receipt.token_hash,
-            });
-          } else if (creds.token) {
-            relRes = await releaseSeat(creds.gatewayUrl, creds.token, { provider: "gemini" });
-          }
-          assertSeatReleaseConfirmed(relRes, zh);
-          const backupStateDir = resolveSeatBackupStateDir(creds.homeDir, creds.stateDir, receipt);
-          const sameIdentity = Boolean(
-            receipt?.identity && creds.token && receipt.identity === sha256Hex(creds.token),
-          );
-          restorePersonalOrClearPlaceholder(creds.homeDir, backupStateDir, {
-            claimUntraced: receiptState.status === "corrupt",
-            trustedTokenHash: sameIdentity ? receipt?.token_hash : undefined,
-          });
-          clearSeatReceipt(creds.homeDir);
+          await executeSeatRelease(creds);
           setNotice(zh ? "已退出云端坐席并恢复本地个人号" : "Cloud seat released and local account restored");
           await refresh();
         } catch (err) {
           setError(formatSeatError(err));
         } finally {
-          lock?.release();
           setBusy(null);
         }
       }
@@ -520,6 +448,78 @@ export function SeatMenuView({
   );
 }
 
+const SEAT_TUI_STDIN_EVENTS = ["data", "readable", "keypress"] as const;
+
+type StdinListenerFn = ((...args: unknown[]) => void) & { listener?: (...args: unknown[]) => void };
+
+export interface SeatTuiStdinLike {
+  isTTY?: boolean;
+  rawListeners?: (event: string) => unknown[];
+  listeners?: (event: string) => unknown[];
+  off?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  setRawMode?: (mode: boolean) => unknown;
+  pause?: () => unknown;
+  unref?: () => unknown;
+}
+
+export function snapshotStdinInputListeners(
+  stdin: SeatTuiStdinLike = process.stdin,
+): Map<string, Set<(...args: unknown[]) => void>> {
+  const snapshot = new Map<string, Set<(...args: unknown[]) => void>>();
+  for (const ev of SEAT_TUI_STDIN_EVENTS) {
+    const raw =
+      typeof stdin.rawListeners === "function"
+        ? stdin.rawListeners(ev)
+        : typeof stdin.listeners === "function"
+          ? stdin.listeners(ev)
+          : [];
+    const set = new Set<(...args: unknown[]) => void>();
+    for (const item of raw) {
+      if (typeof item === "function") {
+        const fn = item as StdinListenerFn;
+        set.add(fn);
+        if (typeof fn.listener === "function") set.add(fn.listener);
+      }
+    }
+    snapshot.set(ev, set);
+  }
+  return snapshot;
+}
+
+export function detachAddedStdinInputListeners(
+  stdin: SeatTuiStdinLike,
+  before: ReadonlyMap<string, ReadonlySet<(...args: unknown[]) => void>>,
+): void {
+  try {
+    // Never call arg-less stdin.removeAllListeners(): in Bun real PTYs it strips Bun's internal
+    // "resume" listener and breaks subsequent stdin reads (see cli-args.ts). Remove only named
+    // input listeners added while this TUI was mounted.
+    for (const ev of SEAT_TUI_STDIN_EVENTS) {
+      const prev = before.get(ev);
+      const current =
+        typeof stdin.rawListeners === "function"
+          ? stdin.rawListeners(ev)
+          : typeof stdin.listeners === "function"
+            ? stdin.listeners(ev)
+            : [];
+      for (const item of current) {
+        if (typeof item !== "function") continue;
+        const fn = item as StdinListenerFn;
+        if (prev?.has(fn) || (fn.listener && prev?.has(fn.listener))) continue;
+        const target = fn.listener ?? fn;
+        if (typeof stdin.off === "function") stdin.off(ev, target);
+        else stdin.removeListener?.(ev, target);
+      }
+    }
+    if (stdin.isTTY && typeof stdin.setRawMode === "function") stdin.setRawMode(false);
+    stdin.pause?.();
+    stdin.unref?.();
+  } catch {
+    // ignore
+  }
+}
+
 export function startSeatTui(opts?: {
   gatewayUrl?: string;
   token?: string;
@@ -528,6 +528,7 @@ export function startSeatTui(opts?: {
   return new Promise((resolve) => {
     let settled = false;
     let instance: ReturnType<typeof render> | null = null;
+    const preExistingStdinListeners = snapshotStdinInputListeners(process.stdin);
     let altActive = enterAlternateScreen(process.stdout);
     const leaveAlt = () => {
       if (!altActive) return;
@@ -545,14 +546,7 @@ export function startSeatTui(opts?: {
       instance?.unmount();
       instance = null;
       leaveAlt();
-      try {
-        process.stdin.removeAllListeners();
-        if (process.stdin.isTTY) process.stdin.setRawMode(false);
-        process.stdin.pause();
-        process.stdin.unref();
-      } catch {
-        // ignore
-      }
+      detachAddedStdinInputListeners(process.stdin, preExistingStdinListeners);
     };
     const onSigInt = () => { cleanup(); resolve(null); };
     const onSigTerm = () => { cleanup(); resolve(null); };

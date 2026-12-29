@@ -1,4 +1,19 @@
-export { SeatLocalCA, type LeafCert } from "./ca";
+export { SeatLocalCA, extractSpkiBitStringPayload, readDerTlv, type DerTlv, type LeafCert } from "./ca";
+export {
+  MAX_STDERR_DISPLAY_CHARS,
+  redactSecretValues,
+  sanitizeDaemonStderr,
+} from "./redact";
+export {
+  executeSeatRelease,
+  executeSeatRestorePersonal,
+  executeSeatSwitch,
+  type SeatReleaseOptions,
+  type SeatRestorePersonalOptions,
+  type SeatRestorePersonalOutcome,
+  type SeatSwitchOptions,
+  type SeatSwitchOutcome,
+} from "./actions";
 export {
   INTERCEPTED_GOOGLE_HOSTS,
   STUB_EMPTY_HOSTS,

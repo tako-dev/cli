@@ -374,6 +374,7 @@ export function detectLocalSeatBridgeProxy(
 export async function probeIsLocalSeatBridge(
   proxyUrl: string,
   timeoutMs = 400,
+  fetchFn?: typeof fetch,
 ): Promise<boolean> {
   if (!isLoopbackProxyUrl(proxyUrl)) return false;
   let parsed: URL;
@@ -389,22 +390,28 @@ export async function probeIsLocalSeatBridge(
   const port = parsed.port ? Number(parsed.port) : 80;
   const healthUrl = `http://${fmtHost}:${port}/__tako_seat_health`;
 
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(new Error("seat bridge probe timeout")), timeoutMs);
-  timer.unref?.();
+  const effectiveFetch: typeof fetch =
+    fetchFn ??
+    (((input, init) =>
+      directNodeFetch(input, { ...init, idleTimeoutMs: timeoutMs })) as typeof fetch);
+
   try {
-    const resp = await directNodeFetch(healthUrl, {
-      method: "GET",
-      redirect: "manual",
-      signal: ac.signal,
-    });
-    if (resp.status !== 200) return false;
-    const parsedBody = (await resp.json()) as { ok?: boolean; service?: string };
-    return Boolean(parsedBody?.ok && parsedBody?.service === "tako-cli-seat-bridge");
+    return await seatFetchWithTimeout<boolean>(
+      healthUrl,
+      { method: "GET", redirect: "manual" },
+      {
+        timeoutMs,
+        fetchFn: effectiveFetch,
+        createTimeoutError: () => new Error("seat bridge probe timeout"),
+        consume: async (resp) => {
+          if (resp.status !== 200) return false;
+          const parsedBody = (await resp.json()) as { ok?: boolean; service?: string };
+          return Boolean(parsedBody?.ok && parsedBody?.service === "tako-cli-seat-bridge");
+        },
+      },
+    );
   } catch {
     return false;
-  } finally {
-    clearTimeout(timer);
   }
 }
 

@@ -109,8 +109,17 @@ export function sha256Hex(input: string | Buffer): string {
 export function atomicWriteFile(filePath: string, content: string | Buffer, mode = 0o600): void {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmpPath, content, { mode });
-  renameSync(tmpPath, filePath);
+  try {
+    writeFileSync(tmpPath, content, { mode });
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure if tmp file was not created or already moved
+    }
+    throw err;
+  }
 }
 
 export function safeUnlink(filePath: string): boolean {
