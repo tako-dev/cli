@@ -361,11 +361,20 @@ export async function runCli(main: UiMain): Promise<void> {
     return;
   }
 
+  const { skipUpdate, args: effectiveArgs } = extractNoUpdateFlag(args);
+
   // agy seat 命令：tako agy seat [start|bridge|carpool|switch|status|release|inspect-personal|restore-personal]
   // 以及快捷写法 `tako agy --seat [...]`（自动复用 ~/.tako/config.json 凭据）
-  if ((args[0] === "agy" || args[0] === "antigravity") && (args[1] === "seat" || args[1] === "--seat")) {
+  // 支持前置 `--no-update`（如 `tako --no-update agy seat ...`）
+  if (
+    (effectiveArgs[0] === "agy" || effectiveArgs[0] === "antigravity") &&
+    (effectiveArgs[1] === "seat" || effectiveArgs[1] === "--seat")
+  ) {
     const { runAgySeatCommand } = await import("./clients/agy-seat");
-    const seatArgs = args[1] === "--seat" ? ["start", "cli", ...args.slice(2)] : args.slice(2);
+    const seatArgs =
+      effectiveArgs[1] === "--seat"
+        ? ["start", "cli", ...effectiveArgs.slice(2)]
+        : effectiveArgs.slice(2);
     const code = await runAgySeatCommand(seatArgs);
     if (code !== 0) process.exit(code);
     return;
@@ -400,7 +409,6 @@ export async function runCli(main: UiMain): Promise<void> {
     return;
   }
 
-  const { skipUpdate, args: effectiveArgs } = extractNoUpdateFlag(args);
   const quick = resolveQuickLaunchClient(effectiveArgs);
 
   if (!quick?.isSubcommand && (effectiveArgs[0] === "gemini" || effectiveArgs.includes("--gemini"))) {
