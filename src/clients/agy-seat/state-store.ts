@@ -8,7 +8,7 @@ import {
   rmdirSync,
   statSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   LEGACY_BACKUP_DIRNAME,
   PERSONAL_BACKUP_DIRNAME,
@@ -143,19 +143,15 @@ function parseStateDocumentRaw(raw: string): SeatStateDocument | null {
         ...(typeof parsed.updated_at === "string" ? { updated_at: parsed.updated_at } : {}),
       };
     }
-    if (isValidSeatReceipt(parsed)) {
-      return { version: 2, receipt: parsed };
-    }
-    if (isValidSharedBridgeRecord(parsed)) {
-      return { version: 2, shared_bridge: parsed };
-    }
+    if (isValidSeatReceipt(parsed)) return { version: 2, receipt: parsed };
+    if (isValidSharedBridgeRecord(parsed)) return { version: 2, shared_bridge: parsed };
   } catch {
     // corrupt JSON
   }
   return null;
 }
 
-function isLegacyLockStale(lockPath: string): boolean {
+export function isLegacyLockStale(lockPath: string): boolean {
   try {
     const raw = readFileSync(lockPath, "utf8");
     if (!raw.trim()) {
@@ -172,10 +168,41 @@ function isLegacyLockStale(lockPath: string): boolean {
   }
 }
 
+function hasLiveLegacyBridgeFile(filePath: string): boolean {
+  if (!filePath || !existsSync(filePath)) return false;
+  const raw = readOptionalText(filePath);
+  if (!raw) return false;
+  const parsed = parseStateDocumentRaw(raw);
+  return Boolean(parsed?.shared_bridge && isPidAliveQuick(parsed.shared_bridge.pid));
+}
+
+function inferHomeDirFromStateDir(stateDir: string): string | undefined {
+  if (basename(stateDir) !== SEAT_STATE_SUBDIR) return undefined;
+  const parent = dirname(stateDir);
+  if (basename(parent) !== ".tako") return undefined;
+  return dirname(parent);
+}
+
+/**
+ * Returns true when a legacy pre-Wave-2 process still holds `~/.gemini/.tako-seat-gemini.lock`
+ * or has a live legacy bridge record, signaling that `<stateDir>/backup/` must not be relocated yet.
+ */
+export function hasLiveLegacySeatProcess(homeDir?: string, stateDir?: string): boolean {
+  const effectiveHome = homeDir ?? (stateDir ? inferHomeDirFromStateDir(stateDir) : undefined);
+  if (effectiveHome) {
+    const legLock = legacyGeminiLockPath(effectiveHome);
+    if (existsSync(legLock) && !isLegacyLockStale(legLock)) return true;
+    if (hasLiveLegacyBridgeFile(legacyGeminiBridgePath(effectiveHome))) return true;
+  }
+  if (stateDir && hasLiveLegacyBridgeFile(legacyLocalBridgePath(stateDir))) return true;
+  return false;
+}
+
 /**
  * Idempotent one-time migration from legacy `~/.gemini/.tako-seat-gemini-*` and
  * `<stateDir>/shared-bridge.json` into the single authoritative `~/.tako/agy-seat/state.json`.
- * Automatically removes dead/migrated legacy `.gemini/.tako-seat-*` files on startup.
+ * Strictly writes `state.json` atomically BEFORE unlinking migrated legacy files, and preserves
+ * legacy state files while a live legacy process holds `~/.gemini/.tako-seat-gemini.lock`.
  */
 export function migrateLegacyGeminiStateFiles(homeDir: string, stateDir?: string): void {
   const legSession = legacyGeminiSessionPath(homeDir);
@@ -199,42 +226,53 @@ export function migrateLegacyGeminiStateFiles(homeDir: string, stateDir?: string
     }
   }
 
+  const liveLegacyLock = existsSync(legLock) && !isLegacyLockStale(legLock);
   const statePath = seatStateFilePath(homeDir);
   const currentRaw = readOptionalText(statePath);
   const currentDoc = currentRaw ? parseStateDocumentRaw(currentRaw) : null;
+  const currentCorrupt = currentRaw !== null && currentDoc === null;
   const doc: SeatStateDocument = currentDoc ? { ...currentDoc } : { version: 2 };
   let dirty = false;
+  const filesToUnlinkAfterWrite: string[] = [];
 
   if (existsSync(legSession)) {
     const raw = readOptionalText(legSession);
     if (raw !== null) {
       const parsed = parseStateDocumentRaw(raw);
-      if (parsed?.receipt && !doc.receipt && currentRaw === null) {
+      if (parsed?.receipt && !doc.receipt && !currentCorrupt) {
         doc.receipt = parsed.receipt;
         dirty = true;
       }
     }
-    if (!existsSync(legLock)) {
-      try { safeUnlink(legSession); } catch { /* ignore */ }
-    }
+    if (!liveLegacyLock && !currentCorrupt) filesToUnlinkAfterWrite.push(legSession);
   }
 
   for (const bridgeFile of [legBridge, legLocal].filter(Boolean)) {
     if (!existsSync(bridgeFile)) continue;
     const raw = readOptionalText(bridgeFile);
+    let bridgeAlive = false;
+    let bridgeExternalLive = false;
     if (raw !== null) {
       const parsed = parseStateDocumentRaw(raw);
-      if (parsed?.shared_bridge && !doc.shared_bridge && isPidAliveQuick(parsed.shared_bridge.pid)) {
+      bridgeAlive = Boolean(parsed?.shared_bridge && isPidAliveQuick(parsed.shared_bridge.pid));
+      bridgeExternalLive = Boolean(bridgeAlive && parsed?.shared_bridge?.pid !== process.pid);
+      if (parsed?.shared_bridge && !doc.shared_bridge && bridgeAlive && !currentCorrupt) {
         doc.shared_bridge = parsed.shared_bridge;
         dirty = true;
       }
     }
-    try { safeUnlink(bridgeFile); } catch { /* ignore */ }
+    if ((!liveLegacyLock && !bridgeExternalLive && !currentCorrupt) || !bridgeAlive) {
+      filesToUnlinkAfterWrite.push(bridgeFile);
+    }
   }
 
+  // Write-before-unlink: commit state.json atomically before deleting any legacy file.
   if (dirty) {
     doc.updated_at = new Date().toISOString();
     atomicWriteFile(statePath, JSON.stringify(doc, null, 2) + "\n", 0o600);
+  }
+  for (const file of filesToUnlinkAfterWrite) {
+    try { safeUnlink(file); } catch { /* ignore */ }
   }
 }
 
@@ -280,10 +318,12 @@ const LEGACY_SINGLE_SLOT_FILES: ReadonlyArray<{ filename: string; key: ManagedFi
 /**
  * Idempotently migrates `<stateDir>/backup/` -> `<stateDir>/personal-backup/`
  * and imports any pre-manifest single-slot `.bak` files into manifest-tracked session backups
- * before deleting obsolete legacy files and empty directories.
+ * using strict write-before-unlink ordering. Skips relocation while a live legacy process runs.
  */
-export function migrateLegacyBackupDir(stateDir: string): void {
+export function migrateLegacyBackupDir(stateDir: string, homeDir?: string): void {
   if (!stateDir?.trim()) return;
+  if (hasLiveLegacySeatProcess(homeDir, stateDir)) return;
+
   const oldDir = join(stateDir, LEGACY_BACKUP_DIRNAME);
   const newDir = personalBackupDir(stateDir);
   const hasOldDir = existsSync(oldDir);
@@ -305,40 +345,35 @@ export function migrateLegacyBackupDir(stateDir: string): void {
     const oldSessions = join(oldDir, "sessions");
     if (existsSync(oldSessions)) {
       moveDirMerge(oldSessions, join(newDir, "sessions"));
-      try { rmdirSync(oldSessions); } catch { /* ignore */ }
+      try { rmdirSync(oldSessions); } catch { /* non-empty */ }
     }
   }
 
-  // Import any legacy single-slot `.bak` files into manifest-tracked session backups, then remove them.
   const manifestPath = join(newDir, "gemini-session-manifest.json");
   let manifest: GeminiSessionManifest | null = null;
   const manifestRaw = readOptionalText(manifestPath);
   if (manifestRaw) {
     try {
       const parsed = JSON.parse(manifestRaw) as GeminiSessionManifest;
-      if (parsed?.version === 1 && parsed.provider === "gemini" && parsed.files) {
-        manifest = parsed;
-      }
+      if (parsed?.version === 1 && parsed.provider === "gemini" && parsed.files) manifest = parsed;
     } catch {
       manifest = null;
     }
   }
 
   let manifestDirty = false;
+  const legacyFilesToUnlink: string[] = [];
   for (const spec of LEGACY_SINGLE_SLOT_FILES) {
     for (const dir of [oldDir, newDir]) {
       const legacyFile = join(dir, spec.filename);
       if (!existsSync(legacyFile)) continue;
       const content = readOptionalText(legacyFile);
       if (content !== null && content.length > 0) {
-        if (!manifest) {
-          manifest = { version: 1, provider: "gemini", files: {} };
-        }
+        if (!manifest) manifest = { version: 1, provider: "gemini", files: {} };
         const existing = manifest.files[spec.key];
         if (!existing?.backedUp || !existing.backupRelPath) {
           const relPath = join("sessions", "migrated-legacy", spec.filename);
-          const absDst = join(newDir, relPath);
-          atomicWriteFile(absDst, content, 0o600);
+          atomicWriteFile(join(newDir, relPath), content, 0o600);
           manifest.files[spec.key] = {
             existedBefore: true,
             backedUp: true,
@@ -348,25 +383,27 @@ export function migrateLegacyBackupDir(stateDir: string): void {
           manifestDirty = true;
         }
       }
-      try { safeUnlink(legacyFile); } catch { /* ignore */ }
+      legacyFilesToUnlink.push(legacyFile);
     }
   }
 
+  // Write-before-unlink: commit manifest atomically before deleting any `.bak` source file.
   if (manifestDirty && manifest) {
     atomicWriteFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n", 0o600);
+  }
+  for (const legacyFile of legacyFilesToUnlink) {
+    try { safeUnlink(legacyFile); } catch { /* ignore */ }
   }
   if (hasOldDir) {
     try {
       if (readdirSync(oldDir).length === 0) rmdirSync(oldDir);
-    } catch {
-      // ignore if user placed custom files in backup/
-    }
+    } catch { /* ignore custom user files */ }
   }
 }
 
 export function migrateLegacySeatState(homeDir: string, stateDir?: string): void {
   migrateLegacyGeminiStateFiles(homeDir, stateDir);
-  if (stateDir) migrateLegacyBackupDir(stateDir);
+  if (stateDir) migrateLegacyBackupDir(stateDir, homeDir);
 }
 
 export function readSeatStateFile(homeDir: string): SeatStateReadResult {
@@ -377,9 +414,7 @@ export function readSeatStateFile(homeDir: string): SeatStateReadResult {
     const raw = readFileSync(path, "utf8");
     const doc = parseStateDocumentRaw(raw);
     if (doc) return { status: "valid", doc, path };
-  } catch {
-    // unreadable or corrupt
-  }
+  } catch { /* corrupt */ }
   return { status: "corrupt", doc: null, path };
 }
 

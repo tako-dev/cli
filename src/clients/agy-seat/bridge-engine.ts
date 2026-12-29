@@ -352,13 +352,18 @@ export class SeatBridgeEngine {
     }
 
     const classification = classifyUpstreamStatus(ev);
+    const isWindowLeaseInvalid =
+      this.opts.reacquireMode === "window" &&
+      (classification.event === "reauth_required" || (ev.statusCode === 503 && hasLeaseInvalidMarker(ev)));
+    if (isWindowLeaseInvalid) {
+      if (ev.leaseTokenHash && this.lease?.leaseTokenHash && ev.leaseTokenHash !== this.lease.leaseTokenHash) return;
+      const code =
+        (hdrs["x-tako-seat-error-code"] ?? "").trim() ||
+        (ev.statusCode === 503 ? "HTTP_503_LEASE_INVALID" : "HTTP_401");
+      void this.ensureLease({ force: true, invalidateCurrent: true, reason: code });
+      return;
+    }
     if (classification.event === "reauth_required") {
-      if (this.opts.reacquireMode === "window") {
-        if (ev.leaseTokenHash && this.lease?.leaseTokenHash && ev.leaseTokenHash !== this.lease.leaseTokenHash) return;
-        const code = (hdrs["x-tako-seat-error-code"] ?? "").trim() || "HTTP_401";
-        void this.ensureLease({ force: true, invalidateCurrent: true, reason: code });
-        return;
-      }
       this.opts.onUpstreamAlert?.(classification, ev);
       return;
     }

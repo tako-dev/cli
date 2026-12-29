@@ -48,22 +48,20 @@ export function resolveHardwareDeviceIdentity(): HardwareDeviceIdentity {
 }
 
 /**
- * Unified canonical device fingerprint (`hw-<32hex>`).
- * - Default CLI/shared-bridge sessions use the machine's canonical `device_hardware_id`.
- * - Resident daemon profiles (`--profile <name>`, e.g. `hq-agy` vs `steward` on `.26`)
- *   derive a deterministic profile-scoped `hw-<32hex>` so multiple daemons on one host
- *   stay isolated while using the single canonical format.
+ * Preserves legacy `device_fingerprint` formulas alongside canonical `device_hardware_id` (`hw-<32hex>`)
+ * so gateways can seamlessly migrate existing `<0.3.101` CLI bindings (`tako-cli-<16hex>`) in-place
+ * and keep `.26` resident daemons (`--profile`) on zero-drift 32-hex fingerprints.
  */
 export function buildDeviceFingerprint(
-  _homeDir?: string,
+  homeDir: string,
   opts?: { profile?: string },
 ): string {
   const profile = opts?.profile?.trim();
-  if (!profile) {
-    return resolveHardwareDeviceIdentity().device_hardware_id;
+  if (profile) {
+    return sha256Hex(`tako-seat-daemon:${hostname()}:${profile}`).slice(0, 32);
   }
-  const host = normalizeHardwareHost(hostname());
-  return `hw-${sha256Hex(`tako-hw-v1|profile|${host}|${profile}`).slice(0, 32)}`;
+  const raw = `${hostname()}|${currentPlatform()}|${process.arch}|${homeDir}`;
+  return `tako-cli-${sha256Hex(raw).slice(0, 16)}`;
 }
 
 function normalizeHardwareHost(host: string): string {

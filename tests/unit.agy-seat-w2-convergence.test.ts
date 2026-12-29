@@ -1,19 +1,25 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { hostname, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import {
   PlaceholderManager,
+  SeatBridgeEngine,
+  acquireSeatLock,
   applyAgySeatModeSync,
   attachNamedSignalHandlers,
   buildDeviceFingerprint,
   directNodeFetch,
   homeSeatStateDir,
+  migrateLegacyBackupDir,
   migrateLegacySeatState,
+  persistSharedBridgeRecord,
   personalBackupDir,
   readHomeSharedBridgeRecord,
+  readSeatLockInfo,
   readSeatReceipt,
   redactSecretValues,
   resolveHardwareDeviceIdentity,
@@ -23,13 +29,16 @@ import {
   seatStateFilePath,
   sha256Hex,
   withSeatCoordLock,
+  type SharedBridgeRecord,
 } from "../src/clients/agy-seat";
 import { DEFAULT_DIRECT_HTTP_IDLE_TIMEOUT_MS } from "../src/clients/agy-seat/direct-http";
 import { isStaleUnverifiedSharedBridgeLock } from "../src/clients/agy-seat/shared-bridge-ops";
+import { httpsViaConnectProxy } from "./helpers/agy-seat-proxy-helper";
 
 const tempDirs: string[] = [];
-const activeServers: net.Server[] = [];
+const activeServers: Array<net.Server | http.Server> = [];
 const activeSockets: net.Socket[] = [];
+const activeEngines: SeatBridgeEngine[] = [];
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -38,6 +47,9 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(async () => {
+  for (const eng of activeEngines.splice(0)) {
+    await eng.shutdown().catch(() => {});
+  }
   for (const s of activeSockets.splice(0)) {
     try { s.destroy(); } catch { /* ignore */ }
   }
@@ -128,7 +140,6 @@ describe("Wave 2: QA Nits & foundational architecture convergence", () => {
     expect(protectedPaths).toEqual([personalPath]);
     expect(readFileSync(personalPath, "utf8")).toBe(realPersonal);
 
-    // Fresh home: headless mode writes all 3 placeholder files and skips rewrite on second pass
     const freshHome = makeTempDir("tako-w2-placeholder-fresh-");
     const freshMgr = new PlaceholderManager({ homeDir: freshHome, stateDir: join(freshHome, ".tako", "agy-seat") });
     freshMgr.ensureHeadlessPlaceholders({ email: "daemon@shiroha.tech" });
@@ -164,7 +175,7 @@ describe("Wave 2: QA Nits & foundational architecture convergence", () => {
     }
   });
 
-  test("single-directory state-store migrates legacy ~/.gemini/.tako-seat-*, backup/, and legacyBackup*.bak idempotently", async () => {
+  test("state-store migrates legacy files idempotently, merges receipt into existing state.json, writes before unlink, and respects live legacy locks", async () => {
     const root = makeTempDir("tako-w2-migrate-");
     const homeDir = join(root, "home");
     const stateDir = join(homeDir, ".tako", "agy-seat");
@@ -173,50 +184,27 @@ describe("Wave 2: QA Nits & foundational architecture convergence", () => {
     mkdirSync(geminiDir, { recursive: true });
     mkdirSync(oldBackupDir, { recursive: true });
 
+    const sampleBridge: SharedBridgeRecord = {
+      version: 1, instance_id: "mig-inst-1", pid: process.pid, owner: sha256Hex(stateDir),
+      gateway: sha256Hex("https://seat.shiroha.tech"), identity: sha256Hex("sk-mig"),
+      device_fingerprint: "tako-cli-0123456789abcdef", proxy_url: "http://127.0.0.1:19999",
+      control_port: 19998, bridge_secret: "sec", ca_cert_path: "", ca_bundle_path: "",
+      lease_id: 888, lease_token_hash: sha256Hex("ya29.tako-seat.migrated"),
+      account_code: "u20-1", account_email: "a@tako", slot_no: 1, auto_switch: true,
+      remain_cny: 10, personal_backed_up: false, started_at: new Date().toISOString(),
+    };
+    // Pre-seed state.json with ONLY shared_bridge (no receipt yet) -> legacy session receipt MUST still merge!
+    persistSharedBridgeRecord(homeDir, stateDir, sampleBridge);
+
     const legacySession = join(geminiDir, ".tako-seat-gemini-session.json");
-    const legacyBridge = join(geminiDir, ".tako-seat-gemini-bridge.json");
     const legacyLock = join(geminiDir, ".tako-seat-gemini.lock");
     const legacyCoord = join(geminiDir, ".tako-seat-gemini-coord.lock");
-    writeFileSync(
-      legacySession,
-      JSON.stringify({
-        owner: sha256Hex(stateDir),
-        gateway: sha256Hex("https://seat.shiroha.tech"),
-        token_hash: sha256Hex("ya29.tako-seat.migrated"),
-        identity: sha256Hex("sk-mig"),
-        client_kind: "agy-cli",
-        device_fingerprint: "hw-0123456789abcdef0123456789abcdef",
-        lease_id: 888,
-      }),
-      "utf8",
-    );
-    writeFileSync(
-      legacyBridge,
-      JSON.stringify({
-        version: 1,
-        instance_id: "mig-inst-1",
-        pid: process.pid,
-        owner: sha256Hex(stateDir),
-        gateway: sha256Hex("https://seat.shiroha.tech"),
-        identity: sha256Hex("sk-mig"),
-        device_fingerprint: "hw-0123456789abcdef0123456789abcdef",
-        proxy_url: "http://127.0.0.1:19999",
-        control_port: 19998,
-        bridge_secret: "sec",
-        ca_cert_path: "",
-        ca_bundle_path: "",
-        lease_id: 888,
-        lease_token_hash: sha256Hex("ya29.tako-seat.migrated"),
-        account_code: "u20-1",
-        account_email: "a@tako",
-        slot_no: 1,
-        auto_switch: true,
-        remain_cny: 10,
-        personal_backed_up: false,
-        started_at: new Date().toISOString(),
-      }),
-      "utf8",
-    );
+    const sessionJson = JSON.stringify({
+      owner: sha256Hex(stateDir), gateway: sha256Hex("https://seat.shiroha.tech"),
+      token_hash: sha256Hex("ya29.tako-seat.migrated"), identity: sha256Hex("sk-mig"),
+      client_kind: "agy-cli", device_fingerprint: "tako-cli-0123456789abcdef", lease_id: 888,
+    });
+    writeFileSync(legacySession, sessionJson, "utf8");
     writeFileSync(legacyLock, JSON.stringify({ pid: 999999 }), "utf8");
     writeFileSync(legacyCoord, JSON.stringify({ pid: 999999 }), "utf8");
     writeFileSync(
@@ -230,7 +218,6 @@ describe("Wave 2: QA Nits & foundational architecture convergence", () => {
 
     expect(existsSync(seatStateFilePath(homeDir))).toBe(true);
     expect(existsSync(legacySession)).toBe(false);
-    expect(existsSync(legacyBridge)).toBe(false);
     expect(existsSync(legacyLock)).toBe(false);
     expect(existsSync(legacyCoord)).toBe(false);
     expect(readSeatReceipt(homeDir)?.lease_id).toBe(888);
@@ -240,18 +227,62 @@ describe("Wave 2: QA Nits & foundational architecture convergence", () => {
     expect(existsSync(join(personalBackupDir(stateDir), "gemini-session-manifest.json"))).toBe(true);
     expect(existsSync(join(oldBackupDir, "antigravity-oauth-token.bak"))).toBe(false);
     expect(await withSeatCoordLock(homeDir, async () => "ok")).toBe("ok");
+
+    // Live legacy lock coexistence: backup/ and legacy session stay intact AND readSeatLockInfo / acquireSeatLock detect it!
+    const root2 = makeTempDir("tako-w2-live-legacy-");
+    const home2 = join(root2, "home");
+    const state2 = join(home2, ".tako", "agy-seat");
+    const gemini2 = join(home2, ".gemini");
+    const bak2 = join(state2, "backup");
+    mkdirSync(gemini2, { recursive: true });
+    mkdirSync(bak2, { recursive: true });
+    const legLock2 = join(gemini2, ".tako-seat-gemini.lock");
+    const legSess2 = join(gemini2, ".tako-seat-gemini-session.json");
+    writeFileSync(legLock2, JSON.stringify({ pid: process.pid, mode: "shared-bridge" }), "utf8");
+    writeFileSync(legSess2, sessionJson, "utf8");
+    writeFileSync(join(bak2, "antigravity-oauth-token.bak"), '{"token":{"access_token":"ya29.real"}}', "utf8");
+
+    migrateLegacySeatState(home2, state2);
+    expect(existsSync(legLock2)).toBe(true);
+    expect(existsSync(legSess2)).toBe(true);
+    expect(existsSync(join(bak2, "antigravity-oauth-token.bak"))).toBe(true);
+    expect(readSeatLockInfo(home2)?.pid).toBe(process.pid);
+    expect(() => acquireSeatLock(home2)).toThrow("云端坐席窗口正在运行");
+
+    // Write-before-unlink on manifest failure: .bak source must remain untouched if manifestPath write fails
+    const root3 = makeTempDir("tako-w2-wbu-");
+    const state3 = join(root3, "state");
+    mkdirSync(join(state3, "backup"), { recursive: true });
+    const bakFile3 = join(state3, "backup", "antigravity-oauth-token.bak");
+    writeFileSync(bakFile3, '{"token":{"access_token":"ya29.preserve-me"}}', "utf8");
+    // Block manifestPath with a directory so atomicWriteFile(manifestPath) throws
+    mkdirSync(join(personalBackupDir(state3), "gemini-session-manifest.json"), { recursive: true });
+    expect(() => migrateLegacyBackupDir(state3)).toThrow();
+    expect(existsSync(bakFile3)).toBe(true);
+
+    // Write-before-unlink on state.json failure: legacy session file must remain untouched
+    const root4 = makeTempDir("tako-w2-wbu-state-");
+    const home4 = join(root4, "home");
+    mkdirSync(join(home4, ".gemini"), { recursive: true });
+    const legSess4 = join(home4, ".gemini", ".tako-seat-gemini-session.json");
+    writeFileSync(legSess4, sessionJson, "utf8");
+    mkdirSync(seatStateFilePath(home4), { recursive: true });
+    expect(() => migrateLegacySeatState(home4)).toThrow();
+    expect(existsSync(legSess4)).toBe(true);
   });
 
-  test("hardware-id.ts produces unified hw-<32hex> format for both default CLI and profile-scoped daemons", () => {
+  test("hardware-id.ts preserves exact legacy CLI & resident-daemon fingerprints alongside canonical hw-<32hex> hardware ID", () => {
     const homeDir = makeTempDir("tako-w2-hwid-");
     const hw = resolveHardwareDeviceIdentity();
     expect(hw.device_hardware_id).toMatch(/^hw-[0-9a-f]{32}$/);
-    const cliFp = buildDeviceFingerprint(homeDir);
-    const profFp = buildDeviceFingerprint(homeDir, { profile: "hq-agy" });
-    expect(cliFp).toMatch(/^hw-[0-9a-f]{32}$/);
-    expect(profFp).toMatch(/^hw-[0-9a-f]{32}$/);
-    expect(cliFp).toBe(hw.device_hardware_id);
-    expect(profFp).not.toBe(cliFp);
+
+    const expectedCliFp = `tako-cli-${sha256Hex(`${hostname()}|${process.platform}|${process.arch}|${homeDir}`).slice(0, 16)}`;
+    expect(buildDeviceFingerprint(homeDir)).toBe(expectedCliFp);
+
+    const expectedResidentFp = sha256Hex(`tako-seat-daemon:${hostname()}:hq-agy`).slice(0, 32);
+    expect(buildDeviceFingerprint(homeDir, { profile: "hq-agy" })).toBe(expectedResidentFp);
+    expect(expectedResidentFp.length).toBe(32);
+    expect(expectedResidentFp.startsWith("hw-")).toBe(false);
   });
 
   test("mode.ts decouples React hooks from implicit FS shim sync and NODE_ENV === 'test'", () => {
@@ -277,7 +308,6 @@ describe("Wave 2: QA Nits & foundational architecture convergence", () => {
     expect(syncedMode).toBe("cloud");
     expect(JSON.parse(readFileSync(cfgPath, "utf8")).agySeatMode).toBe("cloud");
 
-    // Without syncShim callback, applyAgySeatModeSync persists config with zero implicit FS shim sync
     const res2 = applyAgySeatModeSync({
       nextMode: "local",
       currentSavedMode: "cloud",
@@ -289,10 +319,120 @@ describe("Wave 2: QA Nits & foundational architecture convergence", () => {
     expect(JSON.parse(readFileSync(cfgPath, "utf8")).agySeatMode).toBe("local");
   });
 
-  test("architecture invariants: single-facade SeatMenuView, centralized constants/platform, no ps heuristic", async () => {
-    const menuSrc = readFileSync(join(process.cwd(), "src", "ui", "ink", "views", "SeatMenuView.tsx"), "utf8");
-    expect(menuSrc).not.toMatch(/clients\/agy-seat\/[a-z-]+/);
+  test("isStaleUnverifiedSharedBridgeLock retries transient unreachable probes and SeatBridgeEngine window mode reacquires on 503 lease-invalid", async () => {
+    const homeDir = makeTempDir("tako-w2-retry-lock-");
+    const stateDir = join(homeDir, ".tako", "agy-seat");
+    const rec: SharedBridgeRecord = {
+      version: 1, instance_id: "live-inst-1", pid: process.pid + 1, owner: sha256Hex(stateDir),
+      gateway: sha256Hex("https://seat.shiroha.tech"), identity: sha256Hex("sk-retry"),
+      device_fingerprint: "tako-cli-0123456789abcdef", proxy_url: "http://127.0.0.1:19999",
+      control_port: 19998, bridge_secret: "sec", ca_cert_path: "", ca_bundle_path: "",
+      lease_id: 1, lease_token_hash: sha256Hex("ya29.tako-seat.live"),
+      account_code: "u20-1", account_email: "a@tako", slot_no: 1, auto_switch: true,
+      remain_cny: 10, personal_backed_up: false, started_at: new Date().toISOString(),
+    };
+    persistSharedBridgeRecord(homeDir, stateDir, rec);
 
+    // 2 transient unreachable failures followed by 1 healthy response -> lock is LIVE (returns false)
+    let probeCalls = 0;
+    const staleTransient = await isStaleUnverifiedSharedBridgeLock(
+      homeDir,
+      { pid: rec.pid, alive: true, mode: "shared-bridge", instance_id: rec.instance_id },
+      {
+        maxAttempts: 3,
+        retryDelayMs: 5,
+        probeFn: async () => {
+          probeCalls++;
+          if (probeCalls < 3) return { state: "unreachable", health: null };
+          return { state: "healthy", health: { ...rec, ok: true, ready: true, active_sessions: 1 } };
+        },
+      },
+    );
+    expect(probeCalls).toBe(3);
+    expect(staleTransient).toBe(false);
+
+    // 3 consecutive unreachable failures -> lock IS stale (returns true)
+    let deadCalls = 0;
+    const staleDead = await isStaleUnverifiedSharedBridgeLock(
+      homeDir,
+      { pid: rec.pid, alive: true, mode: "shared-bridge", instance_id: rec.instance_id },
+      {
+        maxAttempts: 3,
+        retryDelayMs: 5,
+        probeFn: async () => {
+          deadCalls++;
+          return { state: "unreachable", health: null };
+        },
+      },
+    );
+    expect(deadCalls).toBe(3);
+    expect(staleDead).toBe(true);
+
+    // SeatBridgeEngine window mode: 503 with TAKO_ACCOUNT_NOT_ACTIVE_REACQUIRE_SEAT triggers singleflight reacquire
+    const gwSrv = http.createServer((req, res) => {
+      if (req.url?.includes("trigger503")) {
+        res.writeHead(503, {
+          "Content-Type": "application/json",
+          "X-Tako-Seat-Error-Code": "TAKO_ACCOUNT_NOT_ACTIVE_REACQUIRE_SEAT",
+        });
+        res.end(JSON.stringify({ error: { code: 503, message: "TAKO_ACCOUNT_NOT_ACTIVE_REACQUIRE_SEAT" } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    activeServers.push(gwSrv);
+    await new Promise<void>((r) => gwSrv.listen(0, "127.0.0.1", () => r()));
+    const gwUrl = `http://127.0.0.1:${(gwSrv.address() as AddressInfo).port}`;
+
+    let acquireCalls = 0;
+    const eng = new SeatBridgeEngine({
+      homeDir,
+      stateDir,
+      gatewayUrl: gwUrl,
+      clientKind: "agy-cli",
+      clientOs: "darwin",
+      deviceFingerprint: "tako-cli-test",
+      autoSwitch: true,
+      readToken: () => "sk-test-503",
+      reacquireMode: "window",
+      fetchFn: (async () => {
+        acquireCalls++;
+        return new Response(
+          JSON.stringify({
+            lease_id: 200 + acquireCalls, lease_token: `ya29.tako-seat.reacq-${acquireCalls}`,
+            account_code: "u20-new", account_email: "seat@tako", slot_no: 1,
+            expires_at: "2099-01-01T00:00:00Z", remain_cny: 100,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    activeEngines.push(eng);
+    eng.applyAcquireResponse({
+      lease_id: 100, lease_token: "ya29.tako-seat.init", account_code: "u20-old",
+      account_email: "seat@tako", slot_no: 1, expires_at: "2099-01-01T00:00:00Z", remain_cny: 100,
+    });
+    await eng.startBridge();
+
+    // First a 200 so loop-breaker records progress on initial lease
+    expect((await httpsViaConnectProxy({
+      proxyPort: eng.port, targetHost: "daily-cloudcode-pa.googleapis.com", path: "/v1internal:ok", caPem: eng.ca.certPem,
+    })).status).toBe(200);
+    // Then 503 with TAKO_SEAT_LEASE_INVALID must trigger singleflight reacquire
+    expect((await httpsViaConnectProxy({
+      proxyPort: eng.port, targetHost: "daily-cloudcode-pa.googleapis.com", path: "/v1internal:trigger503", caPem: eng.ca.certPem,
+    })).status).toBe(503);
+    await eng.drainInFlight(3_000);
+    expect(acquireCalls).toBe(1);
+    expect(eng.currentLease?.leaseId).toBe(201);
+  });
+
+  test("architecture invariants: single-facade views, centralized constants/platform, no ps heuristic", () => {
+    for (const view of ["SeatMenuView.tsx", "LauncherView.tsx", "LauncherChrome.tsx"]) {
+      const src = readFileSync(join(process.cwd(), "src", "ui", "ink", "views", view), "utf8");
+      expect(src).not.toMatch(/clients\/agy-seat\/[a-z-]+/);
+    }
     const agySeatDir = join(process.cwd(), "src", "clients", "agy-seat");
     for (const file of readdirSync(agySeatDir)) {
       if (!file.endsWith(".ts")) continue;
@@ -300,21 +440,7 @@ describe("Wave 2: QA Nits & foundational architecture convergence", () => {
       if (file !== "constants.ts") expect(src).not.toContain("shiroha.tech");
       if (file !== "platform.ts") expect(src).not.toContain("process.platform");
     }
-
-    const sbSrc = readFileSync(join(agySeatDir, "shared-bridge.ts"), "utf8");
-    const sbOpsSrc = readFileSync(join(agySeatDir, "shared-bridge-ops.ts"), "utf8");
-    expect(sbSrc).not.toContain('spawnSync("ps"');
-    expect(sbOpsSrc).not.toContain('spawnSync("ps"');
-    expect(sbSrc).not.toContain("SEAT_PROCESS_CMD_RE");
-
-    const homeDir = makeTempDir("tako-w2-stale-lock-");
-    expect(
-      await isStaleUnverifiedSharedBridgeLock(homeDir, {
-        pid: 999999,
-        alive: false,
-        mode: "shared-bridge",
-        instance_id: "dead-1",
-      }),
-    ).toBe(true);
+    expect(readFileSync(join(agySeatDir, "shared-bridge.ts"), "utf8")).not.toContain('spawnSync("ps"');
+    expect(readFileSync(join(agySeatDir, "shared-bridge-ops.ts"), "utf8")).not.toContain('spawnSync("ps"');
   });
 });

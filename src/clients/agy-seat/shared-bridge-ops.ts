@@ -46,20 +46,37 @@ export function safeUnlinkStaleSeatLock(
 /**
  * Deterministically verifies whether a live-PID `shared-bridge` session lock still belongs to
  * an actual running shared-bridge daemon using `instance_id` + control `/health` verification
- * (cross-platform, zero `ps` regex heuristics).
+ * (cross-platform, zero `ps` regex heuristics), with short retries to avoid false positives on
+ * transient CPU/GC stalls.
  */
 export async function isStaleUnverifiedSharedBridgeLock(
   homeDir: string,
   lockInfo: SeatLockInfo,
+  opts?: {
+    probeFn?: typeof probeSharedBridgeHealthDetailed;
+    maxAttempts?: number;
+    retryDelayMs?: number;
+  },
 ): Promise<boolean> {
   if (!lockInfo.alive) return true;
   if (lockInfo.mode !== "shared-bridge" || lockInfo.pid === process.pid) return false;
 
   const rec = readHomeSharedBridgeRecord(homeDir);
   if (rec && rec.pid === lockInfo.pid && (!lockInfo.instance_id || rec.instance_id === lockInfo.instance_id)) {
-    const probe = await probeSharedBridgeHealthDetailed(rec);
-    if (probe.state !== "unreachable" && probe.health?.instance_id === rec.instance_id) {
-      return false;
+    const probeFn = opts?.probeFn ?? probeSharedBridgeHealthDetailed;
+    const maxAttempts = Math.max(1, opts?.maxAttempts ?? 3);
+    const retryDelayMs = opts?.retryDelayMs ?? 250;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const probe = await probeFn(rec);
+      if (probe.state !== "unreachable" && probe.health?.instance_id === rec.instance_id) {
+        return false;
+      }
+      if (probe.state !== "unreachable") {
+        return true;
+      }
+      if (attempt + 1 < maxAttempts) {
+        await new Promise<void>((r) => setTimeout(r, retryDelayMs));
+      }
     }
     return true;
   }

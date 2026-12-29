@@ -10,7 +10,10 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { seatLockPath } from "./ownership";
-import { migrateLegacyGeminiStateFiles } from "./state-store";
+import {
+  legacyGeminiLockPath,
+  migrateLegacyGeminiStateFiles,
+} from "./state-store";
 import { SEAT_LOCK_CORRUPT_STALE_MS, SEAT_LOCK_EMPTY_STALE_MS } from "./timeouts";
 
 export interface SeatProcessLock {
@@ -40,9 +43,7 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
-export function readSeatLockInfo(homeDir: string): SeatLockInfo | null {
-  migrateLegacyGeminiStateFiles(homeDir);
-  const lockPath = seatLockPath(homeDir);
+function parseSeatLockFile(lockPath: string): SeatLockInfo | null {
   if (!existsSync(lockPath)) return null;
   try {
     const raw = readFileSync(lockPath, "utf8");
@@ -67,6 +68,16 @@ export function readSeatLockInfo(homeDir: string): SeatLockInfo | null {
   }
 }
 
+export function readSeatLockInfo(homeDir: string): SeatLockInfo | null {
+  migrateLegacyGeminiStateFiles(homeDir);
+  const current = parseSeatLockFile(seatLockPath(homeDir));
+  if (current) return current;
+  // Read-only fallback: detect any live pre-Wave-2 process still holding ~/.gemini/.tako-seat-gemini.lock
+  const legacy = parseSeatLockFile(legacyGeminiLockPath(homeDir));
+  if (legacy?.alive) return legacy;
+  return null;
+}
+
 export function acquireSeatLock(
   homeDir: string,
   meta?: {
@@ -79,6 +90,16 @@ export function acquireSeatLock(
   },
 ): SeatProcessLock {
   migrateLegacyGeminiStateFiles(homeDir);
+  const legacyLive = parseSeatLockFile(legacyGeminiLockPath(homeDir));
+  if (legacyLive?.alive) {
+    if (legacyLive.mode === "shared-bridge") {
+      throw new Error(
+        "本机仍有 Antigravity 云端坐席窗口正在运行，请先关闭全部坐席窗口后再归还或恢复个人登录态。",
+      );
+    }
+    throw new Error("本机 Antigravity 坐席登录文件正被另一坐席进程占用，请等待退出或先归还。");
+  }
+
   const lockPath = seatLockPath(homeDir);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
 
