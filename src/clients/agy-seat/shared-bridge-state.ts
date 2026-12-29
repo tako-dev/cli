@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from "node:fs";
-import http from "node:http";
 import { join, resolve } from "node:path";
 import { compareVersions } from "../../updater-verify";
 import type { ResolvedSeatCredentials } from "./gateway-client";
@@ -9,7 +8,11 @@ import {
   isSameSeatOwner,
 } from "./ownership";
 import { isPidAlive, readSeatLockInfo, readSeatReceiptState } from "./session";
-import { seatCoordLockPath, withSeatCoordLock } from "./shared-bridge-protocol";
+import {
+  requestSharedBridgeControl,
+  seatCoordLockPath,
+  withSeatCoordLock,
+} from "./shared-bridge-protocol";
 import {
   atomicWriteFile,
   isPlaceholderOwnedByStateDir,
@@ -18,7 +21,7 @@ import {
   sha256Hex,
 } from "./storage";
 
-export { homeSharedBridgeRecordPath, seatCoordLockPath, withSeatCoordLock };
+export { homeSharedBridgeRecordPath, requestSharedBridgeControl, seatCoordLockPath, withSeatCoordLock };
 
 export interface SharedBridgeRecord {
   version: 1;
@@ -55,6 +58,7 @@ export interface SharedBridgeHealth {
   shutting_down?: boolean;
   lease_valid?: boolean;
   lease_refreshing?: boolean;
+  lease_refresh_started_at?: string;
   reauth_required?: boolean;
   reauth_reason?: string;
   reauth_at?: string;
@@ -213,57 +217,6 @@ export function clearSharedBridgeRecord(stateDir: string, expectedInstanceId?: s
 export function removeSharedBridgeRecord(homeDir: string, stateDir: string, expectedInstanceId?: string): void {
   clearSharedBridgeRecord(stateDir, expectedInstanceId);
   clearSharedBridgeRecordAtPath(homeSharedBridgeRecordPath(homeDir), expectedInstanceId);
-}
-
-export async function requestSharedBridgeControl<T = Record<string, unknown>>(opts: {
-  port: number;
-  secret: string;
-  method: "GET" | "POST";
-  path: string;
-  body?: unknown;
-  timeoutMs?: number;
-}): Promise<{ status: number; data: T | null; raw: string }> {
-  const payload = opts.body !== undefined ? Buffer.from(JSON.stringify(opts.body), "utf8") : null;
-  const headers: Record<string, string> = {
-    "X-Tako-Bridge-Secret": opts.secret,
-    Connection: "close",
-  };
-  if (payload) {
-    headers["Content-Type"] = "application/json";
-    headers["Content-Length"] = String(payload.length);
-  }
-  return await new Promise((resolveReq, rejectReq) => {
-    const req = http.request(
-      {
-        hostname: "127.0.0.1",
-        port: opts.port,
-        method: opts.method,
-        path: opts.path,
-        headers,
-        timeout: opts.timeoutMs ?? 4_000,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer | string) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-        res.on("end", () => {
-          const raw = Buffer.concat(chunks).toString("utf8");
-          let parsed: T | null = null;
-          try {
-            parsed = raw ? (JSON.parse(raw) as T) : null;
-          } catch {
-            parsed = null;
-          }
-          resolveReq({ status: res.statusCode ?? 0, data: parsed, raw });
-        });
-      },
-    );
-    req.on("timeout", () => {
-      req.destroy(new Error("shared bridge control request timeout"));
-    });
-    req.on("error", rejectReq);
-    if (payload) req.write(payload);
-    req.end();
-  });
 }
 
 interface SharedBridgeProbeOutcome {

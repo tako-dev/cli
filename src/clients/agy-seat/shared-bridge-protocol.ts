@@ -105,17 +105,129 @@ export function sendControlJson(res: http.ServerResponse, status: number, body: 
   res.end(raw);
 }
 
-export async function postHandshake(urlStr: string, token: string, payload: HandshakePayload): Promise<boolean> {
+export async function requestSharedBridgeControl<T = Record<string, unknown>>(opts: {
+  port: number;
+  secret: string;
+  method: "GET" | "POST";
+  path: string;
+  body?: unknown;
+  timeoutMs?: number;
+}): Promise<{ status: number; data: T | null; raw: string }> {
+  const timeoutMs = opts.timeoutMs ?? 4_000;
+  const payload = opts.body !== undefined ? Buffer.from(JSON.stringify(opts.body), "utf8") : null;
+  const headers: Record<string, string> = {
+    "X-Tako-Bridge-Secret": opts.secret,
+    Connection: "close",
+  };
+  if (payload) {
+    headers["Content-Type"] = "application/json";
+    headers["Content-Length"] = String(payload.length);
+  }
+  return await new Promise((resolveReq, rejectReq) => {
+    let settled = false;
+    let wallTimer: ReturnType<typeof setTimeout> | undefined;
+    let req: http.ClientRequest | undefined;
+
+    const cleanup = () => {
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = undefined;
+      }
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectReq(err);
+    };
+    const succeed = (result: { status: number; data: T | null; raw: string }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveReq(result);
+    };
+
+    // Explicit wall-clock timer protects against Bun 1.3.8 http.request({ timeout }) never firing.
+    wallTimer = setTimeout(() => {
+      const err = new Error("shared bridge control request timeout");
+      try {
+        req?.destroy(err);
+      } catch {
+        // ignore destroy race
+      }
+      fail(err);
+    }, timeoutMs);
+    wallTimer.unref?.();
+
+    req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: opts.port,
+        method: opts.method,
+        path: opts.path,
+        headers,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer | string) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
+        res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          let parsed: T | null = null;
+          try {
+            parsed = raw ? (JSON.parse(raw) as T) : null;
+          } catch {
+            parsed = null;
+          }
+          succeed({ status: res.statusCode ?? 0, data: parsed, raw });
+        });
+      },
+    );
+    req.on("timeout", () => {
+      const err = new Error("shared bridge control request timeout");
+      req?.destroy(err);
+      fail(err);
+    });
+    req.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+export async function postHandshake(
+  urlStr: string,
+  token: string,
+  payload: HandshakePayload,
+  timeoutMs = 5_000,
+): Promise<boolean> {
   const url = new URL(urlStr);
   const body = Buffer.from(JSON.stringify(payload), "utf8");
   return await new Promise<boolean>((resolvePost) => {
     let settled = false;
+    let wallTimer: ReturnType<typeof setTimeout> | undefined;
+    let req: http.ClientRequest | undefined;
     const done = (ok: boolean) => {
       if (settled) return;
       settled = true;
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = undefined;
+      }
       resolvePost(ok);
     };
-    const req = http.request(
+    // Explicit wall-clock timer protects against Bun 1.3.8 http.request({ timeout }) never firing.
+    wallTimer = setTimeout(() => {
+      try {
+        req?.destroy();
+      } catch {
+        // ignore destroy race
+      }
+      done(false);
+    }, timeoutMs);
+    wallTimer.unref?.();
+
+    req = http.request(
       {
         hostname: url.hostname,
         port: Number(url.port),
@@ -127,17 +239,18 @@ export async function postHandshake(urlStr: string, token: string, payload: Hand
           "X-Tako-Handshake-Token": token,
           Connection: "close",
         },
-        timeout: 5_000,
+        timeout: timeoutMs,
       },
       (res) => {
         const ok = typeof res.statusCode === "number" && res.statusCode >= 200 && res.statusCode < 300;
+        res.on("error", () => done(false));
         res.resume();
         res.once("end", () => done(ok));
       },
     );
     req.on("error", () => done(false));
     req.on("timeout", () => {
-      req.destroy();
+      req?.destroy();
       done(false);
     });
     req.write(body);
@@ -215,7 +328,7 @@ export async function withSeatCoordLock<T>(
 ): Promise<T> {
   const lockPath = seatCoordLockPath(homeDir);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const timeoutMs = opts?.timeoutMs ?? 30_000;
+  const timeoutMs = opts?.timeoutMs ?? 15_000;
   const pollMs = opts?.pollMs ?? 50;
   const deadline = Date.now() + timeoutMs;
   const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
@@ -259,7 +372,7 @@ export async function withSeatCoordLock<T>(
               stale = true;
             } else {
               const st = statSync(lockPath);
-              if (Date.now() - st.mtimeMs > 60_000) stale = true;
+              if (Date.now() - st.mtimeMs > 20_000) stale = true;
             }
           }
         }

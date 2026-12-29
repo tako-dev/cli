@@ -37,6 +37,7 @@ import {
 export const GATEWAY_LEASE_CHECK_TIMEOUT_MS = 4_000;
 export const BRIDGE_REACQUIRE_WINDOW_MS = 60_000;
 export const BRIDGE_REACQUIRE_MAX_ATTEMPTS = 3;
+export const BRIDGE_LEASE_REFRESH_GRACE_MS = 12_000;
 export const ON_DEMAND_LEASE_RECHECK_FALLBACK_MS = 30_000;
 
 export interface GatewayLeaseCheckResult {
@@ -166,19 +167,34 @@ export function shouldReacquireOnDemandLeaseStatus(status: GatewayLeaseCheckResu
   return null;
 }
 
+function isFreshLeaseRefresh(
+  health: Pick<SharedBridgeHealth, "lease_refreshing" | "lease_refresh_started_at">,
+  nowMs: number,
+): boolean {
+  if (health.lease_refreshing !== true) return false;
+  const startedAt = health.lease_refresh_started_at?.trim();
+  if (!startedAt) return false;
+  const parsed = Date.parse(startedAt);
+  if (!Number.isFinite(parsed)) return false;
+  const ageMs = nowMs - parsed;
+  return ageMs >= -5_000 && ageMs < BRIDGE_LEASE_REFRESH_GRACE_MS;
+}
+
 export function shouldKeepBridgeAfterInactiveGatewayCheck(opts: {
   gwCheck: GatewayLeaseCheckResult;
   previousLeaseId: number;
-  currentHealth: Pick<SharedBridgeHealth, "lease_id" | "lease_refreshing">;
+  currentHealth: Pick<SharedBridgeHealth, "lease_id" | "lease_refreshing" | "lease_refresh_started_at">;
+  nowMs?: number;
 }): boolean {
   const { gwCheck, previousLeaseId, currentHealth } = opts;
+  const nowMs = opts.nowMs ?? Date.now();
   if (gwCheck.state !== "inactive") return true;
   if (gwCheck.reason === "no_active_lease") {
-    return currentHealth.lease_refreshing === true || currentHealth.lease_id !== previousLeaseId;
+    return isFreshLeaseRefresh(currentHealth, nowMs) || currentHealth.lease_id !== previousLeaseId;
   }
   if (gwCheck.reason === "lease_id_mismatch") {
     return (
-      currentHealth.lease_refreshing === true ||
+      isFreshLeaseRefresh(currentHealth, nowMs) ||
       Boolean(gwCheck.activeLeaseId && currentHealth.lease_id === gwCheck.activeLeaseId)
     );
   }

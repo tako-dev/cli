@@ -10,14 +10,16 @@ import {
 } from "./hardware-id";
 import { PLACEHOLDER_ACCESS_PREFIX } from "./storage";
 import { canonicalizeSeatPath } from "./ownership";
-import { resolveSeatControlFetch } from "./network";
+import {
+  formatTimeoutDuration, resolveSeatControlFetch, SEAT_ACQUIRE_TIMEOUT_MS, SEAT_HALL_TIMEOUT_MS,
+  SEAT_RELEASE_TIMEOUT_MS, SEAT_SWITCH_TIMEOUT_MS, seatFetchWithTimeout, type SeatRequestOptions,
+} from "./network";
 export {
-  checkSeatAccess,
-  SEAT_ACCESS_TIMEOUT_MS,
-  SEAT_ACCESS_RETRY_DELAY_MS,
-  type CheckSeatAccessOptions,
-  type SeatAccessResponse,
-  type SeatAccessStatus,
+  SEAT_ACQUIRE_TIMEOUT_MS, SEAT_HALL_TIMEOUT_MS, SEAT_RELEASE_TIMEOUT_MS, SEAT_SWITCH_TIMEOUT_MS, type SeatRequestOptions,
+};
+export {
+  checkSeatAccess, SEAT_ACCESS_TIMEOUT_MS, SEAT_ACCESS_RETRY_DELAY_MS,
+  type CheckSeatAccessOptions, type SeatAccessResponse, type SeatAccessStatus,
 } from "./access";
 
 export { buildDeviceFingerprint, formatCanonicalHardwareId, resolveHardwareDeviceIdentity, type HardwareDeviceIdentity };
@@ -372,33 +374,49 @@ async function parseError(resp: Response): Promise<SeatGatewayError> {
   }
 }
 
+async function requestSeatJson<T>(
+  gatewayUrl: string,
+  path: string,
+  init: RequestInit,
+  timeoutMs: number,
+  timeoutLabel: string,
+  fetchFn: typeof fetch,
+  opts?: SeatRequestOptions,
+): Promise<T> {
+  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
+  const resp = await seatFetchWithTimeout(
+    `${gatewayUrl.replace(/\/+$/, "")}${path}`,
+    { ...init, redirect: "manual" },
+    {
+      timeoutMs: opts?.timeoutMs ?? timeoutMs,
+      fetchFn: effectiveFetch,
+      signal: opts?.signal,
+      createTimeoutError: (ms) =>
+        new SeatGatewayError(504, "GATEWAY_TIMEOUT", `${timeoutLabel}（${formatTimeoutDuration(ms)}），请检查网络或代理设置`),
+    },
+  );
+  if (!resp.ok) throw await parseError(resp);
+  return (await resp.json()) as T;
+}
+
 export async function acquireSeat(
   gatewayUrl: string,
   takoToken: string,
   req: AcquireSeatRequest,
   fetchFn: typeof fetch = fetch,
+  opts?: SeatRequestOptions,
 ): Promise<AcquireSeatResponse> {
-  const hw =
-    req.device_hardware_id && req.device_name
-      ? null
-      : resolveHardwareDeviceIdentity();
-  const payload: AcquireSeatRequest = {
-    provider: "gemini",
-    ...(hw ?? {}),
-    ...req,
-  };
-  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
-  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/acquire`, {
-    method: "POST",
-    redirect: "manual",
-    headers: {
-      Authorization: `Bearer ${takoToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-  });
-  if (!resp.ok) throw await parseError(resp);
-  const out = (await resp.json()) as AcquireSeatResponse;
+  const hw = req.device_hardware_id && req.device_name ? null : resolveHardwareDeviceIdentity();
+  const payload: AcquireSeatRequest = { provider: "gemini", ...(hw ?? {}), ...req };
+  const out = await requestSeatJson<AcquireSeatResponse>(
+    gatewayUrl,
+    "/api/v1/leases/acquire",
+    { method: "POST", headers: { Authorization: `Bearer ${takoToken}`, "Content-Type": "application/json" }, body: JSON.stringify(payload) },
+    SEAT_ACQUIRE_TIMEOUT_MS,
+    "连接坐席网关超时",
+    fetchFn,
+    opts,
+  );
   if (!out || typeof out.lease_id !== "number" || out.lease_id <= 0 || !String(out.lease_token ?? "").startsWith(PLACEHOLDER_ACCESS_PREFIX)) {
     throw new SeatGatewayError(502, "INVALID_LEASE_RESPONSE", "网关未返回有效的坐席租约");
   }
@@ -428,19 +446,18 @@ export async function getCarpoolHall(
   gatewayUrl: string,
   takoToken?: string,
   fetchFn: typeof fetch = fetch,
+  opts?: SeatRequestOptions,
 ): Promise<CarpoolHallResponse> {
-  const headers: Record<string, string> = {};
-  if (takoToken?.trim()) {
-    headers.Authorization = `Bearer ${takoToken.trim()}`;
-  }
-  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
-  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/carpool/hall`, {
-    method: "GET",
-    redirect: "manual",
-    headers,
-  });
-  if (!resp.ok) throw await parseError(resp);
-  return (await resp.json()) as CarpoolHallResponse;
+  const headers: Record<string, string> = takoToken?.trim() ? { Authorization: `Bearer ${takoToken.trim()}` } : {};
+  return requestSeatJson<CarpoolHallResponse>(
+    gatewayUrl,
+    "/api/v1/carpool/hall",
+    { method: "GET", headers },
+    SEAT_HALL_TIMEOUT_MS,
+    "查询坐席大厅超时",
+    fetchFn,
+    opts,
+  );
 }
 
 export function verifySwitchReceipt(
@@ -513,19 +530,17 @@ export async function switchSeat(
   takoToken: string,
   req: SwitchSeatRequest,
   fetchFn: typeof fetch = fetch,
+  opts?: SeatRequestOptions,
 ): Promise<SwitchSeatResponse> {
-  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
-  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/switch`, {
-    method: "POST",
-    redirect: "manual",
-    headers: {
-      Authorization: `Bearer ${takoToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(req),
-  });
-  if (!resp.ok) throw await parseError(resp);
-  return (await resp.json()) as SwitchSeatResponse;
+  return requestSeatJson<SwitchSeatResponse>(
+    gatewayUrl,
+    "/api/v1/leases/switch",
+    { method: "POST", headers: { Authorization: `Bearer ${takoToken}`, "Content-Type": "application/json" }, body: JSON.stringify(req) },
+    SEAT_SWITCH_TIMEOUT_MS,
+    "换席网关请求超时",
+    fetchFn,
+    opts,
+  );
 }
 
 export async function releaseSeat(
@@ -533,27 +548,25 @@ export async function releaseSeat(
   takoToken: string,
   leaseTokenOrOpts?: string | { leaseToken?: string; provider?: "gemini" | "gpt" | "all" },
   fetchFn: typeof fetch = fetch,
+  reqOpts?: SeatRequestOptions,
 ): Promise<ReleaseSeatResponse> {
   const opts =
     typeof leaseTokenOrOpts === "string"
       ? { leaseToken: leaseTokenOrOpts, provider: "gemini" as const }
       : { leaseToken: leaseTokenOrOpts?.leaseToken, provider: leaseTokenOrOpts?.provider ?? ("gemini" as const) };
-
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (takoToken) headers.Authorization = `Bearer ${takoToken}`;
   const body: Record<string, string> = { provider: opts.provider };
-  if (opts.leaseToken?.trim()) {
-    body.lease_token = opts.leaseToken.trim();
-  }
-  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
-  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/release`, {
-    method: "POST",
-    redirect: "manual",
-    headers,
-    body: JSON.stringify(body),
-  });
-  if (!resp.ok) throw await parseError(resp);
-  return (await resp.json()) as ReleaseSeatResponse;
+  if (opts.leaseToken?.trim()) body.lease_token = opts.leaseToken.trim();
+  return requestSeatJson<ReleaseSeatResponse>(
+    gatewayUrl,
+    "/api/v1/leases/release",
+    { method: "POST", headers, body: JSON.stringify(body) },
+    SEAT_RELEASE_TIMEOUT_MS,
+    "归还坐席超时",
+    fetchFn,
+    reqOpts,
+  );
 }
 
 export async function releaseSeatByReceipt(
@@ -561,17 +574,15 @@ export async function releaseSeatByReceipt(
   takoToken: string,
   req: ReleaseReceiptRequest,
   fetchFn: typeof fetch = fetch,
+  opts?: SeatRequestOptions,
 ): Promise<ReleaseSeatResponse> {
-  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
-  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/release-receipt`, {
-    method: "POST",
-    redirect: "manual",
-    headers: {
-      Authorization: `Bearer ${takoToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(req),
-  });
-  if (!resp.ok) throw await parseError(resp);
-  return (await resp.json()) as ReleaseSeatResponse;
+  return requestSeatJson<ReleaseSeatResponse>(
+    gatewayUrl,
+    "/api/v1/leases/release-receipt",
+    { method: "POST", headers: { Authorization: `Bearer ${takoToken}`, "Content-Type": "application/json" }, body: JSON.stringify(req) },
+    SEAT_RELEASE_TIMEOUT_MS,
+    "归还坐席超时",
+    fetchFn,
+    opts,
+  );
 }
