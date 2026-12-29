@@ -105,9 +105,16 @@ describe("agy server-driven auto-compact bridge", () => {
     expect(computeAgyAutoCompactTokens(380_000)).toBe(340_000);
     expect(computeAgyAutoCompactTokens(200_000)).toBe(160_000);
     expect(computeAgyAutoCompactTokens(100_000)).toBe(80_000);
+    expect(computeAgyAutoCompactTokens(550_000)).toBe(510_000);
     expect(computeAgyAutoCompactTokens(551_999)).toBe(511_999);
-    // 552K+ yields >= agy's 512K built-in default -> do not override
-    expect(computeAgyAutoCompactTokens(552_000)).toBeNull();
+    // Regression: agy gateway mode skips the 512K gemini_api_key cap and defaults to ~983K;
+    // 552K..999K server caps (notably Gemini 4 at 600K below the 650K gateway cap) must still override.
+    expect(computeAgyAutoCompactTokens(552_000)).toBe(512_000);
+    expect(computeAgyAutoCompactTokens(600_000)).toBe(560_000);
+    expect(computeAgyAutoCompactTokens(650_000)).toBe(610_000);
+    expect(computeAgyAutoCompactTokens(800_000)).toBe(760_000);
+    expect(computeAgyAutoCompactTokens(999_999)).toBe(959_999);
+    // 1M+ yields >= agy's 960K gateway native threshold -> do not override
     expect(computeAgyAutoCompactTokens(1_000_000)).toBeNull();
     expect(computeAgyAutoCompactTokens(1_048_576)).toBeNull();
     expect(computeAgyAutoCompactTokens(0)).toBeNull();
@@ -131,6 +138,16 @@ describe("agy server-driven auto-compact bridge", () => {
     const env = prepareAgyEnv({}, provider);
     // 400K - 40K = 360K; haiku (200K), flash-lite (128K), gpt-oss (128K) must not drag it lower
     expect(env[AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY]).toBe("360000");
+
+    // When server raises Gemini 4 models to 600K (650K gateway ceiling), override must stay active at 560K
+    seedAgyCatalog(cacheFile, BASE, KEY, [
+      makeEntry("claude-opus-5-5", 1_000_000, 0),
+      makeEntry("gemini-4-neon", 600_000, 1),
+      makeEntry("gemini-4-hydrogen", 600_000, 2),
+      makeEntry("gemini-helium", 600_000, 3),
+    ]);
+    const env600k = prepareAgyEnv({}, provider);
+    expect(env600k[AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY]).toBe("560000");
 
     // When server raises all flagship/chat models to 1M, override disappears automatically
     seedAgyCatalog(cacheFile, BASE, KEY, [
@@ -174,6 +191,14 @@ describe("agy server-driven auto-compact bridge", () => {
     });
     expect(agyClient.getModelEnvVars?.(provider, "gemini-3.8-flash-high")).toEqual({
       [AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "340000",
+    });
+    // Per-model 600K window must inject 560000 rather than clearing the override
+    seedAgyCatalog(cacheFile, BASE, KEY, [
+      makeEntry("claude-opus-5-5", 1_000_000, 0),
+      makeEntry("gemini-4-neon", 600_000, 1),
+    ]);
+    expect(agyClient.getModelEnvVars?.(provider, "gemini-4-neon-medium")).toEqual({
+      [AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "560000",
     });
     // Explicitly launching a 1M server model clears the default session override
     expect(agyClient.getModelEnvVars?.(provider, "claude-opus-5-5-high")).toEqual({

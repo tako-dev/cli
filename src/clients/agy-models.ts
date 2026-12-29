@@ -352,8 +352,17 @@ export function resolveAgyTierModels(
 }
 
 export const AGY_AUTO_COMPACT_OVERRIDE_ENV_KEY = "AGY_CLI_AUTO_COMPACT_OVERRIDE" as const;
-/** agy CLI 1.5.x 内置旗舰 model_profiles 检查点阈值（未受服务端窗口钳制时的默认压缩线）。 */
-export const AGY_BUILTIN_AUTO_COMPACT_THRESHOLD = 512_000;
+/**
+ * agy CLI 在 `gateway`（`openai` 协议）模式下内置 1M 模型表的原生自动压缩基线。
+ *
+ * 注意：agy 内部的 `512K` 默认封顶（`store.AutoCompactWindow`）仅对 `gemini_api_key` 生效；
+ * `auth_method=gateway` 会跳过 512K，并按内置 Gemini 模型表（`MaxTokens=1,048,576`、
+ * `MaxOutputTokens=65,536`）由 `GetCheckpointConfig` 推算 `983,040` tokens 才自动压缩。
+ * 取 `960,000`（`1,000,000 - 40,000`）作为停止覆盖门限：任何 `< 1M` 的服务端受限窗口
+ * （如 400K / 550K / 600K）都会注入 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，避免越过上游 650K 硬护栏；
+ * 仅当服务端放开到 1M（`1,000,000` / `1,048,576`）及以上时返回 null，交回 agy 原生默认。
+ */
+export const AGY_BUILTIN_AUTO_COMPACT_THRESHOLD = 960_000;
 /** 对齐 agy 内部 GetDefaultCheckpointConfigForModel 的 40K 输出/安全缓冲预留。 */
 export const AGY_AUTO_COMPACT_RESERVE_TOKENS = 40_000;
 /** agy 启动前刷新服务端 `/v1beta/models` 缓存的最大陈旧时长（5 分钟）。 */
@@ -366,9 +375,9 @@ const RFC2606_NON_ROUTABLE_HOST_RE = /(?:^|\.)(?:invalid|test|example)$/i;
  * 将服务端下发的模型上下文窗口（`/v1beta/models` 的 `inputTokenLimit`，源自 Tako `ModelContextWindows`）
  * 换算为 `agy` 的自动压缩触发阈值。
  *
- * - 留出 `min(40K, 20%)` 安全缓冲，避免单次大工具输出在触发压缩前冲破上游硬顶（如 450K）。
- * - 仅当换算结果低于 `agy` 内置默认压缩线（512K）时才返回覆盖值；若服务端放开到 1M 等大窗口，
- *   返回 null，自动恢复 `agy` 原生默认行为，无需再发客户端版本。
+ * - 留出 `min(40K, 20%)` 安全缓冲，避免单次大工具输出在触发压缩前冲破上游硬顶（如 450K / 650K）。
+ * - 仅当换算结果低于 `agy` 在 gateway 模式下的 1M 原生压缩门限（960K）时返回覆盖值；
+ *   若服务端放开到 1M（`>= 1,000,000`）窗口，返回 null，自动恢复 `agy` 原生默认行为。
  */
 export function computeAgyAutoCompactTokens(contextWindow: number): number | null {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) return null;
