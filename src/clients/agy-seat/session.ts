@@ -1,14 +1,6 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { RESCUE_RESTORE_CMD, RESCUE_RESTORE_UNTRACED_CMD } from "./constants";
+import { canonicalizeSeatPath, sha256Hex } from "./fs-util";
 import {
-  atomicWriteFile,
-  isPlaceholderOwnedByStateDir,
-  readLivePlaceholderTokens,
-  sha256Hex,
-  UntracedSeatPlaceholderError,
-} from "./storage";
-import {
-  canonicalizeSeatPath,
   computeSeatOwnerHash,
   formatForeignSeatMessage,
   isSameSeatOwner,
@@ -17,15 +9,33 @@ import {
   seatReceiptPath,
 } from "./ownership";
 import {
+  acquireSeatLock,
+  isPidAlive,
+  readSeatLockInfo,
+  type SeatLockInfo,
+  type SeatProcessLock,
+} from "./session-lock";
+import { mutateSeatStateFile, readSeatStateFile } from "./state-store";
+import {
   classifyUpstreamStatus,
   type UpstreamClassification,
   type UpstreamClassificationEvent,
 } from "./status-classifier";
+import {
+  isPlaceholderOwnedByStateDir,
+  readLivePlaceholderTokens,
+  UntracedSeatPlaceholderError,
+} from "./storage";
 
 export {
+  acquireSeatLock,
   classifyUpstreamStatus,
+  isPidAlive,
+  readSeatLockInfo,
   seatLockPath,
   seatReceiptPath,
+  type SeatLockInfo,
+  type SeatProcessLock,
   type UpstreamClassification,
   type UpstreamClassificationEvent,
 };
@@ -48,11 +58,6 @@ export interface SeatReceiptReadState {
   path: string;
 }
 
-export interface SeatProcessLock {
-  readonly lockPath: string;
-  release(): void;
-}
-
 export class ForeignSeatOwnerError extends Error {
   constructor(message = "当前登录文件属于本机另一坐席配置，请在原持席终端操作。") {
     super(message);
@@ -62,196 +67,20 @@ export class ForeignSeatOwnerError extends Error {
 
 export class PendingSeatReceiptError extends Error {
   constructor(
-    message = "本终端仍有未确认归还的坐席回执，请先使用原 Tako 登录执行 `tako agy seat release`；若远端租约已失效，可先用 `tako agy seat status` 核对后执行 `tako agy seat restore-personal --forget-lease`。",
+    message = `本终端仍有未确认归还的坐席回执，请先使用原 Tako 登录执行 \`tako agy seat release\`；若远端租约已失效，可先用 \`tako agy seat status\` 核对后执行 \`${RESCUE_RESTORE_CMD}\`。`,
   ) {
     super(message);
     this.name = "PendingSeatReceiptError";
   }
 }
 
-export interface SeatLockInfo {
-  pid: number;
-  alive: boolean;
-  mode?: string;
-  owner?: string;
-  state_dir?: string;
-  gateway?: string;
-  identity?: string;
-  instance_id?: string;
-}
-
-export function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    // EPERM means the process exists under another user/sandbox
-    return code === "EPERM";
-  }
-}
-
-export function readSeatLockInfo(homeDir: string): SeatLockInfo | null {
-  const lockPath = seatLockPath(homeDir);
-  if (!existsSync(lockPath)) return null;
-  try {
-    const raw = readFileSync(lockPath, "utf8");
-    if (!raw.trim()) return null;
-    const parsed = JSON.parse(raw) as {
-      pid?: number;
-      mode?: string;
-      owner?: string;
-      state_dir?: string;
-      gateway?: string;
-      identity?: string;
-      instance_id?: string;
-    };
-    if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) {
-      return null;
-    }
-    return {
-      pid: parsed.pid,
-      alive: isPidAlive(parsed.pid),
-      mode: typeof parsed.mode === "string" ? parsed.mode : undefined,
-      owner: typeof parsed.owner === "string" ? parsed.owner : undefined,
-      state_dir: typeof parsed.state_dir === "string" ? parsed.state_dir : undefined,
-      gateway: typeof parsed.gateway === "string" ? parsed.gateway : undefined,
-      identity: typeof parsed.identity === "string" ? parsed.identity : undefined,
-      instance_id: typeof parsed.instance_id === "string" ? parsed.instance_id : undefined,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function acquireSeatLock(
-  homeDir: string,
-  meta?: {
-    mode?: string;
-    owner?: string;
-    state_dir?: string;
-    gateway?: string;
-    identity?: string;
-    instance_id?: string;
-  },
-): SeatProcessLock {
-  const lockPath = seatLockPath(homeDir);
-  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      try {
-        writeFileSync(
-          fd,
-          JSON.stringify({
-            pid: process.pid,
-            created_at: new Date().toISOString(),
-            ...(meta?.mode ? { mode: meta.mode } : {}),
-            ...(meta?.owner ? { owner: meta.owner } : {}),
-            ...(meta?.state_dir ? { state_dir: meta.state_dir } : {}),
-            ...(meta?.gateway ? { gateway: meta.gateway } : {}),
-            ...(meta?.identity ? { identity: meta.identity } : {}),
-            ...(meta?.instance_id ? { instance_id: meta.instance_id } : {}),
-          }) + "\n",
-          {
-            encoding: "utf8",
-          },
-        );
-      } finally {
-        closeSync(fd);
-      }
-      let released = false;
-      return {
-        lockPath,
-        release() {
-          if (released) return;
-          released = true;
-          try {
-            const raw = readFileSync(lockPath, "utf8");
-            const parsed = JSON.parse(raw) as { pid?: number };
-            if (parsed.pid === process.pid) {
-              unlinkSync(lockPath);
-            }
-          } catch {
-            // ignore
-          }
-        },
-      };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
-        throw err;
-      }
-      // Check for stale lock from a dead process (or an abandoned 0-byte crash lock >30s old)
-      let stale = false;
-      let existingMode = "";
-      try {
-        const raw = readFileSync(lockPath, "utf8");
-        if (!raw.trim()) {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > 30_000) {
-            stale = true;
-          }
-        } else {
-          const parsed = JSON.parse(raw) as { pid?: number; mode?: string };
-          if (typeof parsed.mode === "string") existingMode = parsed.mode;
-          if (
-            typeof parsed.pid !== "number" ||
-            !Number.isInteger(parsed.pid) ||
-            parsed.pid <= 0 ||
-            !isPidAlive(parsed.pid)
-          ) {
-            stale = true;
-          }
-        }
-      } catch {
-        try {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > 5_000) stale = true;
-        } catch {
-          stale = false;
-        }
-      }
-      if (stale && attempt === 0) {
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // ignore race
-        }
-        continue;
-      }
-      if (existingMode === "shared-bridge") {
-        throw new Error(
-          "本机仍有 Antigravity 云端坐席窗口正在运行，请先关闭全部坐席窗口后再归还或恢复个人登录态。",
-        );
-      }
-      throw new Error("本机 Antigravity 坐席登录文件正被另一坐席进程占用，请等待退出或先归还。");
-    }
-  }
-  throw new Error("无法获取本机 Antigravity 坐席进程锁。");
-}
-
 export function readSeatReceiptState(homeDir: string): SeatReceiptReadState {
-  const path = seatReceiptPath(homeDir);
-  if (!existsSync(path)) return { status: "missing", receipt: null, path };
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as SeatSessionReceipt;
-    if (
-      parsed &&
-      typeof parsed.owner === "string" &&
-      parsed.owner.length === 64 &&
-      typeof parsed.gateway === "string" &&
-      parsed.gateway.length === 64 &&
-      typeof parsed.token_hash === "string" &&
-      parsed.token_hash.length === 64
-    ) {
-      return { status: "valid", receipt: parsed, path };
-    }
-  } catch {
-    // corrupted receipt handled below
+  const st = readSeatStateFile(homeDir);
+  if (st.status === "corrupt") return { status: "corrupt", receipt: null, path: st.path };
+  if (st.status === "missing" || !st.doc?.receipt) {
+    return { status: "missing", receipt: null, path: st.path };
   }
-  return { status: "corrupt", receipt: null, path };
+  return { status: "valid", receipt: st.doc.receipt, path: st.path };
 }
 
 export function readSeatReceipt(homeDir: string): SeatSessionReceipt | null {
@@ -259,21 +88,20 @@ export function readSeatReceipt(homeDir: string): SeatSessionReceipt | null {
   if (state.status === "missing") return null;
   if (state.status === "valid") return state.receipt;
   throw new ForeignSeatOwnerError(
-    `本机坐席回执已损坏或不属于此配置（${state.path}）。确认无活跃坐席进程后，可执行 \`tako agy seat restore-personal --forget-lease --claim-untraced\` 清理恢复。`,
+    `本机坐席回执已损坏或不属于此配置（${state.path}）。确认无活跃坐席进程后，可执行 \`${RESCUE_RESTORE_UNTRACED_CMD}\` 清理恢复。`,
   );
 }
 
 export function writeSeatReceipt(homeDir: string, receipt: SeatSessionReceipt): void {
-  atomicWriteFile(seatReceiptPath(homeDir), JSON.stringify(receipt, null, 2) + "\n", 0o600);
+  mutateSeatStateFile(homeDir, (doc) => ({ ...doc, receipt }));
 }
 
 export function clearSeatReceipt(homeDir: string): void {
-  const path = seatReceiptPath(homeDir);
-  try {
-    unlinkSync(path);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-  }
+  mutateSeatStateFile(homeDir, (doc) => {
+    const next = { ...doc };
+    delete next.receipt;
+    return next;
+  });
 }
 
 export function buildSeatReceipt(opts: {
@@ -301,13 +129,6 @@ export function buildSeatReceipt(opts: {
   };
 }
 
-/**
- * Validates that this terminal/config may start or continue a seat session without clobbering
- * another account's active seat or silently overwriting an unresolved pending release receipt.
- * Same-machine + same-Tako-account + same-gateway launches across different entries/stateDirs
- * share continuity seamlessly; dead stale foreign/corrupt receipts with zero live placeholders
- * self-heal automatically.
- */
 export function validateSessionContinuity(opts: {
   homeDir: string;
   stateDir: string;
@@ -385,7 +206,7 @@ export function validateSessionContinuity(opts: {
     if (sameOwner) {
       if (!sameGateway) {
         throw new Error(
-          "坐席网关与本终端未归还租约不匹配，请使用原网关地址或先归还坐席；若确认原租约已失效，可执行 `tako agy seat restore-personal --forget-lease`。",
+          `坐席网关与本终端未归还租约不匹配，请使用原网关地址或先归还坐席；若确认原租约已失效，可执行 \`${RESCUE_RESTORE_CMD}\`。`,
         );
       }
       if (receipt.identity && (!identityHash || receipt.identity !== identityHash)) {
@@ -411,7 +232,6 @@ export function validateSessionContinuity(opts: {
       };
     }
 
-    // Foreign stateDir and different account/gateway: stale dead receipt with zero placeholders self-heals.
     if (!hasOtherLiveProcess && live.hashes.length === 0) {
       clearSeatReceipt(opts.homeDir);
       receipt = null;
@@ -455,10 +275,6 @@ export function validateSessionContinuity(opts: {
   };
 }
 
-/**
- * Reads active live placeholder proof for `tako agy seat switch` without taking the exclusive
- * session lock (allowing manual zero-restart switching while `start` or `bridge` is running).
- */
 export function readSwitchProof(opts: {
   homeDir: string;
   stateDir: string;
@@ -480,9 +296,7 @@ export function readSwitchProof(opts: {
   const identityHash = opts.takoToken ? sha256Hex(opts.takoToken) : "";
   const sameIdentity = Boolean(receipt.identity && identityHash && receipt.identity === identityHash);
 
-  if (!sameGateway) {
-    throw new Error("坐席网关不匹配，请使用领席时的网关地址。");
-  }
+  if (!sameGateway) throw new Error("坐席网关不匹配，请使用领席时的网关地址。");
   if (receipt.identity && !sameIdentity) {
     if (sameOwner) throw new PendingSeatReceiptError();
     throw new ForeignSeatOwnerError(

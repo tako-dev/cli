@@ -43,7 +43,7 @@ export async function main(): Promise<void> {
         if (args?.length) seatArgs.push("--", ...args);
         await runAgySeatCommand(seatArgs, { interactiveLauncher: true });
       } catch (err) {
-        const { outputError, waitForSeatErrorAck } = await import("../clients/agy-seat/cli-args");
+        const { outputError, waitForSeatErrorAck } = await import("../clients/agy-seat");
         outputError(false, err);
         await waitForSeatErrorAck({ context: "launcher" });
       } finally {

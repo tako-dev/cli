@@ -8,20 +8,23 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import { Box, Text, useInput } from "ink";
 import { getClientLaunchOptions } from "../../../clients/base";
 import { agySeatMenuArgs } from "../../../clients/agy";
+import {
+  buildAgyOptionRows,
+  maybeSyncAgySeatShim,
+  useAgySeatMode,
+  useSeatWhitelistAccessState,
+} from "../../../clients/agy-seat";
 import { GROK_DEFAULT_MODEL } from "../../../clients/grok";
 import { PI_DEFAULT_MODEL } from "../../../clients/pi";
 import { installAtVersion } from "../../../installer-versions";
-import { setClientProvider, resolveProviderContext } from "../../../providers";
 import { getLocale } from "../../../i18n";
 import { getOfficialQuota, type OfficialQuota } from "../../../quota";
 import { loadLauncherData } from "../../shared/launcher-data";
 import {
   buildOptionRows,
   enabledWithProviderDefaultModel,
-  EXPLICIT_DEFAULT_MODEL_SENTINEL,
   selectedArgs,
 } from "../../shared/launch-options";
-import { resolveModelPickerEntries } from "../../shared/model-picker";
 import type { LauncherClientData, LauncherLoadResult, LauncherResult } from "../../shared/types";
 import { nextLauncherFocus, type LauncherFocus } from "../launcher-keys";
 import { ProviderPicker, GroupPicker } from "./LauncherPickers";
@@ -38,8 +41,7 @@ import {
   sessionSourceLabel,
   useLauncherSessionSearch,
 } from "./LauncherSessionPane";
-import { normalizeSessionSearchInput } from "../../../sessions/input";
-import { buildAgyOptionRows, useAgySeatMode, useSeatWhitelistAccessState } from "../../../clients/agy-seat/mode";
+import { handleGroupPickerInput, handleProviderPickerInput } from "./launcher-picker-input";
 import type { LaunchOption } from "../../../clients";
 
 export type { LauncherResult } from "../../shared/types";
@@ -119,7 +121,13 @@ function LauncherViewInner({
   const isAgy = current.client.id === "agy";
   const seatAccess = useSeatWhitelistAccessState();
   const seatAllowed = seatAccess.allowed;
-  const agySeat = useAgySeatMode(isAgy, seatAllowed, { accessStatus: seatAccess.status, accessNotice: seatAccess.notice, cachedAllowed: seatAccess.preservedFromCacheOrConfig, cachedDenied: seatAccess.cachedDenied });
+  const agySeat = useAgySeatMode(isAgy, seatAllowed, {
+    accessStatus: seatAccess.status,
+    accessNotice: seatAccess.notice,
+    cachedAllowed: seatAccess.preservedFromCacheOrConfig,
+    cachedDenied: seatAccess.cachedDenied,
+    syncShim: maybeSyncAgySeatShim,
+  });
   const showProvider = !(isAgy && agySeat.mode !== "proxy");
   const isAgyNativeMode = isAgy && agySeat.mode !== "proxy";
   const optionRows = React.useMemo(() => {
@@ -194,12 +202,7 @@ function LauncherViewInner({
       setProvMsg(zh ? `✓ ${target.client.name} 安装完成` : `✓ ${target.client.name} installed`);
       setTimeout(() => setProvMsg(""), 2500);
       if (launchAfter) {
-        onResult({
-          type: "launch",
-          clientId: target.client.id,
-          projectPath: targetProject.path,
-          ...selected,
-        });
+        onResult({ type: "launch", clientId: target.client.id, projectPath: targetProject.path, ...selected });
       }
     } catch (e) {
       setProvMsg(zh ? `✗ 安装失败: ${(e as Error).message}` : `✗ Install failed: ${(e as Error).message}`);
@@ -212,155 +215,35 @@ function LauncherViewInner({
   useInput(useCallback((input: string, key: any) => {
     if (installingClient) return;
 
-    // ─── 服务商快切 picker 模式 ───
     if (pickingProvider) {
-      const pickerLen = provs.length + 1;
-      if (key.escape || input === "q") { setPickingProvider(false); return; }
-      if (key.upArrow) { setPickerIdx((p) => (p > 0 ? p - 1 : pickerLen - 1)); return; }
-      if (key.downArrow) { setPickerIdx((p) => (p < pickerLen - 1 ? p + 1 : 0)); return; }
-      if (input === "k") {
-        const prov = pickerIdx < provs.length ? provs[pickerIdx] : undefined;
-        if (prov && prov.type !== "claude-subscription" && prov.type !== "codex-subscription") {
-          setPickingProvider(false);
-          onResult({ type: "providers", clientId: current.client.id, rekeyProviderId: prov.id });
-        }
-        return;
-      }
-      if (input === "m") {
-        setPickingProvider(false);
-        onResult({ type: "providers", clientId: current.client.id });
-        return;
-      }
-      if (key.return) {
-        if (pickerIdx < provs.length) {
-          const prov = provs[pickerIdx];
-          setProvIdx(pickerIdx);
-          (async () => {
-            await setClientProvider(current.client.id, prov.id);
-            if (current.client.setupConfigFiles) {
-              try {
-                await current.client.setupConfigFiles(resolveProviderContext(prov));
-              } catch {
-                setProvMsg(zh ? "⚠ 配置同步失败" : "⚠ Config sync failed");
-                setTimeout(() => setProvMsg(""), 2500);
-                return;
-              }
-            }
-            current.activeProvIdx = pickerIdx;
-            setProvMsg(zh ? `✓ 已绑定 ${prov.name}` : `✓ Bound ${prov.name}`);
-            setTimeout(() => setProvMsg(""), 2000);
-          })();
-          setPickingProvider(false);
-        } else {
-          setPickingProvider(false);
-          onResult({ type: "providers", clientId: current.client.id });
-        }
-      }
+      handleProviderPickerInput({
+        input, key, provs, pickerIdx, current, zh,
+        setPickingProvider, setPickerIdx, setProvIdx, setProvMsg, onResult,
+      });
       return;
     }
 
-    // ─── 模型 / 分组 picker 模式 ───
     if (pickingGroup) {
-      const groupOpts = options.filter((o) => o.group === pickingGroup);
-      const isModelGroup = pickingGroup === "model";
-      const modelEntries = isModelGroup
-        ? resolveModelPickerEntries(groupOpts, pickCounts, modelQuery, zh)
-        : [];
-      const pickerLen = isModelGroup ? modelEntries.length : groupOpts.length + 1;
-
-      if (key.escape || (!isModelGroup && input === "q")) {
-        setPickingGroup(null);
-        setModelQuery("");
-        return;
-      }
-      if (key.upArrow) {
-        if (pickerLen === 0) return;
-        setPickerIdx((p) => (p > 0 ? p - 1 : pickerLen - 1));
-        return;
-      }
-      if (key.downArrow) {
-        if (pickerLen === 0) return;
-        setPickerIdx((p) => (p < pickerLen - 1 ? p + 1 : 0));
-        return;
-      }
-      if (key.return) {
-        if (isModelGroup) {
-          const picked = modelEntries[pickerIdx];
-          if (!picked) return;
-          if (picked.kind === "default") {
-            setEnabled((prev) => {
-              const next = new Set(prev);
-              for (const o of groupOpts) next.delete(o.id);
-              next.add(EXPLICIT_DEFAULT_MODEL_SENTINEL);
-              return next;
-            });
-          } else if (picked.option) {
-            const optId = picked.option.id;
-            setEnabled((prev) => {
-              const next = new Set(prev);
-              for (const o of groupOpts) next.delete(o.id);
-              next.delete(EXPLICIT_DEFAULT_MODEL_SENTINEL);
-              next.add(optId);
-              return next;
-            });
-          }
-        } else if (pickerIdx === 0) {
-          setEnabled((prev) => {
-            const next = new Set(prev);
-            for (const o of groupOpts) next.delete(o.id);
-            return next;
-          });
-        } else {
-          const picked = groupOpts[pickerIdx - 1];
-          if (picked) {
-            setEnabled((prev) => {
-              const next = new Set(prev);
-              for (const o of groupOpts) next.delete(o.id);
-              next.add(picked.id);
-              return next;
-            });
-          }
-        }
-        setPickingGroup(null);
-        setModelQuery("");
-        return;
-      }
-      if (isModelGroup) {
-        if (key.backspace || key.delete) {
-          setModelQuery((value) => value.slice(0, -1));
-          setPickerIdx(0);
-          return;
-        }
-        const searchInput = normalizeSessionSearchInput(input, key);
-        if (searchInput) {
-          setModelQuery((value) => value + searchInput);
-          setPickerIdx(0);
-        }
-      }
+      handleGroupPickerInput({
+        input, key, pickingGroup, options, pickCounts, modelQuery, pickerIdx, zh,
+        setPickingGroup, setModelQuery, setPickerIdx, setEnabled,
+      });
       return;
     }
 
-    // ─── Tab / Shift+Tab 跨区切换 ───
     if (key.tab) {
       const next = nextLauncherFocus(focus, Boolean(key.shift), optionRows.length > 0);
-      if (focus === "search" && next !== "search") {
-        sessionSearch.clearDetail();
-      }
-      if (next === "search" && focus !== "search") {
-        enterSearchFocus();
-        return;
-      }
+      if (focus === "search" && next !== "search") sessionSearch.clearDetail();
+      if (next === "search" && focus !== "search") { enterSearchFocus(); return; }
       setFocus(next);
       return;
     }
 
-    // ─── 搜索会话焦点区 ───
     if (focus === "search") {
       sessionSearch.handleSearchInput(input, key);
       return;
     }
 
-    // ─── 非搜索 / 非 picker 快捷键 ───
     if (input === "/") { enterSearchFocus(); return; }
     if (input === "q") { onResult({ type: "exit" }); return; }
     if (input === "a") { onResult({ type: "agent" }); return; }
@@ -376,7 +259,6 @@ function LauncherViewInner({
 
     const num = parseInt(input, 10);
     if (num >= 1 && num <= clients.length) { setClientIdx(num - 1); return; }
-
     if (key.leftArrow) { setClientIdx((p) => (p > 0 ? p - 1 : clients.length - 1)); return; }
     if (key.rightArrow) { setClientIdx((p) => (p < clients.length - 1 ? p + 1 : 0)); return; }
 
@@ -393,10 +275,7 @@ function LauncherViewInner({
       }
     }
     if (focus === "options") {
-      if (key.downArrow) {
-        if (optionIdx < optionRows.length - 1) setOptionIdx((p) => p + 1);
-        return;
-      }
+      if (key.downArrow) { if (optionIdx < optionRows.length - 1) setOptionIdx((p) => p + 1); return; }
       if (key.upArrow) {
         if (optionIdx > 0) setOptionIdx((p) => p - 1);
         else { setFocus("projects"); setProjectIdx(projects.length - 1); }
@@ -413,7 +292,8 @@ function LauncherViewInner({
           else next.add(row.opt.id);
           return next;
         });
-      } else if (row.kind === "seat-mode") { agySeat.toggleMode();
+      } else if (row.kind === "seat-mode") {
+        agySeat.toggleMode();
       } else if (row.kind === "group") {
         if (row.group !== "model" || !isAgyNativeMode) openGroupPicker(row.group);
       } else {
@@ -436,7 +316,8 @@ function LauncherViewInner({
       const launchArgs = isAgyNativeMode ? agySeatMenuArgs(selected.args) : selected.args;
       if (isAgy && seatAllowed && agySeat.mode === "cloud") {
         if (agySeat.loaded && agySeat.totalSeats <= 0) { agySeat.showNeedSeatNotice(zh); return; }
-        onResult({ type: "seat-launch", client: "cli", projectPath: project.path, restoreOnExit: true, args: launchArgs, selectedOptionIds: selected.selectedOptionIds }); return;
+        onResult({ type: "seat-launch", client: "cli", projectPath: project.path, restoreOnExit: true, args: launchArgs, selectedOptionIds: selected.selectedOptionIds });
+        return;
       }
       onResult({ type: "launch", clientId: current.client.id, projectPath: project.path, ...selected, args: launchArgs, ...(isAgy && agySeat.mode === "local" ? { directPersonal: true } : {}) });
     }
@@ -449,7 +330,6 @@ function LauncherViewInner({
   return (
     <Box flexDirection="column" paddingX={0} paddingY={0}>
       <Box flexDirection="column" borderStyle="round" borderColor={focus === "search" ? "cyan" : cs.color} paddingX={1} paddingY={0}>
-        {/* Header */}
         <Box justifyContent="space-between" overflow="hidden">
           <Box gap={1} overflow="hidden" flexShrink={0}>
             <Text bold wrap="truncate-end">🐙 Tako</Text>
@@ -561,12 +441,9 @@ export function LauncherView({
   if (!data) return <Text dimColor>Loading...</Text>;
   return (
     <LauncherViewInner
-      clients={data.clients}
-      defaultIdx={data.defaultIdx}
-      hasProviders={data.hasProviders}
-      pickCounts={data.pickCounts}
-      initialSessionSearch={initialSessionSearch}
-      onResult={onResult}
+      clients={data.clients} defaultIdx={data.defaultIdx}
+      hasProviders={data.hasProviders} pickCounts={data.pickCounts}
+      initialSessionSearch={initialSessionSearch} onResult={onResult}
     />
   );
 }

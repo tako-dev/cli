@@ -1,46 +1,23 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
-import { SeatLocalCA } from "./ca";
-import { startSeatLocalBridge, type BridgeStatusEvent, type SeatLocalBridge } from "./bridge";
-import {
-  acquireSeat,
-  buildDeviceFingerprint,
-  releaseSeat,
-  type AcquireSeatResponse,
-} from "./gateway-client";
-import { canonicalizeSeatPath, computeSeatOwnerHash } from "./ownership";
-import {
-  acquireSeatLock,
-  classifyUpstreamStatus,
-  validateSessionContinuity,
-} from "./session";
-import {
-  prepareDesktopAppStorage,
-  sha256Hex,
-  type PlaceholderWriteResult,
-} from "./tokens";
-import { gatewayClientKind, normalizeClientOs } from "./cli-args";
-import {
-  currentBridgeCliVersion,
-  persistSharedBridgeRecord,
-  removeSharedBridgeRecord,
-  withSeatCoordLock,
-  type SharedBridgeHealth,
-  type SharedBridgeRecord,
-} from "./shared-bridge-state";
+import { SeatBridgeEngine } from "./bridge-engine";
+import { gatewayClientKind } from "./cli-args";
+import { desktopSeatHook } from "./desktop";
+import { canonicalizeSeatPath, sha256Hex } from "./fs-util";
+import { acquireSeat, buildDeviceFingerprint } from "./gateway-client";
+import { computeSeatOwnerHash } from "./ownership";
+import { normalizeClientOs } from "./platform";
+import { acquireSeatLock, validateSessionContinuity } from "./session";
+import { createSharedBridgeControlServer } from "./shared-bridge-control";
 import {
   applyLeaseToLocalState,
   BRIDGE_ATTACH_WAIT_FOR_REACQUIRE_MS,
-  canAttemptBridgeReacquire,
   createOnDemandLeaseGuard,
   finalizeBridgeLocalResources,
   isLeaseInvalidationGatewayError,
-  switchBridgeSeatLease,
   syncSeatReceiptAccount,
 } from "./shared-bridge-lease";
-import { createSharedBridgeControlServer } from "./shared-bridge-control";
 import {
   consumeDaemonBootstrapEnv,
   isSessionAlive,
@@ -50,7 +27,18 @@ import {
   type AttachedSessionEntry,
   type DaemonInitConfig,
 } from "./shared-bridge-protocol";
+import {
+  buildSharedBridgeHealthSnapshot,
+  buildSharedBridgeRecordSnapshot,
+} from "./shared-bridge-record";
 import { installDaemonPipeErrorGuards } from "./shared-bridge-spawn";
+import {
+  persistSharedBridgeRecord,
+  removeSharedBridgeRecord,
+  withSeatCoordLock,
+} from "./shared-bridge-state";
+import { migrateLegacySeatState } from "./state-store";
+import type { PlaceholderWriteResult } from "./storage";
 
 export async function runSharedBridgeDaemon(): Promise<number> {
   installDaemonPipeErrorGuards();
@@ -76,6 +64,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
   const instanceId = randomUUID();
   const bridgeSecret = randomBytes(24).toString("hex");
   const canonicalStateDir = canonicalizeSeatPath(cfg.stateDir, cfg.homeDir);
+  migrateLegacySeatState(cfg.homeDir, canonicalStateDir);
   const ownerHash = computeSeatOwnerHash(canonicalStateDir, cfg.homeDir);
   const gatewayHash = sha256Hex(cfg.gatewayUrl.replace(/\/+$/, ""));
   const identityHash = sha256Hex(takoToken);
@@ -83,10 +72,9 @@ export async function runSharedBridgeDaemon(): Promise<number> {
   const deviceFp = buildDeviceFingerprint(cfg.homeDir);
 
   let lock: ReturnType<typeof acquireSeatLock> | null = null;
-  let bridge: SeatLocalBridge | null = null;
   let controlServer: http.Server | null = null;
+  let engine: SeatBridgeEngine | null = null;
   let injected = false;
-  let leaseToken = "";
 
   try {
     lock = acquireSeatLock(cfg.homeDir, {
@@ -106,7 +94,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
     const backupStateDir = continuity.backupStateDir ?? canonicalStateDir;
 
     const requestedAutoSwitch = !cfg.noAutoSwitch;
-    const lease = await acquireSeat(cfg.gatewayUrl, takoToken, {
+    const initialLease = await acquireSeat(cfg.gatewayUrl, takoToken, {
       provider: "gemini",
       account_code: cfg.accountCode?.trim() || undefined,
       invite_code: cfg.inviteCode?.trim() || undefined,
@@ -119,58 +107,29 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       expected_token_hash: continuity.expectedTokenHash,
     });
 
-    let currentLeaseId = lease.lease_id;
-    leaseToken = lease.lease_token;
-    let leaseTokenHash = sha256Hex(leaseToken);
-    let autoSwitchEnabled = requestedAutoSwitch && lease.auto_switch !== false;
-    let currentAccount = lease.account_code;
-    let currentAccountEmail = lease.account_email;
-    let currentSlotNo = lease.slot_no;
-    let currentMaxSeats = lease.max_seats;
-    let currentRemainCny = lease.remain_cny;
     let desktopPrepared = false;
-    let switchInFlight: Promise<void> | null = null;
-    let reacquireInFlight: Promise<boolean> | null = null;
-    let reacquireStartedAt: string | undefined;
-    let recentReacquireTimestamps: number[] = [];
-    let leaseSawSuccess = false;
+    let bootstrapped = false;
+    let lastAccountEmail = initialLease.account_email;
     let reauthRequired = false;
     let reauthReason: string | undefined;
     let reauthAt: string | undefined;
-    let shuttingDown = false;
-    let shutdownPromise: Promise<void> | null = null;
     let pendingRestoreOnExit = cfg.restoreOnExit;
     let pendingReleaseOnExit = cfg.releaseOnExit;
+    let controlPort = 0;
+    let tokResult: PlaceholderWriteResult;
+    const startedAt = new Date().toISOString();
 
     const sessions = new Map<string, AttachedSessionEntry>([[
       cfg.initialSessionId,
-      { sessionId: cfg.initialSessionId, pid: cfg.initialPid, clientKind: cfg.clientKind, restoreOnExit: cfg.restoreOnExit, releaseOnExit: cfg.releaseOnExit, attachedAt: Date.now() },
+      {
+        sessionId: cfg.initialSessionId,
+        pid: cfg.initialPid,
+        clientKind: cfg.clientKind,
+        restoreOnExit: cfg.restoreOnExit,
+        releaseOnExit: cfg.releaseOnExit,
+        attachedAt: Date.now(),
+      },
     ]]);
-
-    const startedAt = new Date().toISOString();
-    let controlPort = 0;
-    let tokResult: PlaceholderWriteResult;
-    let ca: SeatLocalCA;
-
-    const buildRecord = (): SharedBridgeRecord => {
-      const cliVersion = currentBridgeCliVersion();
-      return {
-        version: 1, ...(cliVersion ? { cli_version: cliVersion } : {}), instance_id: instanceId, pid: process.pid, owner: ownerHash,
-        state_dir: canonicalStateDir, gateway: gatewayHash, identity: identityHash,
-        device_fingerprint: deviceFp, proxy_url: bridge!.proxyUrl, control_port: controlPort,
-        bridge_secret: bridgeSecret, ca_cert_path: ca.certPath, ca_bundle_path: ca.bundlePath,
-        lease_id: currentLeaseId, lease_token_hash: leaseTokenHash, account_code: currentAccount,
-        account_email: currentAccountEmail, slot_no: currentSlotNo, max_seats: currentMaxSeats,
-        auto_switch: autoSwitchEnabled, remain_cny: currentRemainCny,
-        personal_backed_up: tokResult.personalBackedUp, desktop_prepared: desktopPrepared,
-        started_at: startedAt,
-      };
-    };
-
-    const persistRecord = () => {
-      if (shuttingDown || reauthRequired || !bridge || controlPort <= 0) return;
-      try { persistSharedBridgeRecord(cfg.homeDir, canonicalStateDir, buildRecord()); } catch { /* best effort */ }
-    };
 
     let exitResolve: (() => void) | null = null;
     const exitDone = new Promise<void>((r) => { exitResolve = r; });
@@ -185,39 +144,47 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       }, 25).unref?.();
     };
 
+    const buildRecord = () =>
+      buildSharedBridgeRecordSnapshot({
+        instanceId, ownerHash, canonicalStateDir, gatewayHash, identityHash,
+        deviceFp, bridgeSecret, startedAt, controlPort,
+        personalBackedUp: tokResult.personalBackedUp, desktopPrepared, engine: engine!,
+      });
+
+    const persistRecord = () => {
+      if (!engine || engine.isShuttingDown || reauthRequired || controlPort <= 0) return;
+      try { persistSharedBridgeRecord(cfg.homeDir, canonicalStateDir, buildRecord()); } catch { /* best effort */ }
+    };
+
     const performFinalCleanup = async (opts?: {
       forceRelease?: boolean;
       forceRestore?: boolean;
       skipRelease?: boolean;
       clearInvalidReceipt?: boolean;
     }): Promise<void> => {
-      if (shutdownPromise) return shutdownPromise;
-      shutdownPromise = (async () => {
-        shuttingDown = true;
+      if (!engine) return;
+      await engine.shutdown(async () => {
         if (reapTimer) {
           clearInterval(reapTimer);
           reapTimer = null;
         }
         removeSharedBridgeRecord(cfg.homeDir, canonicalStateDir, instanceId);
-        if (switchInFlight) {
-          await Promise.race([switchInFlight, new Promise((r) => setTimeout(r, 2_000))]).catch(() => {});
-        }
-        if (bridge) await bridge.close().catch(() => {});
+        const cur = engine!.currentLease;
         await finalizeBridgeLocalResources({
           homeDir: cfg.homeDir,
           backupStateDir,
           gatewayUrl: cfg.gatewayUrl,
           takoToken,
-          leaseToken,
-          leaseTokenHash,
+          leaseToken: cur?.leaseToken ?? initialLease.lease_token,
+          leaseTokenHash: cur?.leaseTokenHash ?? sha256Hex(initialLease.lease_token),
           shouldRelease: !opts?.skipRelease && Boolean(pendingReleaseOnExit || opts?.forceRelease),
           shouldRestore: Boolean(pendingRestoreOnExit || opts?.forceRestore),
           clearInvalidReceipt: Boolean(opts?.clearInvalidReceipt),
+          desktopHook: desktopSeatHook,
         });
         lock?.release();
         lock = null;
-      })();
-      return shutdownPromise;
+      });
     };
 
     const invalidateAndExit = async (reason: string, deferCloseMs = 0): Promise<void> => {
@@ -227,171 +194,69 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         reauthAt = new Date().toISOString();
       }
       removeSharedBridgeRecord(cfg.homeDir, canonicalStateDir, instanceId);
-      if (deferCloseMs > 0) {
-        await new Promise<void>((r) => setTimeout(r, deferCloseMs));
-      }
+      if (deferCloseMs > 0) await new Promise<void>((r) => setTimeout(r, deferCloseMs));
       await performFinalCleanup({ skipRelease: true, forceRestore: true, clearInvalidReceipt: true });
       scheduleExit();
-    };
-
-    const applyRefreshedLease = (nextLease: AcquireSeatResponse): void => {
-      const nextToken = nextLease.lease_token;
-      tokResult = applyLeaseToLocalState({
-        homeDir: cfg.homeDir,
-        backupStateDir,
-        gatewayUrl: cfg.gatewayUrl,
-        takoToken,
-        clientKind: gwClientKind,
-        deviceFingerprint: deviceFp,
-        lease: nextLease,
-        prepareDesktop: desktopPrepared && nextLease.account_email !== currentAccountEmail,
-      });
-      currentLeaseId = nextLease.lease_id;
-      leaseGuard.resetExpiry(nextLease.expires_at);
-      leaseToken = nextToken;
-      leaseTokenHash = sha256Hex(nextToken);
-      currentAccount = nextLease.account_code;
-      currentAccountEmail = nextLease.account_email;
-      currentSlotNo = nextLease.slot_no;
-      currentMaxSeats = nextLease.max_seats;
-      autoSwitchEnabled = requestedAutoSwitch && nextLease.auto_switch !== false;
-      currentRemainCny = nextLease.remain_cny;
-      leaseSawSuccess = false;
-      reauthRequired = false;
-      reauthReason = undefined;
-      reauthAt = undefined;
-      bridge?.updateLeaseToken(nextToken);
-      persistRecord();
-    };
-
-    const triggerInPlaceReacquire = (reason: string): Promise<boolean> => {
-      if (shuttingDown || reauthRequired) return Promise.resolve(false);
-      if (reacquireInFlight) return reacquireInFlight;
-      const gate = canAttemptBridgeReacquire({
-        timestamps: recentReacquireTimestamps,
-        now: Date.now(),
-        leaseSawSuccess,
-      });
-      recentReacquireTimestamps = gate.nextTimestamps;
-      if (!gate.allowed) {
-        void invalidateAndExit(`${reason}:${gate.reason ?? "reacquire_blocked"}`, 30);
-        return Promise.resolve(false);
-      }
-      const prevLeaseToken = leaseToken;
-      const prevLeaseTokenHash = leaseTokenHash;
-      reacquireStartedAt = new Date().toISOString();
-      reacquireInFlight = (async (): Promise<boolean> => {
-        try {
-          const nextLease = await acquireSeat(cfg.gatewayUrl, takoToken, {
-            provider: "gemini",
-            account_code: cfg.accountCode?.trim() || undefined,
-            invite_code: cfg.inviteCode?.trim() || undefined,
-            auto_switch: requestedAutoSwitch,
-            force_new_account: false,
-            client_kind: gwClientKind,
-            client_os: normalizeClientOs(),
-            device_fingerprint: deviceFp,
-            lease_token: prevLeaseToken,
-            expected_token_hash: prevLeaseTokenHash,
-          });
-          if (shuttingDown) {
-            await releaseSeat(cfg.gatewayUrl, takoToken, {
-              leaseToken: nextLease.lease_token,
-              provider: "gemini",
-            }).catch(() => {});
-            return false;
-          }
-          applyRefreshedLease(nextLease);
-          return true;
-        } catch (err) {
-          if (!shuttingDown) {
-            const detail = err instanceof Error ? err.message : String(err);
-            void invalidateAndExit(`${reason}: ${detail}`, 30);
-          }
-          return false;
-        }
-      })().finally(() => {
-        reacquireInFlight = null;
-        reacquireStartedAt = undefined;
-      });
-      return reacquireInFlight;
     };
 
     const leaseGuard = createOnDemandLeaseGuard({
       gatewayUrl: cfg.gatewayUrl,
       token: takoToken,
-      initialExpiresAt: lease.expires_at,
-      getCurrentLeaseId: () => currentLeaseId,
-      isUnavailable: () => shuttingDown || reauthRequired,
-      getReacquireInFlight: () => reacquireInFlight,
-      triggerReacquire: triggerInPlaceReacquire,
+      initialExpiresAt: initialLease.expires_at,
+      getCurrentLeaseId: () => engine?.currentLease?.leaseId ?? initialLease.lease_id,
+      isUnavailable: () => Boolean(engine?.isShuttingDown || reauthRequired),
+      getReacquireInFlight: () => engine?.pendingReacquire ?? null,
+      triggerReacquire: (reason) => engine!.ensureLease({ force: true, invalidateCurrent: true, reason }),
     });
 
-    const performSeatSwitch = async (opts: {
-      targetAccount: string;
-      clientKind: string;
-      inviteCode?: string;
-      requireActualSwitch: boolean;
-    }): Promise<void> => {
-      const switched = await switchBridgeSeatLease({
-        homeDir: cfg.homeDir,
-        gatewayUrl: cfg.gatewayUrl,
-        takoToken,
-        leaseId: currentLeaseId,
-        leaseToken,
-        deviceFingerprint: deviceFp,
-        fromAccountCode: currentAccount,
-        ...opts,
-      });
-      currentAccount = switched.accountCode;
-      if (switched.slotNo) currentSlotNo = switched.slotNo;
-      persistRecord();
-    };
-
-    const handleBridgeStatus = (ev: BridgeStatusEvent) => {
-      const hdrAccount = (ev.headers["x-tako-seat-account"] ?? "").trim();
-      if (ev.statusCode >= 200 && ev.statusCode < 300) {
-        if (!ev.leaseTokenHash || ev.leaseTokenHash === leaseTokenHash) {
-          leaseSawSuccess = true;
-        }
-        if (hdrAccount && hdrAccount.toLowerCase() !== currentAccount.toLowerCase()) {
-          currentAccount = hdrAccount;
-          syncSeatReceiptAccount(cfg.homeDir, hdrAccount);
-          persistRecord();
-        }
-        return;
-      }
-      if (ev.statusCode !== 401 && hdrAccount && hdrAccount.toLowerCase() !== currentAccount.toLowerCase()) {
-        currentAccount = hdrAccount;
-        syncSeatReceiptAccount(cfg.homeDir, hdrAccount);
-        persistRecord();
-      }
-      const { event: evName, canSwitch } = classifyUpstreamStatus(ev);
-      if (evName === "reauth_required") {
-        // Ignore stale 401 responses emitted by requests sent before an in-place lease refresh completed.
-        if (ev.leaseTokenHash && ev.leaseTokenHash !== leaseTokenHash) return;
-        const code = (ev.headers["x-tako-seat-error-code"] ?? "").trim() || "HTTP_401";
-        void triggerInPlaceReacquire(code);
-        return;
-      }
-      if (!evName || !canSwitch || !autoSwitchEnabled || switchInFlight || reacquireInFlight || reauthRequired) return;
-      switchInFlight = performSeatSwitch({
-        targetAccount: "auto",
-        clientKind: gwClientKind,
-        requireActualSwitch: true,
-      })
-        .catch((swErr) => {
-          if (isLeaseInvalidationGatewayError(swErr)) {
-            void triggerInPlaceReacquire("SWITCH_401");
-          }
-        })
-        .finally(() => {
-          switchInFlight = null;
+    engine = new SeatBridgeEngine({
+      homeDir: cfg.homeDir,
+      stateDir: canonicalStateDir,
+      gatewayUrl: cfg.gatewayUrl,
+      clientKind: gwClientKind,
+      clientOs: normalizeClientOs(),
+      deviceFingerprint: deviceFp,
+      accountCode: cfg.accountCode,
+      autoSwitch: requestedAutoSwitch,
+      clientAutoSwitch: true,
+      readToken: () => takoToken,
+      readInvite: () => cfg.inviteCode ?? "",
+      reacquireMode: "window",
+      beforeForward: () => leaseGuard.beforeForward(),
+      onLeaseApplied: (nextLease, state) => {
+        if (!bootstrapped) return;
+        tokResult = applyLeaseToLocalState({
+          homeDir: cfg.homeDir,
+          backupStateDir,
+          gatewayUrl: cfg.gatewayUrl,
+          takoToken,
+          clientKind: gwClientKind,
+          deviceFingerprint: deviceFp,
+          lease: nextLease,
+          prepareDesktop: desktopPrepared && nextLease.account_email !== lastAccountEmail,
+          desktopHook: desktopSeatHook,
         });
-    };
+        lastAccountEmail = nextLease.account_email;
+        leaseGuard.resetExpiry(state.expiresAt);
+        reauthRequired = false;
+        reauthReason = undefined;
+        reauthAt = undefined;
+        persistRecord();
+      },
+      onInvalidated: (reason) => {
+        void invalidateAndExit(reason, 30);
+      },
+      onAccountChanged: (_prev, nextAcc) => {
+        syncSeatReceiptAccount(cfg.homeDir, nextAcc);
+        persistRecord();
+      },
+      onAutoSwitchComplete: ({ ok }) => {
+        if (ok) persistRecord();
+      },
+    });
 
     try {
-      const wantDesktop = cfg.clientKind === "hub" || cfg.clientKind === "ide";
+      const wantDesktop = desktopSeatHook.isDesktopClient(cfg.clientKind);
       tokResult = applyLeaseToLocalState({
         homeDir: cfg.homeDir,
         backupStateDir,
@@ -399,40 +264,34 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         takoToken,
         clientKind: gwClientKind,
         deviceFingerprint: deviceFp,
-        lease,
+        lease: initialLease,
         prepareDesktop: wantDesktop,
+        desktopHook: desktopSeatHook,
       });
       injected = true;
       desktopPrepared = wantDesktop;
-      ca = SeatLocalCA.loadOrCreate(join(canonicalStateDir, "ca"));
-      bridge = await startSeatLocalBridge({
-        gatewayUrl: cfg.gatewayUrl,
-        leaseToken,
-        ca,
-        beforeForward: () => leaseGuard.beforeForward(),
-        onStatus: handleBridgeStatus,
-        onProxySuccess: (tokHash) => {
-          if (!tokHash || tokHash === leaseTokenHash) leaseSawSuccess = true;
-        },
-      });
+      engine.applyAcquireResponse(initialLease);
+      bootstrapped = true;
+      await engine.startBridge();
     } catch (setupErr) {
-      if (bridge) await bridge.close().catch(() => {});
+      await engine.shutdown().catch(() => {});
       await finalizeBridgeLocalResources({
         homeDir: cfg.homeDir,
         backupStateDir,
         gatewayUrl: cfg.gatewayUrl,
         takoToken,
-        leaseToken,
-        leaseTokenHash,
+        leaseToken: initialLease.lease_token,
+        leaseTokenHash: sha256Hex(initialLease.lease_token),
         shouldRelease: true,
         shouldRestore: injected,
         clearInvalidReceipt: false,
+        desktopHook: desktopSeatHook,
       });
       throw setupErr;
     }
 
-    const maybeShutdownIfIdle = async (forceRelease = false, forceRestore = false): Promise<boolean> => {
-      return withSeatCoordLock(cfg.homeDir, async () => {
+    const maybeShutdownIfIdle = async (forceRelease = false, forceRestore = false): Promise<boolean> =>
+      withSeatCoordLock(cfg.homeDir, async () => {
         for (const [id, entry] of sessions) {
           if (!isSessionAlive(entry)) {
             pendingRestoreOnExit = pendingRestoreOnExit || entry.restoreOnExit;
@@ -444,51 +303,42 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         await performFinalCleanup({ forceRelease, forceRestore });
         return true;
       });
-    };
 
     controlServer = createSharedBridgeControlServer({
       bridgeSecret,
       buildRecord,
-      getHealth: (): SharedBridgeHealth => {
-        const healthy = !shuttingDown && !reauthRequired;
-        return {
-          ok: healthy,
-          ready: healthy,
-          shutting_down: shuttingDown,
-          lease_valid: !reauthRequired,
-          lease_refreshing: Boolean(reacquireInFlight),
-          ...(reacquireStartedAt ? { lease_refresh_started_at: reacquireStartedAt } : {}),
-          reauth_required: reauthRequired,
-          ...(reauthReason ? { reauth_reason: reauthReason } : {}),
-          ...(reauthAt ? { reauth_at: reauthAt } : {}),
-          ...buildRecord(),
-          active_sessions: sessions.size,
-        };
-      },
-      isUnavailable: () => ({ unavailable: shuttingDown || reauthRequired, reauthRequired }),
+      getHealth: () =>
+        buildSharedBridgeHealthSnapshot({
+          record: buildRecord(),
+          engine: engine!,
+          reauthRequired,
+          reauthReason,
+          reauthAt,
+          activeSessions: sessions.size,
+        }),
+      isUnavailable: () => ({ unavailable: engine!.isShuttingDown || reauthRequired, reauthRequired }),
       waitForPendingReacquire: async () => {
-        if (!reacquireInFlight) return;
+        const inflight = engine!.pendingReacquire;
+        if (!inflight) return;
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
-          reacquireInFlight.catch(() => false),
+          inflight.catch(() => false),
           new Promise<void>((r) => { timer = setTimeout(r, BRIDGE_ATTACH_WAIT_FOR_REACQUIRE_MS); timer.unref?.(); }),
         ]).finally(() => { if (timer) clearTimeout(timer); });
       },
       switchAccountIfNeeded: async ({ requestedAccount, inviteCode, clientKind }) => {
-        if (
-          !requestedAccount ||
-          requestedAccount.toLowerCase() === "auto" ||
-          requestedAccount.toLowerCase() === currentAccount.toLowerCase()
-        ) {
+        const currentAcc = engine!.currentLease?.accountCode ?? "";
+        if (!requestedAccount || requestedAccount.toLowerCase() === "auto" || requestedAccount.toLowerCase() === currentAcc.toLowerCase()) {
           return { ok: true };
         }
         try {
-          await performSeatSwitch({
+          await engine!.switchAccount({
             targetAccount: requestedAccount,
             clientKind: gatewayClientKind(clientKind),
             inviteCode,
             requireActualSwitch: false,
           });
+          persistRecord();
           return { ok: true };
         } catch (swErr) {
           if (isLeaseInvalidationGatewayError(swErr)) {
@@ -499,8 +349,8 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         }
       },
       ensureDesktopPrepared: (kind) => {
-        if ((kind === "hub" || kind === "ide") && !desktopPrepared) {
-          prepareDesktopAppStorage(cfg.homeDir, backupStateDir, currentAccountEmail, true);
+        if (desktopSeatHook.isDesktopClient(kind) && !desktopPrepared) {
+          desktopSeatHook.prepareAppStorage(cfg.homeDir, backupStateDir, engine!.currentLease?.accountEmail ?? "", true);
           desktopPrepared = true;
           persistRecord();
         }
@@ -524,8 +374,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
             sessions.delete(sessionId);
           }
         }
-        const closedNow =
-          sessions.size === 0 ? await maybeShutdownIfIdle(forceRelease, forceRestore) : false;
+        const closedNow = sessions.size === 0 ? await maybeShutdownIfIdle(forceRelease, forceRestore) : false;
         return { remainingSessions: sessions.size, shuttingDown: closedNow };
       },
       shutdownIdle: async () => {
@@ -538,7 +387,6 @@ export async function runSharedBridgeDaemon(): Promise<number> {
           reauthReason = reason || "lease_invalidated";
           reauthAt = new Date().toISOString();
         }
-        // Force shutdown is invoked while the caller already holds seatCoordLock; never re-enter it.
         await performFinalCleanup({
           skipRelease: leaseInvalidated,
           forceRestore: leaseInvalidated,
@@ -561,21 +409,21 @@ export async function runSharedBridgeDaemon(): Promise<number> {
 
     reapTimer = startDaemonSessionReaper({
       sessions,
-      isShuttingDown: () => shuttingDown,
+      isShuttingDown: () => engine!.isShuttingDown,
       maybeShutdownIfIdle: () => maybeShutdownIfIdle(false, false),
       scheduleExit,
     });
 
-    const onTerminationSignal = () => {
+    engine.attachSignals(() => {
       void performFinalCleanup({ forceRelease: false, forceRestore: false }).finally(() => scheduleExit());
-    };
-    process.removeAllListeners("SIGTERM");
-    process.removeAllListeners("SIGINT");
-    process.once("SIGTERM", onTerminationSignal);
-    process.once("SIGINT", onTerminationSignal);
+    }, { once: true });
 
     if (handshakeUrl && handshakeToken) {
-      const delivered = await postHandshake(handshakeUrl, handshakeToken, { ok: true, bridge: record, active_window_count: sessions.size });
+      const delivered = await postHandshake(handshakeUrl, handshakeToken, {
+        ok: true,
+        bridge: record,
+        active_window_count: sessions.size,
+      });
       if (!delivered) {
         await performFinalCleanup({ forceRelease: false, forceRestore: false });
         scheduleExit();

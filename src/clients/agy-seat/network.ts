@@ -1,30 +1,60 @@
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { isBlockedSeatNoProxyEntry } from "./bridge-hosts";
+import {
+  BRIDGE_HEALTH_PATH,
+  BRIDGE_SERVICE_ID,
+  DEFAULT_NO_PROXY_ENTRIES,
+  DEFAULT_SEAT_GATEWAY_HOST,
+  DEFAULT_TAKO_CONTROL_HOST,
+} from "./constants";
 import { directNodeFetch } from "./direct-http";
-import { canonicalizeSeatPath, homeSharedBridgeRecordPath } from "./ownership";
+import {
+  buildSeatDaemonSpawnEnv,
+  buildSeatNoProxyValue,
+  deleteEnvKeysCaseInsensitive,
+  extractHostname,
+  getEffectiveProxyForUrl,
+  hasInheritedSeatBridgeEnv,
+  isHostBypassedByNoProxy,
+  isLoopbackHostname,
+  isLoopbackProxyUrl,
+  isSeatActiveEnv,
+  normalizeProxyOrigin,
+  readKnownSharedBridgeProxyUrls,
+  stripIpv6Brackets,
+} from "./network-env";
+import {
+  BRIDGE_LOOPBACK_PROBE_TIMEOUT_MS,
+  formatTimeoutDuration,
+  SEAT_ACQUIRE_TIMEOUT_MS,
+  SEAT_HALL_TIMEOUT_MS,
+  SEAT_RELEASE_TIMEOUT_MS,
+  SEAT_STATUS_TIMEOUT_MS,
+  SEAT_SWITCH_TIMEOUT_MS,
+} from "./timeouts";
 
-export { directNodeFetch };
-
-export const DEFAULT_SEAT_GATEWAY_HOST = "seat.shiroha.tech";
-export const DEFAULT_TAKO_CONTROL_HOST = "tako.shiroha.tech";
-export const DEFAULT_NO_PROXY_ENTRIES = ["localhost", "127.0.0.1", "::1"] as const;
-
-export const SEAT_ACQUIRE_TIMEOUT_MS = 12_000;
-export const SEAT_SWITCH_TIMEOUT_MS = 12_000;
-export const SEAT_RELEASE_TIMEOUT_MS = 6_000;
-export const SEAT_HALL_TIMEOUT_MS = 8_000;
-export const SEAT_STATUS_TIMEOUT_MS = 8_000;
+export {
+  DEFAULT_NO_PROXY_ENTRIES,
+  DEFAULT_SEAT_GATEWAY_HOST,
+  DEFAULT_TAKO_CONTROL_HOST,
+  SEAT_ACQUIRE_TIMEOUT_MS,
+  SEAT_HALL_TIMEOUT_MS,
+  SEAT_RELEASE_TIMEOUT_MS,
+  SEAT_STATUS_TIMEOUT_MS,
+  SEAT_SWITCH_TIMEOUT_MS,
+  buildSeatDaemonSpawnEnv,
+  buildSeatNoProxyValue,
+  deleteEnvKeysCaseInsensitive,
+  directNodeFetch,
+  extractHostname,
+  formatTimeoutDuration,
+  hasInheritedSeatBridgeEnv,
+  isHostBypassedByNoProxy,
+  isLoopbackHostname,
+  isLoopbackProxyUrl,
+};
 
 export interface SeatRequestOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
-}
-
-export function formatTimeoutDuration(timeoutMs: number): string {
-  if (timeoutMs >= 1_000 && timeoutMs % 1_000 === 0) return `${timeoutMs / 1_000}s`;
-  return `${timeoutMs}ms`;
 }
 
 /**
@@ -73,10 +103,7 @@ export async function seatFetchWithTimeout<T = Response>(
 
     const workPromise = Promise.resolve().then(async () => {
       const resp = await opts.fetchFn(url, { ...init, signal: ac.signal });
-      if (opts.consume) {
-        return await opts.consume(resp);
-      }
-      return resp as unknown as T;
+      return opts.consume ? await opts.consume(resp) : (resp as unknown as T);
     });
     workPromise.then(resolveRace, rejectRace);
   });
@@ -84,88 +111,12 @@ export async function seatFetchWithTimeout<T = Response>(
   try {
     return await racePromise;
   } catch (err) {
-    if (timedOut) {
-      throw opts.createTimeoutError(timeoutMs);
-    }
+    if (timedOut) throw opts.createTimeoutError(timeoutMs);
     throw err;
   } finally {
     if (timer) clearTimeout(timer);
-    if (extSignal && onExternalAbort) {
-      extSignal.removeEventListener("abort", onExternalAbort);
-    }
+    if (extSignal && onExternalAbort) extSignal.removeEventListener("abort", onExternalAbort);
   }
-}
-
-const PROXY_ENV_NAMES_LOWER = new Set<string>(["https_proxy", "http_proxy", "all_proxy"]);
-const SEAT_ACTIVE_ENV_NAMES_LOWER = new Set<string>(["tako_seat_active", "tako_agy_seat_active"]);
-const NO_PROXY_ENV_NAMES_LOWER = new Set<string>(["no_proxy"]);
-
-function stripIpv6Brackets(host: string): string {
-  return host.replace(/^\[|\]$/g, "");
-}
-
-export function deleteEnvKeysCaseInsensitive(
-  env: Record<string, string | undefined>,
-  targetNamesLower: ReadonlySet<string>,
-): void {
-  for (const key of Object.keys(env)) {
-    if (targetNamesLower.has(key.toLowerCase())) {
-      delete env[key];
-    }
-  }
-}
-
-function collectEnvValuesCaseInsensitive(
-  env: Record<string, string | undefined>,
-  targetNamesLower: readonly string[],
-): string[] {
-  const out: string[] = [];
-  for (const target of targetNamesLower) {
-    const upper = target.toUpperCase();
-    const seenKeys = new Set<string>();
-    for (const exactKey of [upper, target]) {
-      const val = env[exactKey]?.trim();
-      if (val) {
-        out.push(val);
-        seenKeys.add(exactKey);
-      }
-    }
-    for (const [k, v] of Object.entries(env)) {
-      if (seenKeys.has(k)) continue;
-      if (k.toLowerCase() === target && typeof v === "string" && v.trim()) {
-        out.push(v.trim());
-      }
-    }
-  }
-  return out;
-}
-
-function getFirstEnvValueCaseInsensitive(
-  env: Record<string, string | undefined>,
-  preferredOrderLower: readonly string[],
-): string | undefined {
-  for (const target of preferredOrderLower) {
-    const upper = target.toUpperCase();
-    const exactUpper = env[upper]?.trim();
-    if (exactUpper) return exactUpper;
-    const exactLower = env[target]?.trim();
-    if (exactLower) return exactLower;
-    for (const [k, v] of Object.entries(env)) {
-      if (k.toLowerCase() === target && typeof v === "string" && v.trim()) {
-        return v.trim();
-      }
-    }
-  }
-  return undefined;
-}
-
-function isSeatActiveEnv(env: Record<string, string | undefined>): boolean {
-  for (const [k, v] of Object.entries(env)) {
-    if (SEAT_ACTIVE_ENV_NAMES_LOWER.has(k.toLowerCase()) && v?.trim() === "1") {
-      return true;
-    }
-  }
-  return false;
 }
 
 export interface LocalSeatBridgeProxyDetection {
@@ -183,180 +134,19 @@ export interface SeatControlFetchOptions {
   probeBridgeFn?: (proxyUrl: string) => Promise<boolean>;
 }
 
-export function extractHostname(raw?: string | null): string | null {
-  const trimmed = String(raw ?? "").trim();
-  if (!trimmed) return null;
-  try {
-    const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
-      ? trimmed
-      : `https://${trimmed}`;
-    const parsed = new URL(candidate);
-    const host = stripIpv6Brackets(parsed.hostname.trim().toLowerCase());
-    return host || null;
-  } catch {
-    return null;
-  }
-}
-
-function normalizeProxyOrigin(raw?: string | null): string | null {
-  const trimmed = String(raw ?? "").trim();
-  if (!trimmed) return null;
-  try {
-    const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
-      ? trimmed
-      : `http://${trimmed}`;
-    const parsed = new URL(candidate);
-    const host = stripIpv6Brackets(parsed.hostname.trim().toLowerCase());
-    if (!host) return null;
-    const defaultPort = parsed.protocol === "https:" ? "443" : "80";
-    const port = parsed.port || defaultPort;
-    const fmtHost = host.includes(":") ? `[${host}]` : host;
-    return `${parsed.protocol}//${fmtHost}:${port}`;
-  } catch {
-    return null;
-  }
-}
-
-export function isLoopbackHostname(host?: string | null): boolean {
-  const norm = stripIpv6Brackets(String(host ?? "").trim().toLowerCase());
-  return norm === "127.0.0.1" || norm === "localhost" || norm === "::1";
-}
-
-export function isLoopbackProxyUrl(rawProxy?: string | null): boolean {
-  const host = extractHostname(rawProxy);
-  return isLoopbackHostname(host);
-}
-
-export function buildSeatNoProxyValue(
-  baseEnv: Record<string, string | undefined>,
-  gatewayUrl?: string,
-  extraHosts: string[] = [],
-): string {
-  const seen = new Set<string>();
-  const out: string[] = [];
-
-  const pushEntry = (raw?: string | null, filterBridgeHosts = false) => {
-    const val = String(raw ?? "").trim();
-    if (!val) return;
-    if (filterBridgeHosts && isBlockedSeatNoProxyEntry(val)) return;
-    const key = val.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push(val);
-  };
-
-  for (const rawList of collectEnvValuesCaseInsensitive(baseEnv, ["no_proxy"])) {
-    for (const part of rawList.split(",")) pushEntry(part, true);
-  }
-  for (const entry of DEFAULT_NO_PROXY_ENTRIES) pushEntry(entry);
-  pushEntry(extractHostname(gatewayUrl) ?? DEFAULT_SEAT_GATEWAY_HOST);
-  pushEntry(DEFAULT_TAKO_CONTROL_HOST);
-  for (const envUrl of [
-    getFirstEnvValueCaseInsensitive(baseEnv, ["tako_server"]),
-    getFirstEnvValueCaseInsensitive(baseEnv, ["proxy_base_url"]),
-  ]) {
-    const host = extractHostname(envUrl);
-    if (host) pushEntry(host, true);
-  }
-  for (const item of extraHosts) {
-    const host = extractHostname(item) ?? item.trim().toLowerCase();
-    if (host) pushEntry(host, true);
-  }
-  return out.join(",");
-}
-
-export function isHostBypassedByNoProxy(
-  targetHost: string,
-  env: Record<string, string | undefined> = process.env,
-): boolean {
-  const host = stripIpv6Brackets(targetHost.trim().toLowerCase());
-  if (!host) return false;
-  const rawCombined = collectEnvValuesCaseInsensitive(env, ["no_proxy"]).join(",");
-  if (!rawCombined.trim()) return false;
-
-  for (const rawEntry of rawCombined.split(",")) {
-    const entry = rawEntry.trim().toLowerCase();
-    if (!entry) continue;
-    if (entry === "*") return true;
-    let withoutPort = entry;
-    if (entry.startsWith("[")) {
-      withoutPort = entry.replace(/^\[([^\]]+)\](?::\d+)?$/, "$1");
-    } else if (/^[^:]+:\d+$/.test(entry)) {
-      withoutPort = entry.replace(/:\d+$/, "");
-    }
-    if (!withoutPort) continue;
-    if (withoutPort.startsWith(".")) {
-      const suffix = withoutPort.slice(1);
-      if (host === suffix || host.endsWith(`.${suffix}`)) return true;
-    } else if (host === withoutPort || host.endsWith(`.${withoutPort}`)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function readKnownSharedBridgeProxyUrls(
-  env: Record<string, string | undefined>,
-): string[] {
-  const urls: string[] = [];
-  try {
-    const rawHome = getFirstEnvValueCaseInsensitive(env, ["home", "userprofile"]) || homedir();
-    const homeDir = canonicalizeSeatPath(rawHome);
-    const rawTakoHome = getFirstEnvValueCaseInsensitive(env, ["tako_home"]) || join(homeDir, ".tako");
-    const takoDir = canonicalizeSeatPath(rawTakoHome, homeDir);
-    const stateDir = join(takoDir, "agy-seat");
-    const paths = [homeSharedBridgeRecordPath(homeDir), join(stateDir, "shared-bridge.json")];
-    for (const p of paths) {
-      if (!existsSync(p)) continue;
-      try {
-        const parsed = JSON.parse(readFileSync(p, "utf8")) as { proxy_url?: unknown };
-        if (typeof parsed?.proxy_url === "string" && parsed.proxy_url.trim()) {
-          urls.push(parsed.proxy_url.trim());
-        }
-      } catch {
-        // ignore corrupt shared-bridge record
-      }
-    }
-  } catch {
-    // ignore filesystem errors
-  }
-  return urls;
-}
-
-function getEffectiveProxyForUrl(
-  targetUrl: string,
-  env: Record<string, string | undefined>,
-): string | undefined {
-  let protocol = "https:";
-  try {
-    protocol = new URL(targetUrl).protocol;
-  } catch {
-    // default https
-  }
-  const preferred = protocol === "http:" ? ["http_proxy", "all_proxy"] : ["https_proxy", "all_proxy"];
-  return getFirstEnvValueCaseInsensitive(env, preferred);
-}
-
 export function detectLocalSeatBridgeProxy(
   targetUrl: string,
   env: Record<string, string | undefined> = process.env,
   opts?: { knownBridgeProxyUrls?: string[] },
 ): LocalSeatBridgeProxyDetection {
   const targetHost = extractHostname(targetUrl);
-  if (!targetHost || isLoopbackHostname(targetHost)) {
-    return { detected: false, isLoopbackProxy: false };
-  }
-  if (isHostBypassedByNoProxy(targetHost, env)) {
+  if (!targetHost || isLoopbackHostname(targetHost) || isHostBypassedByNoProxy(targetHost, env)) {
     return { detected: false, isLoopbackProxy: false };
   }
 
   const proxyUrl = getEffectiveProxyForUrl(targetUrl, env);
-  if (!proxyUrl) {
-    return { detected: false, isLoopbackProxy: false };
-  }
-  if (!isLoopbackProxyUrl(proxyUrl)) {
-    return { detected: false, proxyUrl, isLoopbackProxy: false };
-  }
+  if (!proxyUrl) return { detected: false, isLoopbackProxy: false };
+  if (!isLoopbackProxyUrl(proxyUrl)) return { detected: false, proxyUrl, isLoopbackProxy: false };
 
   if (isSeatActiveEnv(env)) {
     return { detected: true, proxyUrl, isLoopbackProxy: true, reason: "seat_active_env" };
@@ -373,7 +163,7 @@ export function detectLocalSeatBridgeProxy(
 
 export async function probeIsLocalSeatBridge(
   proxyUrl: string,
-  timeoutMs = 400,
+  timeoutMs = BRIDGE_LOOPBACK_PROBE_TIMEOUT_MS,
   fetchFn?: typeof fetch,
 ): Promise<boolean> {
   if (!isLoopbackProxyUrl(proxyUrl)) return false;
@@ -388,12 +178,10 @@ export async function probeIsLocalSeatBridge(
   const host = stripIpv6Brackets(parsed.hostname);
   const fmtHost = host.includes(":") ? `[${host}]` : host;
   const port = parsed.port ? Number(parsed.port) : 80;
-  const healthUrl = `http://${fmtHost}:${port}/__tako_seat_health`;
+  const healthUrl = `http://${fmtHost}:${port}${BRIDGE_HEALTH_PATH}`;
 
   const effectiveFetch: typeof fetch =
-    fetchFn ??
-    (((input, init) =>
-      directNodeFetch(input, { ...init, idleTimeoutMs: timeoutMs })) as typeof fetch);
+    fetchFn ?? (((input, init) => directNodeFetch(input, { ...init, idleTimeoutMs: timeoutMs })) as typeof fetch);
 
   try {
     return await seatFetchWithTimeout<boolean>(
@@ -406,7 +194,7 @@ export async function probeIsLocalSeatBridge(
         consume: async (resp) => {
           if (resp.status !== 200) return false;
           const parsedBody = (await resp.json()) as { ok?: boolean; service?: string };
-          return Boolean(parsedBody?.ok && parsedBody?.service === "tako-cli-seat-bridge");
+          return Boolean(parsedBody?.ok && parsedBody?.service === BRIDGE_SERVICE_ID);
         },
       },
     );
@@ -423,20 +211,12 @@ function wrapDirectSeatBypassError(err: unknown, proxyUrl?: string): Error {
   );
 }
 
-/**
- * Resolves a fetch function for Tako seat control-plane requests (`/api/v1/carpool/*`, `/api/v1/leases/*`).
- * - Respects explicit custom fetch functions (e.g. unit-test mocks).
- * - Automatically bypasses local 127.0.0.1 tako-cli seat bridge proxies to eliminate self-proxy loops.
- * - Preserves normal non-bridge local proxies (e.g. Clash/Mihomo on 127.0.0.1:7890).
- */
 export function resolveSeatControlFetch(
   gatewayUrl: string,
   fetchFn?: typeof fetch,
   opts?: SeatControlFetchOptions,
 ): typeof fetch {
-  if (fetchFn && fetchFn !== fetch) {
-    return fetchFn;
-  }
+  if (fetchFn && fetchFn !== fetch) return fetchFn;
   const env = opts?.env ?? process.env;
   const detection = detectLocalSeatBridgeProxy(gatewayUrl, env, {
     knownBridgeProxyUrls: opts?.knownBridgeProxyUrls,
@@ -450,9 +230,7 @@ export function resolveSeatControlFetch(
     }
   };
 
-  if (detection.detected) {
-    return callDirect as typeof fetch;
-  }
+  if (detection.detected) return callDirect as typeof fetch;
 
   if (detection.isLoopbackProxy && detection.proxyUrl) {
     const probeFn = opts?.probeBridgeFn ?? probeIsLocalSeatBridge;
@@ -470,10 +248,8 @@ export function resolveSeatControlFetch(
       }
       if (resp.status === 404) {
         const clonedText = await resp.clone().text().catch(() => "");
-        if (clonedText.includes("tako-cli seat bridge")) {
-          if (await probeFn(detection.proxyUrl!).catch(() => false)) {
-            return await callDirect(input, init);
-          }
+        if (clonedText.includes("tako-cli seat bridge") && (await probeFn(detection.proxyUrl!).catch(() => false))) {
+          return await callDirect(input, init);
         }
       }
       return resp;
@@ -481,58 +257,4 @@ export function resolveSeatControlFetch(
   }
 
   return fetchFn ?? fetch;
-}
-
-/**
- * Checks whether `baseEnv` was inherited from an active cloud-seat bridge environment,
- * without short-circuiting on NO_PROXY.
- */
-export function hasInheritedSeatBridgeEnv(
-  baseEnv: Record<string, string | undefined>,
-  opts?: { knownBridgeProxyUrls?: string[] },
-): boolean {
-  if (isSeatActiveEnv(baseEnv)) return true;
-  const loopbackProxies = collectEnvValuesCaseInsensitive(baseEnv, [
-    "https_proxy",
-    "http_proxy",
-    "all_proxy",
-  ]).filter((v) => isLoopbackProxyUrl(v));
-  if (loopbackProxies.length === 0) return false;
-  const known = opts?.knownBridgeProxyUrls ?? readKnownSharedBridgeProxyUrls(baseEnv);
-  if (known.length === 0) return false;
-  const knownOrigins = new Set(known.map((item) => normalizeProxyOrigin(item)).filter(Boolean));
-  return loopbackProxies.some((val) => {
-    const norm = normalizeProxyOrigin(val);
-    return Boolean(norm && knownOrigins.has(norm));
-  });
-}
-
-/**
- * Cleans inherited local seat-bridge proxy variables when spawning a fresh seat daemon
- * from inside an active cloud-seat terminal, while preserving external user proxies
- * (e.g. Clash or corporate proxies) without forcing gateway hosts into NO_PROXY.
- */
-export function buildSeatDaemonSpawnEnv(
-  baseEnv: Record<string, string | undefined>,
-  gatewayUrl: string,
-  opts?: { knownBridgeProxyUrls?: string[] },
-): Record<string, string | undefined> {
-  const nextEnv: Record<string, string | undefined> = { ...baseEnv };
-  const inheritedBridge = hasInheritedSeatBridgeEnv(baseEnv, opts);
-  if (inheritedBridge) {
-    deleteEnvKeysCaseInsensitive(
-      nextEnv,
-      new Set<string>([...PROXY_ENV_NAMES_LOWER, ...SEAT_ACTIVE_ENV_NAMES_LOWER]),
-    );
-  }
-  const hasExternalProxy =
-    !inheritedBridge &&
-    collectEnvValuesCaseInsensitive(baseEnv, ["https_proxy", "http_proxy", "all_proxy"]).length > 0;
-  if (!hasExternalProxy) {
-    const noProxy = buildSeatNoProxyValue(nextEnv, gatewayUrl);
-    deleteEnvKeysCaseInsensitive(nextEnv, NO_PROXY_ENV_NAMES_LOWER);
-    nextEnv.NO_PROXY = noProxy;
-    nextEnv.no_proxy = noProxy;
-  }
-  return nextEnv;
 }

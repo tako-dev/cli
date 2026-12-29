@@ -5,7 +5,7 @@ const QUOTED_CREDENTIAL_KEYS = [
   "tako[_-]?api[_-]?key",
   "tako[_-]?token",
   "invite[_-]?code",
-  "x-goog-api-key",
+  "x[_-]?goog[_-]?api[_-]?key",
   "x-tako-bridge-secret",
   "x-tako-handshake-token",
   "x-tako-token",
@@ -40,7 +40,7 @@ const COLON_CREDENTIAL_KEYS = [
   "x-tako-token",
   "x-tako-api-key",
   "x-api-key",
-  "x-goog-api-key",
+  "x[_-]?goog[_-]?api[_-]?key",
   "x-invite-code",
   "x-lease-token",
   "x-bridge-token",
@@ -109,8 +109,9 @@ export function redactSecretValues(raw: string, secrets: readonly string[] = [])
     .replace(EQUALS_KV_RE, "$1$2$3[REDACTED]")
     // Standalone bearer/basic schemes and well-known token prefixes
     .replace(/(Bearer|Basic)\s+[^\s,;"'}\]]+/gi, "$1 [REDACTED]")
-    .replace(/ya29\.tako-seat\.[A-Za-z0-9._-]+/gi, "ya29.tako-seat.[REDACTED]")
-    .replace(/ya29\.[A-Za-z0-9._-]+/gi, "ya29.[REDACTED]")
+    .replace(/ya29\.(?!tako-seat\.\[REDACTED\])(?!\[REDACTED\])(tako-seat\.)?[A-Za-z0-9._-]+/gi, (_m, seatPrefix) =>
+      seatPrefix ? "ya29.tako-seat.[REDACTED]" : "ya29.[REDACTED]",
+    )
     .replace(/sk-[A-Za-z0-9_-]{6,}/gi, "sk-[REDACTED]")
     .replace(/AIza[0-9A-Za-z_-]{16,}/g, "AIza[REDACTED]")
     .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, "[JWT_REDACTED]");

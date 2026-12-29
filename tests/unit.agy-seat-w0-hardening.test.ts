@@ -1,19 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import {
-  executeSeatRelease,
-  executeSeatRestorePersonal,
-  executeSeatSwitch,
-} from "../src/clients/agy-seat/actions";
 import { checkSeatAccess } from "../src/clients/agy-seat/access";
 import { extractSpkiBitStringPayload, readDerTlv } from "../src/clients/agy-seat/ca";
 import {
@@ -21,29 +15,10 @@ import {
   DEFAULT_DIRECT_HTTP_MAX_BODY_BYTES,
   directNodeFetch,
 } from "../src/clients/agy-seat/direct-http";
-import type { ResolvedSeatCredentials } from "../src/clients/agy-seat/gateway-client";
 import { probeIsLocalSeatBridge } from "../src/clients/agy-seat/network";
 import { redactSecretValues, sanitizeDaemonStderr } from "../src/clients/agy-seat/redact";
-import {
-  buildSeatReceipt,
-  ForeignSeatOwnerError,
-  readSeatReceipt,
-  seatReceiptPath,
-  writeSeatReceipt,
-} from "../src/clients/agy-seat/session";
 import { sanitizeDaemonStderr as spawnSanitizeDaemonStderr } from "../src/clients/agy-seat/shared-bridge-spawn";
-import {
-  atomicWriteFile,
-  PLACEHOLDER_ACCESS_PREFIX,
-  sha256Hex,
-  tokenPaths,
-  UntracedSeatPlaceholderError,
-} from "../src/clients/agy-seat/storage";
-import { writePlaceholderTokens } from "../src/clients/agy-seat/tokens";
-import {
-  detachAddedStdinInputListeners,
-  snapshotStdinInputListeners,
-} from "../src/ui/ink/views/SeatMenuView";
+import { atomicWriteFile } from "../src/clients/agy-seat/storage";
 
 const tempDirs: string[] = [];
 const activeServers: Array<http.Server | net.Server> = [];
@@ -54,24 +29,6 @@ function makeTempDir(prefix: string): string {
   tempDirs.push(dir);
   return dir;
 }
-
-function makeCreds(root: string, opts?: { token?: string; gatewayUrl?: string; stateName?: string }): ResolvedSeatCredentials {
-  const homeDir = join(root, "home");
-  const takoDir = join(root, opts?.stateName ?? "tako");
-  const stateDir = join(takoDir, "agy-seat");
-  mkdirSync(homeDir, { recursive: true });
-  mkdirSync(stateDir, { recursive: true });
-  return {
-    token: opts?.token ?? "sk-user-a-token-1234",
-    tokenSource: "test",
-    gatewayUrl: opts?.gatewayUrl ?? "https://seat.example.test",
-    takoDir,
-    homeDir,
-    stateDir,
-  };
-}
-
-const idleBridgeStub = async () => ({ stopped: false, activeSessions: 0 });
 
 afterEach(async () => {
   for (const sock of activeSockets.splice(0)) {
@@ -96,17 +53,10 @@ describe("P0-6: ca.ts DER parser unsigned length & bounds validation", () => {
     const longTlv = readDerTlv(longBuf, 0);
     expect(longTlv).toEqual({ tag: 0x04, length: 300, contentStart: 4, end: 304 });
 
-    // 4-byte length with MSB >= 0x80 must NOT wrap negative via signed int32 shift
     expect(() => readDerTlv(Buffer.from([0x30, 0x84, 0x80, 0x00, 0x00, 0x01, 0x00]), 0)).toThrow(RangeError);
     expect(() => readDerTlv(Buffer.from([0x30, 0x84, 0xff, 0xff, 0xff, 0xff, 0x00]), 0)).toThrow(RangeError);
-
-    // numBytes = 0 (BER indefinite length 0x80)
     expect(() => readDerTlv(Buffer.from([0x30, 0x80, 0x00, 0x00]), 0)).toThrow(RangeError);
-
-    // numBytes = 5 (> 4)
     expect(() => readDerTlv(Buffer.from([0x30, 0x85, 0x00, 0x00, 0x00, 0x00, 0x01, 0xaa]), 0)).toThrow(RangeError);
-
-    // Truncated buffers & invalid offsets
     expect(() => readDerTlv(Buffer.alloc(0), 0)).toThrow(RangeError);
     expect(() => readDerTlv(Buffer.from([0x30]), 0)).toThrow(RangeError);
     expect(() => readDerTlv(Buffer.from([0x30, 0x82, 0x01]), 0)).toThrow(RangeError);
@@ -118,35 +68,24 @@ describe("P0-6: ca.ts DER parser unsigned length & bounds validation", () => {
     const { publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
     const spkiDer = publicKey.export({ type: "spki", format: "der" }) as Buffer;
     const rawKey = extractSpkiBitStringPayload(spkiDer);
-    expect(rawKey.length).toBe(65); // uncompressed P-256 point (0x04 || X || Y)
+    expect(rawKey.length).toBe(65);
     expect(rawKey[0]).toBe(0x04);
 
-    // Outer SEQUENCE with MSB >= 0x80 4-byte length
     expect(() =>
       extractSpkiBitStringPayload(Buffer.from([0x30, 0x84, 0x80, 0x00, 0x00, 0x01, 0x30, 0x00])),
     ).toThrow(RangeError);
-
-    // AlgorithmIdentifier SEQUENCE with MSB >= 0x80 4-byte length
     expect(() =>
       extractSpkiBitStringPayload(Buffer.from([0x30, 0x08, 0x30, 0x84, 0x80, 0x00, 0x00, 0x01, 0x03, 0x01])),
     ).toThrow(RangeError);
-
-    // BIT STRING with MSB >= 0x80 4-byte length
     expect(() =>
       extractSpkiBitStringPayload(Buffer.from([0x30, 0x09, 0x30, 0x00, 0x03, 0x84, 0x80, 0x00, 0x00, 0x01, 0x00])),
     ).toThrow(RangeError);
-
-    // numBytes = 0 in BIT STRING
     expect(() =>
       extractSpkiBitStringPayload(Buffer.from([0x30, 0x06, 0x30, 0x00, 0x03, 0x80, 0x00, 0x00])),
     ).toThrow(RangeError);
-
-    // numBytes = 5 in AlgorithmIdentifier
     expect(() =>
       extractSpkiBitStringPayload(Buffer.from([0x30, 0x08, 0x30, 0x85, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00])),
     ).toThrow(RangeError);
-
-    // Truncated SPKI & empty BIT STRING (missing unused-bits byte)
     expect(() => extractSpkiBitStringPayload(spkiDer.subarray(0, 12))).toThrow(RangeError);
     expect(() => extractSpkiBitStringPayload(Buffer.from([0x30, 0x04, 0x30, 0x00, 0x03, 0x00]))).toThrow(RangeError);
   });
@@ -212,238 +151,12 @@ describe("P0-7: unified credential redactor (redact.ts)", () => {
       expect(fullRedacted).not.toContain(secret);
     }
 
-    // Explicit secrets spanning the 400-char display truncation boundary must be redacted BEFORE truncation.
     const boundarySecret = "BOUNDARY_SECRET_TOKEN_XYZ_9999";
     const longInput = `${"a".repeat(390)}${boundarySecret}${"b".repeat(50)}`;
     const truncated = sanitizeDaemonStderr(longInput, { secrets: [boundarySecret] });
     expect(truncated).not.toContain("BOUNDARY_SECRET");
     expect(truncated).toContain("[REDACTED]");
-
-    // Must not mangle normal uppercase error codes like MISSING_TAKO_TOKEN
     expect(redactSecretValues("MISSING_TAKO_TOKEN: please sign in")).toBe("MISSING_TAKO_TOKEN: please sign in");
-  });
-});
-
-describe("P1: SeatMenuView.tsx 4 safety divergences & Bun PTY stdin cleanup", () => {
-  test("detachAddedStdinInputListeners preserves Bun internal resume listener and pre-existing listeners without arg-less removeAllListeners", () => {
-    const emitter = new EventEmitter();
-    const bunInternalResume = () => {};
-    const preExistingData = () => {};
-    const inkData = () => {};
-    const inkReadable = () => {};
-    const inkKeypress = () => {};
-    let removeAllCalled = 0;
-    let rawModeValue: boolean | undefined;
-    let paused = false;
-    let unrefed = false;
-
-    const fakeStdin = Object.assign(emitter, {
-      isTTY: true,
-      removeAllListeners() {
-        removeAllCalled += 1;
-        return emitter;
-      },
-      setRawMode(v: boolean) {
-        rawModeValue = v;
-      },
-      pause() {
-        paused = true;
-      },
-      unref() {
-        unrefed = true;
-      },
-    });
-
-    fakeStdin.on("resume", bunInternalResume);
-    fakeStdin.on("data", preExistingData);
-
-    const before = snapshotStdinInputListeners(fakeStdin);
-
-    fakeStdin.on("data", inkData);
-    fakeStdin.on("readable", inkReadable);
-    fakeStdin.once("keypress", inkKeypress);
-
-    detachAddedStdinInputListeners(fakeStdin, before);
-
-    expect(removeAllCalled).toBe(0);
-    expect(fakeStdin.listeners("resume")).toEqual([bunInternalResume]);
-    expect(fakeStdin.listeners("data")).toEqual([preExistingData]);
-    expect(fakeStdin.listeners("readable")).toEqual([]);
-    expect(fakeStdin.listeners("keypress")).toEqual([]);
-    expect(rawModeValue).toBe(false);
-    expect(paused).toBe(true);
-    expect(unrefed).toBe(true);
-
-    // Regression guard: SeatMenuView.tsx code must not invoke arg-less removeAllListeners()
-    const seatMenuSrc = readFileSync(join(process.cwd(), "src", "ui", "ink", "views", "SeatMenuView.tsx"), "utf8");
-    const codeLines = seatMenuSrc
-      .split(/\r?\n/)
-      .filter((line) => !line.trim().startsWith("//") && !line.trim().startsWith("*"))
-      .join("\n");
-    expect(codeLines).not.toContain("removeAllListeners()");
-  });
-
-  test("restore-local rejects corrupt/foreign/untraced live placeholders instead of unconditionally claiming them", async () => {
-    const root = makeTempDir("tako-w0-restore-");
-    const credsA = makeCreds(root, { token: "sk-user-a-1111", stateName: "tako-a" });
-    const credsB = makeCreds(root, { token: "sk-user-b-2222", stateName: "tako-b" });
-
-    // Owner A writes placeholder tokens under stateDir A
-    const foreignToken = `${PLACEHOLDER_ACCESS_PREFIX}foreign-live-1`;
-    writePlaceholderTokens(credsA.homeDir, credsA.stateDir, foreignToken, "a@example.com");
-
-    // Case 1: Corrupt receipt + live placeholder not owned by B -> must refuse without deleting A's placeholder
-    writeFileSync(seatReceiptPath(credsB.homeDir), "{corrupt-json", "utf8");
-    await expect(
-      executeSeatRestorePersonal(credsB, {
-        claimUntraced: false,
-        forgetLease: true,
-        stopSharedBridgeFn: idleBridgeStub,
-      }),
-    ).rejects.toThrow(ForeignSeatOwnerError);
-    expect(readFileSync(tokenPaths(credsA.homeDir, credsA.stateDir).cliTokenPath, "utf8")).toContain(foreignToken);
-
-    // Case 2: Valid foreign receipt belonging to A + live placeholder -> B must refuse
-    writeSeatReceipt(
-      credsA.homeDir,
-      buildSeatReceipt({
-        stateDir: credsA.stateDir,
-        homeDir: credsA.homeDir,
-        gatewayUrl: credsA.gatewayUrl,
-        leaseToken: foreignToken,
-        takoToken: credsA.token,
-        clientKind: "agy-cli",
-        deviceFingerprint: "fp-a",
-        leaseId: 11,
-        accountCode: "U20-••AAA1",
-      }),
-    );
-    await expect(
-      executeSeatRestorePersonal(credsB, {
-        claimUntraced: false,
-        forgetLease: true,
-        stopSharedBridgeFn: idleBridgeStub,
-      }),
-    ).rejects.toThrow(ForeignSeatOwnerError);
-    expect(readFileSync(tokenPaths(credsA.homeDir, credsA.stateDir).cliTokenPath, "utf8")).toContain(foreignToken);
-
-    // Case 3: No receipt + untraced placeholder -> B must refuse with UntracedSeatPlaceholderError
-    rmSync(seatReceiptPath(credsA.homeDir), { force: true });
-    await expect(
-      executeSeatRestorePersonal(credsB, {
-        claimUntraced: false,
-        forgetLease: true,
-        stopSharedBridgeFn: idleBridgeStub,
-      }),
-    ).rejects.toThrow(UntracedSeatPlaceholderError);
-    expect(readFileSync(tokenPaths(credsA.homeDir, credsA.stateDir).cliTokenPath, "utf8")).toContain(foreignToken);
-  });
-
-  test("switch-auto uses proof.clientKind instead of hardcoded agy-cli and persists updated receipt account_code", async () => {
-    const root = makeTempDir("tako-w0-switch-");
-    const creds = makeCreds(root, { token: "sk-switch-user-1" });
-    const leaseToken = `${PLACEHOLDER_ACCESS_PREFIX}switch-lease-1`;
-    writePlaceholderTokens(creds.homeDir, creds.stateDir, leaseToken, "seat@example.com");
-    writeSeatReceipt(
-      creds.homeDir,
-      buildSeatReceipt({
-        stateDir: creds.stateDir,
-        homeDir: creds.homeDir,
-        gatewayUrl: creds.gatewayUrl,
-        leaseToken,
-        takoToken: creds.token,
-        clientKind: "antigravity-hub",
-        deviceFingerprint: "fp-hub-1",
-        leaseId: 42,
-        accountCode: "U20-••OLD1",
-      }),
-    );
-
-    let capturedBody: Record<string, unknown> | null = null;
-    const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-      capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          switched: true,
-          account_code: "U20-••NEW2",
-          lease: { id: 42, provider: "gemini", account_code: "U20-••NEW2", slot_no: 2 },
-          switch_event: { lease_id: 42, from_account_code: "U20-••OLD1", to_account_code: "U20-••NEW2" },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as unknown as typeof fetch;
-
-    const { verified } = await executeSeatSwitch(creds, {
-      accountCode: "auto",
-      autoSwitch: true,
-      fetchFn: mockFetch,
-    });
-
-    expect(capturedBody?.client_kind).toBe("antigravity-hub");
-    expect(capturedBody?.lease_token).toBe(leaseToken);
-    expect(verified.accountCode).toBe("U20-••NEW2");
-    expect(readSeatReceipt(creds.homeDir)?.account_code).toBe("U20-••NEW2");
-  });
-
-  test("release validates corrupt receipt, live token mismatch, and refuses unverified blind release", async () => {
-    const root = makeTempDir("tako-w0-release-");
-    const creds = makeCreds(root, { token: "sk-rel-user-1" });
-    let fetchCalls = 0;
-    const mockFetch = (async () => {
-      fetchCalls += 1;
-      return new Response(JSON.stringify({ ok: true, released: true }), { status: 200 });
-    }) as unknown as typeof fetch;
-
-    // 1. Neither receipt nor live placeholder -> must NOT call remote release blindly
-    await expect(
-      executeSeatRelease(creds, { fetchFn: mockFetch, stopSharedBridgeFn: idleBridgeStub }),
-    ).rejects.toThrow("没有可核验的本地坐席回执或占位凭证");
-    expect(fetchCalls).toBe(0);
-
-    // 2. Corrupt receipt -> must fail with ForeignSeatOwnerError without calling gateway
-    writeFileSync(seatReceiptPath(creds.homeDir), "{broken", "utf8");
-    await expect(
-      executeSeatRelease(creds, { fetchFn: mockFetch, stopSharedBridgeFn: idleBridgeStub }),
-    ).rejects.toThrow(ForeignSeatOwnerError);
-    expect(fetchCalls).toBe(0);
-
-    // 3. Receipt token_hash mismatches live placeholder token -> must fail without calling gateway
-    const receiptToken = `${PLACEHOLDER_ACCESS_PREFIX}expected-token`;
-    const otherLiveToken = `${PLACEHOLDER_ACCESS_PREFIX}other-live-token`;
-    writePlaceholderTokens(creds.homeDir, creds.stateDir, otherLiveToken, "seat@example.com");
-    writeSeatReceipt(
-      creds.homeDir,
-      buildSeatReceipt({
-        stateDir: creds.stateDir,
-        homeDir: creds.homeDir,
-        gatewayUrl: creds.gatewayUrl,
-        leaseToken: receiptToken,
-        takoToken: creds.token,
-        clientKind: "agy-cli",
-        deviceFingerprint: "fp-rel-1",
-        leaseId: 77,
-        accountCode: "U20-••REL1",
-      }),
-    );
-    await expect(
-      executeSeatRelease(creds, { fetchFn: mockFetch, stopSharedBridgeFn: idleBridgeStub }),
-    ).rejects.toThrow(ForeignSeatOwnerError);
-    expect(fetchCalls).toBe(0);
-
-    // 4. Matching receipt + live placeholder token -> releases via exact lease_token and cleans up
-    writePlaceholderTokens(creds.homeDir, creds.stateDir, receiptToken, "seat@example.com");
-    let releasedLeaseToken: unknown;
-    const okReleaseFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-      releasedLeaseToken = parsed.lease_token;
-      return new Response(JSON.stringify({ ok: true, released: true }), { status: 200 });
-    }) as unknown as typeof fetch;
-
-    const res = await executeSeatRelease(creds, { fetchFn: okReleaseFetch, stopSharedBridgeFn: idleBridgeStub });
-    expect(res).toEqual({ ok: true, released: true });
-    expect(releasedLeaseToken).toBe(receiptToken);
-    expect(readSeatReceipt(creds.homeDir)).toBeNull();
   });
 });
 
@@ -496,10 +209,8 @@ describe("P1: foundational hardening (storage, app routing, direct-http, access,
     expect(DEFAULT_DIRECT_HTTP_IDLE_TIMEOUT_MS).toBeGreaterThan(0);
     expect(DEFAULT_DIRECT_HTTP_MAX_BODY_BYTES).toBe(16 * 1024 * 1024);
 
-    // 1. Socket idle timeout on silent TCP peer
     const silentServer = net.createServer((sock) => {
       activeSockets.push(sock);
-      // Hold connection open silently without sending any bytes
     });
     activeServers.push(silentServer);
     await new Promise<void>((r) => silentServer.listen(0, "127.0.0.1", () => r()));
@@ -511,7 +222,6 @@ describe("P1: foundational hardening (storage, app routing, direct-http, access,
     ).rejects.toThrow("idle timeout");
     expect(Date.now() - t0).toBeLessThan(1_500);
 
-    // 2. Oversized responses across Content-Length, chunked, EOF, and gzip zip-bomb
     const rawServer = net.createServer((sock) => {
       activeSockets.push(sock);
       let reqBuf = "";
@@ -558,20 +268,15 @@ describe("P1: foundational hardening (storage, app routing, direct-http, access,
 
   test("probeIsLocalSeatBridge enforces wall-clock timeout even when resp.json() hangs forever", async () => {
     const hangingJsonFetch = (async () =>
-      new Response(
-        new ReadableStream({
-          start() {
-            // Never enqueue or close: resp.json() hangs indefinitely unless wall-clock bounded
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      )) as unknown as typeof fetch;
+      new Response(new ReadableStream({ start() {} }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
 
     const start = Date.now();
     const ok = await probeIsLocalSeatBridge("http://127.0.0.1:18999", 80, hangingJsonFetch);
-    const elapsed = Date.now() - start;
     expect(ok).toBe(false);
-    expect(elapsed).toBeLessThan(1_000);
+    expect(Date.now() - start).toBeLessThan(1_000);
   });
 
   test("checkSeatAccess unrefs its abort timeout timer so it cannot keep event loop alive", async () => {

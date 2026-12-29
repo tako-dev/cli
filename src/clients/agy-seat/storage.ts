@@ -1,18 +1,20 @@
-import { createHash, randomBytes } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmdirSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, readdirSync, rmdirSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
+import { PLACEHOLDER_ACCESS_PREFIX, PLACEHOLDER_REFRESH_TOKEN } from "./constants";
+import { atomicWriteFile, readOptionalText, safeUnlink, sha256Hex } from "./fs-util";
+import { resolveDesktopAppStoragePath } from "./platform";
+import { migrateLegacyBackupDir, personalBackupDir } from "./state-store";
 
-export const PLACEHOLDER_REFRESH_TOKEN = "tako-seat-placeholder-rt";
-export const PLACEHOLDER_ACCESS_PREFIX = "ya29.tako-seat.";
+export {
+  PLACEHOLDER_ACCESS_PREFIX,
+  PLACEHOLDER_REFRESH_TOKEN,
+  atomicWriteFile,
+  readOptionalText,
+  resolveDesktopAppStoragePath,
+  safeUnlink,
+  sha256Hex,
+};
 
 export type ManagedFileKey =
   | "cli_token"
@@ -28,7 +30,7 @@ export type ManagedFileKey =
 export interface ManagedFileEntry {
   existedBefore: boolean;
   backedUp: boolean;
-  /** Relative path under `<stateDir>/backup/` (e.g. `sessions/<nonce>/antigravity-oauth-token.bak`) */
+  /** Relative path under `<stateDir>/personal-backup/` (e.g. `sessions/<nonce>/antigravity-oauth-token.bak`) */
   backupRelPath?: string;
   /** SHA-256 hex digest of the backed-up personal bytes */
   backupHash?: string;
@@ -69,7 +71,7 @@ export interface PlaceholderWriteResult {
 
 export interface RestoreOptions {
   claimUntraced?: boolean;
-  /** Verified receipt token_hash belonging to the same Tako user + gateway (allows cleaning legacy cross-stateDir placeholders). */
+  /** Verified receipt token_hash belonging to the same Tako user + gateway (allows cleaning cross-stateDir placeholders). */
   trustedTokenHash?: string;
   platform?: NodeJS.Platform;
   env?: Record<string, string | undefined>;
@@ -99,45 +101,6 @@ export class UntracedSeatPlaceholderError extends Error {
   ) {
     super(message);
     this.name = "UntracedSeatPlaceholderError";
-  }
-}
-
-export function sha256Hex(input: string | Buffer): string {
-  return createHash("sha256").update(input).digest("hex");
-}
-
-export function atomicWriteFile(filePath: string, content: string | Buffer, mode = 0o600): void {
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    writeFileSync(tmpPath, content, { mode });
-    renameSync(tmpPath, filePath);
-  } catch (err) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup failure if tmp file was not created or already moved
-    }
-    throw err;
-  }
-}
-
-export function safeUnlink(filePath: string): boolean {
-  try {
-    unlinkSync(filePath);
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return false;
-    throw err;
-  }
-}
-
-export function readOptionalText(filePath: string): string | null {
-  try {
-    if (!existsSync(filePath)) return null;
-    return readFileSync(filePath, "utf8");
-  } catch {
-    return null;
   }
 }
 
@@ -179,11 +142,28 @@ export function isPlaceholderTokenContent(raw: string): boolean {
   }
 }
 
-export function tokenPaths(homeDir: string, stateDir: string) {
+export interface TokenPaths {
+  geminiDir: string;
+  cliDir: string;
+  hubDir: string;
+  backupDir: string;
+  cliTokenPath: string;
+  cliUnifiedTokenPath: string;
+  cliUnifiedSessionPath: string;
+  hubTokenPath: string;
+  cliInstallIdPath: string;
+  hubInstallIdPath: string;
+  cliSettingsPath: string;
+  hubSettingsPath: string;
+  manifestPath: string;
+  bindPath: string;
+}
+
+export function tokenPaths(homeDir: string, stateDir: string): TokenPaths {
   const geminiDir = join(homeDir, ".gemini");
   const cliDir = join(geminiDir, "antigravity-cli");
   const hubDir = join(geminiDir, "antigravity");
-  const backupDir = join(stateDir, "backup");
+  const backupDir = personalBackupDir(stateDir);
   return {
     geminiDir,
     cliDir,
@@ -199,31 +179,12 @@ export function tokenPaths(homeDir: string, stateDir: string) {
     hubSettingsPath: join(hubDir, "settings.json"),
     manifestPath: join(backupDir, "gemini-session-manifest.json"),
     bindPath: join(backupDir, "gemini-placeholder.bind"),
-    // Legacy single-slot paths kept read-only for backward inspection only (never overwritten)
-    legacyBackupCliPath: join(backupDir, "antigravity-oauth-token.bak"),
-    legacyBackupCliUnifiedPath: join(backupDir, "antigravity-oauth-token-unified.bak"),
-    legacyBackupHubPath: join(backupDir, "jetski-standalone-oauth-token.bak"),
-    legacyBackupInstallIdPath: join(backupDir, "antigravity_installation_id.bak"),
   };
 }
 
-export function resolveDesktopAppStoragePath(
-  homeDir: string,
-  platform: NodeJS.Platform = process.platform,
-  env: Record<string, string | undefined> = process.env,
-): string {
-  if (platform === "darwin") {
-    return join(homeDir, "Library", "Application Support", "Antigravity", "app_storage.json");
-  }
-  if (platform === "win32") {
-    const appData = env.APPDATA?.trim() || join(homeDir, "AppData", "Roaming");
-    return join(appData, "Antigravity", "app_storage.json");
-  }
-  return join(homeDir, ".config", "Antigravity", "app_storage.json");
-}
-
 export function readManifest(stateDir: string): GeminiSessionManifest | null {
-  const manifestPath = join(stateDir, "backup", "gemini-session-manifest.json");
+  migrateLegacyBackupDir(stateDir);
+  const manifestPath = join(personalBackupDir(stateDir), "gemini-session-manifest.json");
   const raw = readOptionalText(manifestPath);
   if (!raw) return null;
   try {
@@ -244,7 +205,7 @@ export function readManifest(stateDir: string): GeminiSessionManifest | null {
 }
 
 export function writeManifest(stateDir: string, manifest: GeminiSessionManifest): void {
-  const backupDir = join(stateDir, "backup");
+  const backupDir = personalBackupDir(stateDir);
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   atomicWriteFile(join(backupDir, "gemini-session-manifest.json"), JSON.stringify(manifest, null, 2) + "\n", 0o600);
 }
@@ -261,7 +222,7 @@ export function loadOrInitManifest(stateDir: string): GeminiSessionManifest {
 
 export function resolveSafeBackupPath(stateDir: string, backupRelPath: string | undefined): string | null {
   if (!backupRelPath || !backupRelPath.trim()) return null;
-  const backupRoot = resolve(join(stateDir, "backup"));
+  const backupRoot = resolve(personalBackupDir(stateDir));
   const candidate = resolve(backupRoot, backupRelPath);
   const prefix = backupRoot.endsWith(sep) ? backupRoot : `${backupRoot}${sep}`;
   if (!candidate.startsWith(prefix)) return null;
@@ -284,7 +245,7 @@ export function readVerifiedBackup(
 export function writeIsolatedBackup(stateDir: string, filename: string, content: string): { relPath: string; hash: string } {
   const nonce = `${Date.now()}-${randomBytes(4).toString("hex")}`;
   const relPath = join("sessions", nonce, filename);
-  const absPath = join(stateDir, "backup", relPath);
+  const absPath = join(personalBackupDir(stateDir), relPath);
   mkdirSync(dirname(absPath), { recursive: true, mode: 0o700 });
   atomicWriteFile(absPath, content, 0o600);
   return { relPath, hash: sha256Hex(content) };
@@ -292,7 +253,7 @@ export function writeIsolatedBackup(stateDir: string, filename: string, content:
 
 export function cleanupSessionBackupFile(stateDir: string, absPath: string): void {
   safeUnlink(absPath);
-  const sessionsRoot = resolve(join(stateDir, "backup", "sessions"));
+  const sessionsRoot = resolve(join(personalBackupDir(stateDir), "sessions"));
   let cur = resolve(dirname(absPath));
   while (cur !== sessionsRoot && cur.startsWith(sessionsRoot)) {
     try {
@@ -337,6 +298,7 @@ export function isPlaceholderOwnedByStateDir(homeDir: string, stateDir: string):
   const live = readLivePlaceholderTokens(homeDir);
   if (live.hasMismatch) return false;
   if (live.hashes.length === 0) return true;
+  migrateLegacyBackupDir(stateDir);
   const liveHash = live.hashes[0]!;
   const p = tokenPaths(homeDir, stateDir);
   const bindRaw = readOptionalText(p.bindPath)?.trim();
@@ -345,7 +307,6 @@ export function isPlaceholderOwnedByStateDir(homeDir: string, stateDir: string):
   if (manifest?.tokenHash && manifest.tokenHash === liveHash) return true;
   return false;
 }
-
 
 export function backupAndClearUnifiedSession(
   sessionPath: string,
@@ -360,8 +321,6 @@ export function backupAndClearUnifiedSession(
   const unifiedRaw = readOptionalText(unifiedTokenPath);
   const seatStillOwnsUnifiedToken = unifiedRaw !== null && isPlaceholderTokenContent(unifiedRaw);
   let backedUp = false;
-  // agy rewrites this sidecar while the seat placeholder is installed.
-  // Those bytes are not a new personal login and must not replace the backup.
   if (seatStillOwnsUnifiedToken && prev) {
     manifest.files.cli_unified_session = { ...prev, cloudHash: emptyHash };
   } else if (live !== null) {

@@ -1,4 +1,5 @@
 import { formatSeatError } from "./cli-args";
+import { sha256Hex } from "./fs-util";
 import {
   buildDeviceFingerprint,
   releaseSeat,
@@ -14,6 +15,7 @@ import {
   isSameSeatOwner,
   resolveSeatBackupStateDir,
 } from "./ownership";
+import { restorePersonalOrClearPlaceholder } from "./placeholder-manager";
 import {
   acquireSeatLock,
   clearSeatReceipt,
@@ -25,14 +27,13 @@ import {
   writeSeatReceipt,
 } from "./session";
 import { stopIdleSharedBridgeOrDescribeActive } from "./shared-bridge";
+import { migrateLegacySeatState } from "./state-store";
 import {
   isPlaceholderOwnedByStateDir,
   readLivePlaceholderTokens,
-  restorePersonalOrClearPlaceholder,
-  sha256Hex,
   UntracedSeatPlaceholderError,
   type RestoreResult,
-} from "./tokens";
+} from "./storage";
 
 export interface SeatRestorePersonalOptions {
   claimUntraced?: boolean;
@@ -50,6 +51,7 @@ export async function executeSeatRestorePersonal(
   opts: SeatRestorePersonalOptions = {},
 ): Promise<SeatRestorePersonalOutcome> {
   const { homeDir, stateDir } = creds;
+  migrateLegacySeatState(homeDir, stateDir);
   const claimUntraced = Boolean(opts.claimUntraced);
   const forgetLeaseFlag = Boolean(opts.forgetLease);
   const stopBridge = opts.stopSharedBridgeFn ?? stopIdleSharedBridgeOrDescribeActive;
@@ -154,6 +156,7 @@ export async function executeSeatSwitch(
   creds: ResolvedSeatCredentials,
   opts: SeatSwitchOptions = {},
 ): Promise<SeatSwitchOutcome> {
+  migrateLegacySeatState(creds.homeDir, creds.stateDir);
   const proof = readSwitchProof({
     homeDir: creds.homeDir,
     stateDir: creds.stateDir,
@@ -198,6 +201,7 @@ export async function executeSeatRelease(
   creds: ResolvedSeatCredentials,
   opts: SeatReleaseOptions = {},
 ): Promise<ReleaseSeatResponse> {
+  migrateLegacySeatState(creds.homeDir, creds.stateDir);
   const stopBridge = opts.stopSharedBridgeFn ?? stopIdleSharedBridgeOrDescribeActive;
   let lock: ReturnType<typeof acquireSeatLock> | null = null;
   try {

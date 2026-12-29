@@ -1,18 +1,39 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
+import type { SeatClientKind } from "./cli-args";
+import {
+  DAEMON_CONFIG_ENV,
+  DAEMON_HANDSHAKE_TOKEN_ENV,
+  DAEMON_HANDSHAKE_URL_ENV,
+  DAEMON_REAP_INTERVAL_ENV,
+  DAEMON_TOKEN_ENV,
+} from "./constants";
 import { SeatGatewayError } from "./gateway-client";
 import { ForeignSeatOwnerError, isPidAlive, PendingSeatReceiptError } from "./session";
-import { UntracedSeatPlaceholderError } from "./tokens";
-import type { SeatClientKind } from "./cli-args";
 import type { SharedBridgeRecord } from "./shared-bridge-state";
+import { migrateLegacyGeminiStateFiles, seatCoordLockPath } from "./state-store";
+import {
+  BRIDGE_CONTROL_REQUEST_TIMEOUT_MS,
+  BRIDGE_DEFAULT_REAP_INTERVAL_MS,
+  BRIDGE_HANDSHAKE_POST_TIMEOUT_MS,
+  BRIDGE_MIN_REAP_INTERVAL_MS,
+  COORD_LOCK_CORRUPT_STALE_MS,
+  COORD_LOCK_LIVE_STALE_MS,
+  COORD_LOCK_POLL_MS,
+  COORD_LOCK_TIMEOUT_MS,
+} from "./timeouts";
+import { UntracedSeatPlaceholderError } from "./tokens";
 
-export const DAEMON_CONFIG_ENV = "TAKO_SEAT_DAEMON_CONFIG";
-export const DAEMON_TOKEN_ENV = "TAKO_SEAT_DAEMON_TOKEN";
-export const DAEMON_HANDSHAKE_URL_ENV = "TAKO_SEAT_HANDSHAKE_URL";
-export const DAEMON_HANDSHAKE_TOKEN_ENV = "TAKO_SEAT_HANDSHAKE_TOKEN";
-export const DAEMON_REAP_INTERVAL_ENV = "TAKO_SEAT_REAP_INTERVAL_MS";
+export {
+  DAEMON_CONFIG_ENV,
+  DAEMON_HANDSHAKE_TOKEN_ENV,
+  DAEMON_HANDSHAKE_URL_ENV,
+  DAEMON_REAP_INTERVAL_ENV,
+  DAEMON_TOKEN_ENV,
+  seatCoordLockPath,
+};
 
 export interface DaemonInitConfig {
   homeDir: string;
@@ -113,7 +134,7 @@ export async function requestSharedBridgeControl<T = Record<string, unknown>>(op
   body?: unknown;
   timeoutMs?: number;
 }): Promise<{ status: number; data: T | null; raw: string }> {
-  const timeoutMs = opts.timeoutMs ?? 4_000;
+  const timeoutMs = opts.timeoutMs ?? BRIDGE_CONTROL_REQUEST_TIMEOUT_MS;
   const payload = opts.body !== undefined ? Buffer.from(JSON.stringify(opts.body), "utf8") : null;
   const headers: Record<string, string> = {
     "X-Tako-Bridge-Secret": opts.secret,
@@ -147,14 +168,9 @@ export async function requestSharedBridgeControl<T = Record<string, unknown>>(op
       resolveReq(result);
     };
 
-    // Explicit wall-clock timer protects against Bun 1.3.8 http.request({ timeout }) never firing.
     wallTimer = setTimeout(() => {
       const err = new Error("shared bridge control request timeout");
-      try {
-        req?.destroy(err);
-      } catch {
-        // ignore destroy race
-      }
+      try { req?.destroy(err); } catch { /* ignore */ }
       fail(err);
     }, timeoutMs);
     wallTimer.unref?.();
@@ -175,11 +191,7 @@ export async function requestSharedBridgeControl<T = Record<string, unknown>>(op
         res.on("end", () => {
           const raw = Buffer.concat(chunks).toString("utf8");
           let parsed: T | null = null;
-          try {
-            parsed = raw ? (JSON.parse(raw) as T) : null;
-          } catch {
-            parsed = null;
-          }
+          try { parsed = raw ? (JSON.parse(raw) as T) : null; } catch { parsed = null; }
           succeed({ status: res.statusCode ?? 0, data: parsed, raw });
         });
       },
@@ -199,7 +211,7 @@ export async function postHandshake(
   urlStr: string,
   token: string,
   payload: HandshakePayload,
-  timeoutMs = 5_000,
+  timeoutMs = BRIDGE_HANDSHAKE_POST_TIMEOUT_MS,
 ): Promise<boolean> {
   const url = new URL(urlStr);
   const body = Buffer.from(JSON.stringify(payload), "utf8");
@@ -216,13 +228,8 @@ export async function postHandshake(
       }
       resolvePost(ok);
     };
-    // Explicit wall-clock timer protects against Bun 1.3.8 http.request({ timeout }) never firing.
     wallTimer = setTimeout(() => {
-      try {
-        req?.destroy();
-      } catch {
-        // ignore destroy race
-      }
+      try { req?.destroy(); } catch { /* ignore */ }
       done(false);
     }, timeoutMs);
     wallTimer.unref?.();
@@ -249,10 +256,7 @@ export async function postHandshake(
       },
     );
     req.on("error", () => done(false));
-    req.on("timeout", () => {
-      req?.destroy();
-      done(false);
-    });
+    req.on("timeout", () => { req?.destroy(); done(false); });
     req.write(body);
     req.end();
   });
@@ -290,7 +294,10 @@ export function startDaemonSessionReaper(opts: {
   scheduleExit: () => void;
 }): ReturnType<typeof setInterval> {
   const reapMsRaw = Number(process.env[DAEMON_REAP_INTERVAL_ENV] ?? "");
-  const reapIntervalMs = Number.isFinite(reapMsRaw) && reapMsRaw >= 30 ? reapMsRaw : 2_000;
+  const reapIntervalMs =
+    Number.isFinite(reapMsRaw) && reapMsRaw >= BRIDGE_MIN_REAP_INTERVAL_MS
+      ? reapMsRaw
+      : BRIDGE_DEFAULT_REAP_INTERVAL_MS;
   let reaping = false;
   const timer = setInterval(() => {
     if (reaping || opts.isShuttingDown()) return;
@@ -305,20 +312,12 @@ export function startDaemonSessionReaper(opts: {
     reaping = true;
     void opts
       .maybeShutdownIfIdle()
-      .then((closedNow) => {
-        if (closedNow) opts.scheduleExit();
-      })
+      .then((closedNow) => { if (closedNow) opts.scheduleExit(); })
       .catch(() => {})
-      .finally(() => {
-        reaping = false;
-      });
+      .finally(() => { reaping = false; });
   }, reapIntervalMs);
   timer.unref?.();
   return timer;
-}
-
-export function seatCoordLockPath(homeDir: string): string {
-  return join(homeDir, ".gemini", ".tako-seat-gemini-coord.lock");
 }
 
 export async function withSeatCoordLock<T>(
@@ -326,12 +325,13 @@ export async function withSeatCoordLock<T>(
   fn: () => Promise<T>,
   opts?: { timeoutMs?: number; pollMs?: number },
 ): Promise<T> {
+  migrateLegacyGeminiStateFiles(homeDir);
   const lockPath = seatCoordLockPath(homeDir);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const timeoutMs = opts?.timeoutMs ?? 25_000;
-  const pollMs = opts?.pollMs ?? 50;
+  const timeoutMs = opts?.timeoutMs ?? COORD_LOCK_TIMEOUT_MS;
+  const pollMs = opts?.pollMs ?? COORD_LOCK_POLL_MS;
   const deadline = Date.now() + timeoutMs;
-  const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+  const lockToken = `${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
 
   let acquired = false;
   while (Date.now() <= deadline) {
@@ -349,30 +349,24 @@ export async function withSeatCoordLock<T>(
       acquired = true;
       break;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
-        throw err;
-      }
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
       let stale = false;
       try {
         const raw = readFileSync(lockPath, "utf8");
         if (!raw.trim()) {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > 5_000) stale = true;
+          if (Date.now() - statSync(lockPath).mtimeMs > COORD_LOCK_CORRUPT_STALE_MS) stale = true;
         } else {
           let parsed: { pid?: number; created_at?: string } | null = null;
           try {
             parsed = JSON.parse(raw) as { pid?: number; created_at?: string };
           } catch {
-            // Corrupt/truncated lock JSON: reclaim after short grace window
-            const st = statSync(lockPath);
-            if (Date.now() - st.mtimeMs > 5_000) stale = true;
+            if (Date.now() - statSync(lockPath).mtimeMs > COORD_LOCK_CORRUPT_STALE_MS) stale = true;
           }
           if (parsed) {
             if (typeof parsed.pid === "number" && !isPidAlive(parsed.pid)) {
               stale = true;
-            } else {
-              const st = statSync(lockPath);
-              if (Date.now() - st.mtimeMs > 35_000) stale = true;
+            } else if (Date.now() - statSync(lockPath).mtimeMs > COORD_LOCK_LIVE_STALE_MS) {
+              stale = true;
             }
           }
         }
@@ -380,11 +374,7 @@ export async function withSeatCoordLock<T>(
         // file may have been removed concurrently
       }
       if (stale) {
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // ignore race
-        }
+        try { unlinkSync(lockPath); } catch { /* ignore race */ }
         continue;
       }
       await new Promise<void>((r) => setTimeout(r, pollMs));

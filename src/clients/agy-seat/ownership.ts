@@ -1,72 +1,27 @@
-import { existsSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { resolve } from "node:path";
+import { RESCUE_RESTORE_CMD, RESCUE_RESTORE_UNTRACED_CMD } from "./constants";
+import { canonicalizeSeatPath, sha256Hex } from "./fs-util";
+import {
+  homeSharedBridgeRecordPath,
+  seatLockPath,
+  seatReceiptPath,
+} from "./state-store";
 import {
   isPlaceholderOwnedByStateDir,
   readLivePlaceholderTokens,
   readManifest,
-  sha256Hex,
 } from "./storage";
+
+export {
+  canonicalizeSeatPath,
+  homeSharedBridgeRecordPath,
+  seatLockPath,
+  seatReceiptPath,
+};
 
 export interface SeatReceiptIdentityInfo {
   owner: string;
   state_dir?: string;
-}
-
-export function seatReceiptPath(homeDir: string): string {
-  return join(homeDir, ".gemini", ".tako-seat-gemini-session.json");
-}
-
-export function seatLockPath(homeDir: string): string {
-  return join(homeDir, ".gemini", ".tako-seat-gemini.lock");
-}
-
-export function homeSharedBridgeRecordPath(homeDir: string): string {
-  return join(homeDir, ".gemini", ".tako-seat-gemini-bridge.json");
-}
-
-/**
- * Expands leading `~` and resolves existing path prefixes through symlinks (`realpathSync.native`)
- * so `/var` vs `/private/var`, trailing slashes, symlinked homes/TAKO_HOME, and OS casing
- * collapse to one canonical path string.
- */
-export function canonicalizeSeatPath(inputPath: string, homeDir?: string): string {
-  const trimmed = inputPath.trim();
-  let expanded = trimmed;
-  if (trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-    const baseHome = homeDir?.trim() || homedir();
-    expanded = trimmed === "~" ? baseHome : join(baseHome, trimmed.slice(2));
-  }
-  const abs = resolve(expanded);
-
-  // Walk upward to the deepest existing ancestor so non-existent leaf dirs still resolve parent symlinks.
-  const tail: string[] = [];
-  let cur = abs;
-  while (!existsSync(cur)) {
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    tail.unshift(cur.slice(parent.length).replace(/^[/\\]+/, ""));
-    cur = parent;
-  }
-
-  let base = cur;
-  if (existsSync(cur)) {
-    try {
-      base = realpathSync.native ? realpathSync.native(cur) : realpathSync(cur);
-    } catch {
-      try {
-        base = realpathSync(cur);
-      } catch {
-        base = cur;
-      }
-    }
-  }
-
-  let out = tail.length > 0 ? join(base, ...tail) : base;
-  if (process.platform === "win32" && /^[a-z]:/.test(out)) {
-    out = out[0]!.toUpperCase() + out.slice(1);
-  }
-  return out;
 }
 
 export function computeSeatOwnerHash(stateDir: string, homeDir?: string): string {
@@ -124,9 +79,7 @@ export function formatForeignSeatMessage(opts: {
 }): string {
   const receiptFile = seatReceiptPath(opts.homeDir);
   const currentCanonical = canonicalizeSeatPath(opts.currentStateDir, opts.homeDir);
-  const rescueCmd = opts.needClaimUntraced
-    ? "tako agy seat restore-personal --forget-lease --claim-untraced"
-    : "tako agy seat restore-personal --forget-lease";
+  const rescueCmd = opts.needClaimUntraced ? RESCUE_RESTORE_UNTRACED_CMD : RESCUE_RESTORE_CMD;
 
   if (opts.activePid) {
     const source = opts.receipt ? `（来源配置：${describeReceiptSource(opts.receipt)}）` : "";

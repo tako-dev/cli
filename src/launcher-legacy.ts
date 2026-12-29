@@ -9,8 +9,7 @@ import { join } from "path";
 // import type 不引入运行时依赖，不会和 launcher/index.ts 对本模块的 import 形成循环。
 export type { LaunchOptions } from "./launcher";
 import type { LaunchOptions } from "./launcher";
-import { collectAgyDirectUnsetKeys } from "./clients/agy-seat/mode";
-import { resolveRealAgyBinary } from "./clients/agy-seat/shim";
+import { collectAgyDirectUnsetKeys, resolveRealAgyBinary } from "./clients/agy-seat";
 
 /**
  * 启动客户端。

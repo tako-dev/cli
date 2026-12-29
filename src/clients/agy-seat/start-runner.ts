@@ -1,18 +1,21 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 import { AGY_SKIP_PERMISSIONS_FLAG, findAgyBinary, writeAgySessionSettingsFile } from "../agy";
 import { resolveCrossPlatformSpawn } from "../../mesh/spawn-safe";
 import { settleTerminalForExternalChild } from "../../terminal-control";
-import { buildSeatChildEnv } from "./bridge";
 import { formatSeatAccountDisplay } from "./access";
-import type { ResolvedSeatCredentials } from "./gateway-client";
+import { buildSeatChildEnv } from "./bridge";
+import { attachNamedSignalHandlers } from "./bridge-engine";
 import {
-  findDesktopAntigravityBinary,
   outputError,
   waitForSeatErrorAck,
   type ParsedFlags,
   type SeatClientKind,
 } from "./cli-args";
+import { AGY_SHIM_BYPASS_ENV_VAR } from "./constants";
+import { desktopSeatHook, type DesktopSeatHook } from "./desktop";
+import type { ResolvedSeatCredentials } from "./gateway-client";
+import { runSyncChildWithTty } from "./platform";
 import {
   attachOrStartSharedBridge,
   detachSharedBridgeSession,
@@ -20,12 +23,12 @@ import {
   type AttachedSharedBridgeHandle,
 } from "./shared-bridge";
 import { resolveRealAgyBinary } from "./shim";
+import { FAST_EXIT_ERROR_WINDOW_MS } from "./timeouts";
 
 export interface RunSeatSessionOptions {
   interactiveLauncher?: boolean;
+  desktopHook?: DesktopSeatHook | null;
 }
-
-const FAST_EXIT_ERROR_WINDOW_MS = 3_000;
 
 export function isAgyExecutablePath(binPath: string): boolean {
   const parts = binPath.trim().split(/[/\\]/);
@@ -53,6 +56,17 @@ export function buildSeatCliLaunchArgs(
   return { childArgs, shouldInjectSettings };
 }
 
+function suspendNamedSignalListeners(): () => void {
+  const prevSigInt = process.listeners("SIGINT").slice();
+  const prevSigTerm = process.listeners("SIGTERM").slice();
+  for (const fn of prevSigInt) process.off("SIGINT", fn as NodeJS.SignalsListener);
+  for (const fn of prevSigTerm) process.off("SIGTERM", fn as NodeJS.SignalsListener);
+  return () => {
+    for (const fn of prevSigInt) process.on("SIGINT", fn as NodeJS.SignalsListener);
+    for (const fn of prevSigTerm) process.on("SIGTERM", fn as NodeJS.SignalsListener);
+  };
+}
+
 export async function runStartWithSharedBridge(
   clientKind: SeatClientKind,
   flags: ParsedFlags,
@@ -60,11 +74,12 @@ export async function runStartWithSharedBridge(
   opts?: RunSeatSessionOptions,
 ): Promise<number> {
   const pauseCtx = opts?.interactiveLauncher ? "launcher" : "standalone";
+  const desktopHook = opts?.desktopHook === undefined ? desktopSeatHook : opts.desktopHook;
   let binPath = flags.binPath?.trim() || null;
   const childArgs: string[] = [];
   let ephemeralSettingsPath: string | null = null;
 
-  if (clientKind === "cli") {
+  if (!desktopHook?.isDesktopClient(clientKind)) {
     binPath = binPath || (await findAgyBinary());
     if (!binPath) {
       outputError(
@@ -85,7 +100,7 @@ export async function runStartWithSharedBridge(
     }
     childArgs.push(...buildSeatCliLaunchArgs(binPath, flags, ephemeralSettingsPath).childArgs);
   } else {
-    binPath = binPath || findDesktopAntigravityBinary(creds.homeDir);
+    binPath = binPath || desktopHook.findBinary(creds.homeDir);
     if (!binPath) {
       outputError(
         flags.json,
@@ -94,31 +109,20 @@ export async function runStartWithSharedBridge(
       await waitForSeatErrorAck({ json: flags.json, context: pauseCtx });
       return 1;
     }
-    if (clientKind === "hub") {
-      childArgs.push("--subclient_type", "hub");
-    }
-    childArgs.push(...flags.extraArgs);
+    childArgs.push(...desktopHook.buildLaunchArgs(clientKind, flags.extraArgs));
   }
 
   let attached: AttachedSharedBridgeHandle | null = null;
   let spawnFailed = false;
   try {
     const writeProgress = (msg: string) => {
-      try {
-        process.stdout.write(`${msg}\n`);
-      } catch {
-        // ignore progress output error
-      }
+      try { process.stdout.write(`${msg}\n`); } catch { /* ignore */ }
     };
     const showProgress = !flags.json && clientKind === "cli";
     let lastProgressStage = "";
     if (showProgress) {
       if (opts?.interactiveLauncher && process.stdout.isTTY) {
-        try {
-          process.stdout.write("\x1b[2J\x1b[H");
-        } catch {
-          // ignore screen clear error
-        }
+        try { process.stdout.write("\x1b[2J\x1b[H"); } catch { /* ignore */ }
       }
       writeProgress("\n⏳ 正在连接 tako 云端坐席并核验租约...");
     }
@@ -150,23 +154,16 @@ export async function runStartWithSharedBridge(
       bridge.ca_bundle_path,
       creds.gatewayUrl,
     );
-    childEnv.TAKO_AGY_SHIM_BYPASS = "1";
+    childEnv[AGY_SHIM_BYPASS_ENV_VAR] = "1";
 
     const hasTty = Boolean(process.stdin.isTTY || process.stdout.isTTY);
     if (opts?.interactiveLauncher && clientKind === "cli" && process.stdout.isTTY) {
-      try {
-        process.stdout.write("\x1b[2J\x1b[H");
-      } catch {
-        // ignore screen clear error
-      }
+      try { process.stdout.write("\x1b[2J\x1b[H"); } catch { /* ignore */ }
     }
     const accountDisplay = formatSeatAccountDisplay(bridge.account_code);
     if (clientKind === "cli") {
-      const windowTag = reusedSharedBridge
-        ? ` · 共享第 ${activeWindowCount} 窗口（复用本机活跃席位）`
-        : "";
-      const restoreTag =
-        !reusedSharedBridge && bridge.personal_backed_up ? " · 全部窗口退出后自动还原个人号" : "";
+      const windowTag = reusedSharedBridge ? ` · 共享第 ${activeWindowCount} 窗口（复用本机活跃席位）` : "";
+      const restoreTag = !reusedSharedBridge && bridge.personal_backed_up ? " · 全部窗口退出后自动还原个人号" : "";
       console.log(
         `\n☁ [当前模式：云端坐席 CLI${windowTag}] 节点：${accountDisplay} · 自动换高额度=${bridge.auto_switch ? "开" : "关"}${restoreTag}\n`,
       );
@@ -177,70 +174,27 @@ export async function runStartWithSharedBridge(
       );
     }
 
-    if (hasTty) {
-      await settleTerminalForExternalChild();
-    }
+    if (hasTty) await settleTerminalForExternalChild();
 
     const resolved = resolveCrossPlatformSpawn(binPath!, childArgs, { env: childEnv });
     const startedAt = Date.now();
     let userSignaled = false;
-    const prevSigIntListeners = process.listeners("SIGINT").slice();
-    const prevSigTermListeners = process.listeners("SIGTERM").slice();
-    process.removeAllListeners("SIGINT");
-    process.removeAllListeners("SIGTERM");
-
-    const restoreSignalListeners = () => {
-      process.removeAllListeners("SIGINT");
-      process.removeAllListeners("SIGTERM");
-      for (const fn of prevSigIntListeners) process.on("SIGINT", fn as NodeJS.SignalsListener);
-      for (const fn of prevSigTermListeners) process.on("SIGTERM", fn as NodeJS.SignalsListener);
-    };
+    const restorePrevSignals = suspendNamedSignalListeners();
 
     let exitCode: number;
     if (clientKind === "cli" && hasTty) {
-      // Block Bun's event loop synchronously while the child CLI owns the TTY so
-      // Bun's stdin reader cannot contend for keystrokes (double-keypress / broken
-      // multiline escape sequences).
-      const onSyncSig = () => {
-        userSignaled = true;
-      };
-      process.on("SIGINT", onSyncSig);
-      process.on("SIGTERM", onSyncSig);
+      const detachSync = attachNamedSignalHandlers(() => { userSignaled = true; });
       try {
-        if (process.platform === "win32") {
-          const res = spawnSync(resolved.cmd, resolved.args, {
-            env: childEnv,
-            stdio: "inherit",
-            shell: false,
-            ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-          });
-          if (res.error) {
-            spawnFailed = true;
-            console.error(`\n✗ 启动客户端失败: ${res.error.message}\n`);
-            exitCode = 1;
-          } else {
-            if (res.signal === "SIGINT" || res.signal === "SIGTERM") userSignaled = true;
-            exitCode = res.status ?? (res.signal ? 1 : 0);
-          }
-        } else {
-          try {
-            const res = Bun.spawnSync([resolved.cmd, ...resolved.args], {
-              env: childEnv,
-              stdio: ["inherit", "inherit", "inherit"],
-            });
-            if (res.signalCode === "SIGINT" || res.signalCode === "SIGTERM") userSignaled = true;
-            exitCode = res.exitCode ?? (res.signalCode ? 1 : 0);
-          } catch (err) {
-            spawnFailed = true;
-            const msg = err instanceof Error ? err.message : String(err);
-            console.error(`\n✗ 启动客户端失败: ${msg}\n`);
-            exitCode = 1;
-          }
+        const res = runSyncChildWithTty(resolved, childEnv);
+        if (res.spawnError) {
+          spawnFailed = true;
+          console.error(`\n✗ 启动客户端失败: ${res.spawnError}\n`);
         }
+        if (res.signaled) userSignaled = true;
+        exitCode = res.exitCode;
       } finally {
-        process.off("SIGINT", onSyncSig);
-        process.off("SIGTERM", onSyncSig);
-        restoreSignalListeners();
+        detachSync();
+        restorePrevSignals();
       }
     } else {
       exitCode = await new Promise<number>((resolveExit) => {
@@ -252,23 +206,13 @@ export async function runStartWithSharedBridge(
         });
         void updateSharedBridgeChildPid(attached!, child.pid);
 
-        const forwardSig = (sig: NodeJS.Signals) => {
+        const detachChild = attachNamedSignalHandlers((sig) => {
           userSignaled = true;
-          try {
-            child.kill(sig);
-          } catch {
-            // ignore
-          }
-        };
-        const onSigInt = () => forwardSig("SIGINT");
-        const onSigTerm = () => forwardSig("SIGTERM");
-        process.on("SIGINT", onSigInt);
-        process.on("SIGTERM", onSigTerm);
-
+          try { child.kill(sig); } catch { /* ignore */ }
+        });
         const cleanupChildSignals = () => {
-          process.off("SIGINT", onSigInt);
-          process.off("SIGTERM", onSigTerm);
-          restoreSignalListeners();
+          detachChild();
+          restorePrevSignals();
         };
 
         child.on("error", (err) => {
@@ -306,11 +250,7 @@ export async function runStartWithSharedBridge(
     return code;
   } finally {
     if (ephemeralSettingsPath) {
-      try {
-        rmSync(ephemeralSettingsPath, { force: true });
-      } catch {
-        // ignore
-      }
+      try { rmSync(ephemeralSettingsPath, { force: true }); } catch { /* ignore */ }
     }
     if (attached) {
       await detachSharedBridgeSession(attached, { forceRestore: spawnFailed });

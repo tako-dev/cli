@@ -1,36 +1,40 @@
-import { createHash } from "node:crypto";
-import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
-import { SeatLocalCA } from "./ca";
+import { forwardInterceptedRequest } from "./bridge-forward";
 import {
   BLOCKED_PRIVACY_HOSTS,
   INTERCEPTED_GOOGLE_HOSTS,
   STUB_EMPTY_HOSTS,
   SWALLOW_TELEMETRY_HOSTS,
   isBlockedAutoUpdateHost,
-  isOAuthTokenRefreshEndpoint,
-  sanitizeInterceptedPathAndQuery,
   splitHostPort,
 } from "./bridge-hosts";
+import { SeatLocalCA } from "./ca";
+import {
+  BRIDGE_HEALTH_COMPAT_PATH,
+  BRIDGE_HEALTH_PATH,
+  BRIDGE_SERVICE_ID,
+  SEAT_ACTIVE_ENV_NAMES_LOWER,
+  SEAT_ACTIVE_ENV_VAR,
+} from "./constants";
+import { sha256Hex } from "./fs-util";
 import { buildSeatNoProxyValue, deleteEnvKeysCaseInsensitive } from "./network";
+import {
+  BRIDGE_CLOSE_TIMEOUT_MS,
+  BRIDGE_MITM_HEADERS_TIMEOUT_MS,
+  BRIDGE_MITM_KEEP_ALIVE_TIMEOUT_MS,
+  BRIDGE_TUNNEL_HALF_CLOSE_GRACE_MS,
+  BRIDGE_TUNNEL_IDLE_TIMEOUT_MS,
+} from "./timeouts";
 
-export { BLOCKED_PRIVACY_HOSTS, INTERCEPTED_GOOGLE_HOSTS, STUB_EMPTY_HOSTS, SWALLOW_TELEMETRY_HOSTS, isBlockedAutoUpdateHost };
-
-const HOP_BY_HOP_HEADERS = new Set<string>([
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "proxy-connection",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-]);
-
-const MAX_STATUS_INSPECT_BYTES = 64 * 1024;
+export {
+  BLOCKED_PRIVACY_HOSTS,
+  INTERCEPTED_GOOGLE_HOSTS,
+  STUB_EMPTY_HOSTS,
+  SWALLOW_TELEMETRY_HOSTS,
+  isBlockedAutoUpdateHost,
+};
 
 export const SEAT_UNSET_ENV_KEYS = [
   "AGY_LLM_GATEWAY_URL",
@@ -97,40 +101,17 @@ export function buildSeatChildEnv(
     SSL_CERT_FILE: caBundlePath,
     REQUESTS_CA_BUNDLE: caBundlePath,
     CURL_CA_BUNDLE: caBundlePath,
-    TAKO_SEAT_ACTIVE: "1",
+    [SEAT_ACTIVE_ENV_VAR]: "1",
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
   };
   const stripLower = new Set<string>([
     ...SEAT_UNSET_ENV_KEYS.map((k) => k.toLowerCase()),
     ...Object.keys(setEnv).map((k) => k.toLowerCase()),
-    "tako_agy_seat_active",
+    ...SEAT_ACTIVE_ENV_NAMES_LOWER,
   ]);
   deleteEnvKeysCaseInsensitive(env, stripLower);
   Object.assign(env, setEnv);
   return { env, setEnv, unsetEnv: [...SEAT_UNSET_ENV_KEYS] };
-}
-
-function copyFilteredHeaders(src: http.IncomingHttpHeaders): http.OutgoingHttpHeaders {
-  const out: http.OutgoingHttpHeaders = {};
-  for (const [k, v] of Object.entries(src)) {
-    if (v === undefined) continue;
-    const lower = k.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(lower) || lower === "host" || lower === "x-goog-api-key") continue;
-    out[k] = v;
-  }
-  return out;
-}
-
-function extractSeatHeaders(src: http.IncomingHttpHeaders): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(src)) {
-    if (v === undefined) continue;
-    const lower = k.toLowerCase();
-    if (lower.startsWith("x-tako-seat-")) {
-      out[lower] = Array.isArray(v) ? v.join(",") : String(v);
-    }
-  }
-  return out;
 }
 
 interface InternalTlsEndpoint {
@@ -139,240 +120,36 @@ interface InternalTlsEndpoint {
 }
 
 function hashLeaseToken(token: string | undefined): string | undefined {
-  return token ? createHash("sha256").update(token).digest("hex") : undefined;
+  return token ? sha256Hex(token) : undefined;
 }
 
 export async function startSeatLocalBridge(opts: {
   gatewayUrl: string;
   leaseToken?: string;
   ca: SeatLocalCA;
+  bindHost?: string;
   bindPort?: number;
   getHealthSnapshot?: () => Record<string, unknown>;
   beforeForward?: () => Promise<boolean | void> | boolean | void;
   onStatus?: (ev: BridgeStatusEvent) => void;
   onProxySuccess?: (leaseTokenHash?: string) => void;
 }): Promise<SeatLocalBridge> {
+  const bindHost = opts.bindHost?.trim() || "127.0.0.1";
   const gatewayBase = new URL(opts.gatewayUrl);
-  const gatewayIsHttps = gatewayBase.protocol === "https:";
-  const gatewayBasePath = gatewayBase.pathname.replace(/\/+$/, "");
   let activeLeaseToken = opts.leaseToken;
   let activeLeaseTokenHash = hashLeaseToken(activeLeaseToken);
 
-  const forwardWithToken = (targetHost: string, req: http.IncomingMessage, res: http.ServerResponse) => {
-    if (req.aborted || res.writableEnded || res.destroyed) return;
-    const reqLeaseToken = activeLeaseToken;
-    const reqLeaseTokenHash = activeLeaseTokenHash;
-    const method = (req.method || "GET").toUpperCase();
-    const rawPath = req.url || "/";
-    const normalized = sanitizeInterceptedPathAndQuery(
-      rawPath.startsWith("/") ? rawPath : `/${rawPath}`,
-      reqLeaseToken,
-    );
-    const proxyPath = `${gatewayBasePath}/proxy/${targetHost}${normalized.fullPath}`;
-    const headers = copyFilteredHeaders(req.headers);
-    const isOAuthRefresh = isOAuthTokenRefreshEndpoint(targetHost, method, normalized.pathOnly);
-    headers.host = gatewayBase.host;
-
-    if (reqLeaseToken) {
-      for (const key of Object.keys(headers)) {
-        const lower = key.toLowerCase();
-        if (lower === "authorization") {
-          delete headers[key];
-        } else if (isOAuthRefresh && (lower === "content-length" || lower === "content-type")) {
-          delete headers[key];
-        }
-      }
-      headers.authorization = `Bearer ${reqLeaseToken}`;
-    }
-
-    const oauthBody =
-      isOAuthRefresh && reqLeaseToken
-        ? Buffer.from(`grant_type=refresh_token&refresh_token=${encodeURIComponent(reqLeaseToken)}`, "utf8")
-        : null;
-    if (oauthBody) {
-      headers["content-type"] = "application/x-www-form-urlencoded";
-      headers["content-length"] = String(oauthBody.length);
-    }
-
-    const reqFn = gatewayIsHttps ? https.request : http.request;
-    const upReq = reqFn(
-      {
-        protocol: gatewayBase.protocol,
-        hostname: gatewayBase.hostname,
-        port: gatewayBase.port ? Number(gatewayBase.port) : gatewayIsHttps ? 443 : 80,
-        method,
-        path: proxyPath,
-        headers,
-      },
-      (upRes) => {
-        const statusCode = upRes.statusCode || 502;
-        const outHeaders: http.OutgoingHttpHeaders = {};
-        for (const [k, v] of Object.entries(upRes.headers)) {
-          if (v === undefined) continue;
-          const lower = k.toLowerCase();
-          if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-          outHeaders[k] = v;
-        }
-
-        const seatHeaders = extractSeatHeaders(upRes.headers);
-        const isActionable = statusCode === 401 || statusCode === 403 || statusCode === 429 || statusCode === 503;
-        const hasSeatHeader = Boolean(seatHeaders["x-tako-seat-account"] || seatHeaders["x-tako-seat-switched"]);
-
-        if (opts.onStatus && isActionable) {
-          // Bounded peek (up to 64 KiB) for 401/403/429 error classification & auto-switch decisions.
-          const chunks: Buffer[] = [];
-          let totalBytes = 0;
-          let flushed = false;
-
-          const flush = (ended: boolean) => {
-            if (flushed) return;
-            flushed = true;
-            const buf = Buffer.concat(chunks);
-            try {
-              opts.onStatus?.({
-                host: targetHost,
-                path: normalized.pathOnly,
-                statusCode,
-                headers: seatHeaders,
-                body: buf.toString("utf8"),
-                leaseTokenHash: reqLeaseTokenHash,
-              });
-            } catch {
-              // Hook errors must never break proxy response forwarding
-            }
-            if (!res.headersSent) {
-              res.writeHead(statusCode, upRes.statusMessage, outHeaders);
-            }
-            if (buf.length > 0 && !res.writableEnded) {
-              res.write(buf);
-            }
-            if (ended) {
-              if (!res.writableEnded) res.end();
-            } else {
-              upRes.pipe(res);
-            }
-          };
-
-          upRes.on("data", (chunk: Buffer | string) => {
-            if (flushed) return;
-            const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            chunks.push(b);
-            totalBytes += b.length;
-            if (totalBytes >= MAX_STATUS_INSPECT_BYTES) {
-              upRes.pause();
-              flush(false);
-              upRes.resume();
-            }
-          });
-          upRes.once("end", () => flush(true));
-          upRes.once("error", () => {
-            if (!flushed) flush(true);
-            else res.destroy();
-          });
-          return;
-        }
-
-        if (statusCode >= 200 && statusCode < 300 && opts.onProxySuccess) {
-          try {
-            opts.onProxySuccess(reqLeaseTokenHash);
-          } catch {
-            // ignore hook errors
-          }
-        }
-
-        if (opts.onStatus && hasSeatHeader) {
-          try {
-            opts.onStatus({
-              host: targetHost,
-              path: normalized.pathOnly,
-              statusCode,
-              headers: seatHeaders,
-              leaseTokenHash: reqLeaseTokenHash,
-            });
-          } catch {
-            // ignore hook errors
-          }
-        }
-
-        // Zero-buffered streaming passthrough for normal 2xx / SSE responses.
-        res.writeHead(statusCode, upRes.statusMessage, outHeaders);
-        upRes.pipe(res);
-      },
-    );
-
-    upReq.on("error", (err) => {
-      if (!res.headersSent) {
-        res.writeHead(502, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: `seat gateway unreachable: ${err.message}` }));
-      } else {
-        res.destroy(err);
-      }
-    });
-
-    let activeUpRes: http.IncomingMessage | null = null;
-    upReq.once("response", (r) => {
-      activeUpRes = r;
-    });
-    const abortUpstream = () => {
-      upReq.destroy();
-      if (activeUpRes && !activeUpRes.destroyed) activeUpRes.destroy();
-    };
-    req.once("aborted", abortUpstream);
-    res.once("close", () => {
-      if (!res.writableEnded) abortUpstream();
-    });
-
-    if (oauthBody) {
-      req.resume();
-      upReq.end(oauthBody);
-    } else {
-      req.pipe(upReq);
-    }
+  const forwardCtx = {
+    gatewayBase,
+    gatewayIsHttps: gatewayBase.protocol === "https:",
+    gatewayBasePath: gatewayBase.pathname.replace(/\/+$/, ""),
+    getLeaseState: () => ({ leaseToken: activeLeaseToken, leaseTokenHash: activeLeaseTokenHash }),
+    beforeForward: opts.beforeForward,
+    onStatus: opts.onStatus,
+    onProxySuccess: opts.onProxySuccess,
   };
 
-  const rejectInvalidatedLease = (res: http.ServerResponse) => {
-    if (res.writableEnded || res.destroyed) return;
-    if (!res.headersSent) {
-      res.writeHead(401, {
-        "Content-Type": "application/json",
-        "X-Tako-Seat-Error-Code": "TAKO_SEAT_EXPIRED",
-        Connection: "close",
-      });
-    }
-    res.end(JSON.stringify({ error: { code: 401, message: "TAKO_SEAT_EXPIRED" } }));
-  };
-
-  const forwardToGateway = (targetHost: string, req: http.IncomingMessage, res: http.ServerResponse) => {
-    const gate = opts.beforeForward?.();
-    if (gate === false) {
-      req.resume();
-      rejectInvalidatedLease(res);
-      return;
-    }
-    if (gate && typeof gate === "object" && typeof gate.then === "function") {
-      req.pause();
-      void gate.then(
-        (allow) => {
-          if (allow === false) {
-            req.resume();
-            rejectInvalidatedLease(res);
-            return;
-          }
-          forwardWithToken(targetHost, req, res);
-        },
-        () => {
-          req.resume();
-          rejectInvalidatedLease(res);
-        },
-      );
-      return;
-    }
-    forwardWithToken(targetHost, req, res);
-  };
-
-  // Lazy per-host local HTTPS endpoints. Piping CONNECT sockets into real https.createServer
-  // instances avoids Bun's http.Server CONNECT/TLSSocket limitations and preserves full HTTP/1.1
-  // keep-alive & zero-buffered SSE streaming.
+  // Lazy per-host local HTTPS endpoints preserve full HTTP/1.1 keep-alive & zero-buffered SSE streaming.
   const mitmEndpoints = new Map<string, Promise<InternalTlsEndpoint>>();
   const getMitmEndpoint = (host: string): Promise<InternalTlsEndpoint> => {
     const existing = mitmEndpoints.get(host);
@@ -386,33 +163,32 @@ export async function startSeatLocalBridge(opts: {
           return;
         }
         if (SWALLOW_TELEMETRY_HOSTS.has(host)) {
-          const isProto = host === "play.googleapis.com" || String(req.headers["content-type"] || "").toLowerCase().includes("protobuf");
-          res.writeHead(200, isProto ? { "Content-Type": "application/x-protobuf", "Content-Length": "0" } : { "Content-Type": "application/json", "Content-Length": "2" });
+          const isProto =
+            host === "play.googleapis.com" ||
+            String(req.headers["content-type"] || "").toLowerCase().includes("protobuf");
+          res.writeHead(
+            200,
+            isProto
+              ? { "Content-Type": "application/x-protobuf", "Content-Length": "0" }
+              : { "Content-Type": "application/json", "Content-Length": "2" },
+          );
           res.end(isProto ? undefined : "{}");
           return;
         }
         if (BLOCKED_PRIVACY_HOSTS.has(host)) {
           res.writeHead(403, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              error: { code: 403, message: "TAKO_SEAT_CLOUD_ISOLATED", status: "PERMISSION_DENIED" },
-            }),
-          );
+          res.end(JSON.stringify({ error: { code: 403, message: "TAKO_SEAT_CLOUD_ISOLATED", status: "PERMISSION_DENIED" } }));
           return;
         }
         if (isBlockedAutoUpdateHost(host)) {
           res.writeHead(403, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              error: { code: 403, message: "TAKO_SEAT_AUTO_UPDATE_DISABLED", status: "PERMISSION_DENIED" },
-            }),
-          );
+          res.end(JSON.stringify({ error: { code: 403, message: "TAKO_SEAT_AUTO_UPDATE_DISABLED", status: "PERMISSION_DENIED" } }));
           return;
         }
-        forwardToGateway(host, req, res);
+        forwardInterceptedRequest(forwardCtx, host, req, res);
       });
-      srv.keepAliveTimeout = 15_000;
-      srv.headersTimeout = 30_000;
+      srv.keepAliveTimeout = BRIDGE_MITM_KEEP_ALIVE_TIMEOUT_MS;
+      srv.headersTimeout = BRIDGE_MITM_HEADERS_TIMEOUT_MS;
       srv.requestTimeout = 0;
       await new Promise<void>((resListen, rejListen) => {
         srv.once("error", rejListen);
@@ -421,14 +197,10 @@ export async function startSeatLocalBridge(opts: {
           resListen();
         });
       });
-      const port = (srv.address() as AddressInfo).port;
-      return { port, server: srv };
+      return { port: (srv.address() as AddressInfo).port, server: srv };
     })();
-    // Never permanently cache a failed endpoint startup promise.
     promise.catch(() => {
-      if (mitmEndpoints.get(host) === promise) {
-        mitmEndpoints.delete(host);
-      }
+      if (mitmEndpoints.get(host) === promise) mitmEndpoints.delete(host);
     });
     mitmEndpoints.set(host, promise);
     return promise;
@@ -483,7 +255,7 @@ export async function startSeatLocalBridge(opts: {
           };
           const scheduleGrace = () => {
             if (torn || grace) return;
-            grace = setTimeout(teardown, 2_000);
+            grace = setTimeout(teardown, BRIDGE_TUNNEL_HALF_CLOSE_GRACE_MS);
             grace.unref?.();
           };
           const onPreErr = () => {
@@ -500,8 +272,8 @@ export async function startSeatLocalBridge(opts: {
             peer.off("error", onPreErr);
             if (clientSocket.destroyed || peer.destroyed) { teardown(); return; }
             peer.once("error", teardown);
-            peer.setTimeout(360_000, teardown);
-            clientSocket.setTimeout(360_000, teardown);
+            peer.setTimeout(BRIDGE_TUNNEL_IDLE_TIMEOUT_MS, teardown);
+            clientSocket.setTimeout(BRIDGE_TUNNEL_IDLE_TIMEOUT_MS, teardown);
             clientSocket.once("end", () => { if (!peer.writableEnded) peer.end(); scheduleGrace(); });
             peer.once("end", () => { if (!clientSocket.writableEnded) clientSocket.end(); scheduleGrace(); });
             clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
@@ -529,14 +301,13 @@ export async function startSeatLocalBridge(opts: {
           return;
         }
 
-        // Transparent raw TCP tunnel for all non-Google domains (zero inspection).
         openTunnel(host, port);
         return;
       }
 
       const targetPath = target.split("?", 1)[0] || target;
-      if (method === "GET" && (targetPath === "/__tako_seat_health" || targetPath === "/__seat_bridge_health")) {
-        const body = JSON.stringify(opts.getHealthSnapshot?.() ?? { ok: true, service: "tako-cli-seat-bridge" });
+      if (method === "GET" && (targetPath === BRIDGE_HEALTH_PATH || targetPath === BRIDGE_HEALTH_COMPAT_PATH)) {
+        const body = JSON.stringify(opts.getHealthSnapshot?.() ?? { ok: true, service: BRIDGE_SERVICE_ID });
         clientSocket.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
         return;
       }
@@ -549,14 +320,14 @@ export async function startSeatLocalBridge(opts: {
 
   await new Promise<void>((resolveListen, rejectListen) => {
     proxyServer.once("error", rejectListen);
-    proxyServer.listen(opts.bindPort ?? 0, "127.0.0.1", () => {
+    proxyServer.listen(opts.bindPort ?? 0, bindHost, () => {
       proxyServer.off("error", rejectListen);
       resolveListen();
     });
   });
 
   const addr = proxyServer.address() as AddressInfo;
-  const proxyUrl = `http://127.0.0.1:${addr.port}`;
+  const proxyUrl = `http://${bindHost}:${addr.port}`;
 
   return {
     proxyUrl,
@@ -581,7 +352,7 @@ export async function startSeatLocalBridge(opts: {
           closeServer(proxyServer),
           ...endpoints.filter((ep): ep is InternalTlsEndpoint => ep !== null).map((ep) => closeServer(ep.server)),
         ]),
-        new Promise<void>((done) => { timer = setTimeout(done, 2_000); timer.unref?.(); }),
+        new Promise<void>((done) => { timer = setTimeout(done, BRIDGE_CLOSE_TIMEOUT_MS); timer.unref?.(); }),
       ]).finally(() => { if (timer) clearTimeout(timer); });
     },
   };

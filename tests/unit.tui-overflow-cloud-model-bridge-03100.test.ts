@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   agySeatMenuArgs,
   isUnsupportedNativeAgyBareModelId,
@@ -22,7 +22,7 @@ import {
   currentBridgeCliVersion,
   isSharedBridgeVersionOutdated,
   persistSharedBridgeRecord,
-  readSharedBridgeRecord,
+  readHomeSharedBridgeRecord,
   type SharedBridgeRecord,
 } from "../src/clients/agy-seat/shared-bridge-state";
 import { canonicalizeSeatPath, computeSeatOwnerHash } from "../src/clients/agy-seat/ownership";
@@ -194,7 +194,7 @@ describe("v0.3.100 shared bridge cli_version upgrade & stale lock cleanup", () =
     const homeDir = mkdtempSync(join(tmpdir(), "tako-stale-lock-"));
     tempDirs.push(homeDir);
     const lockPath = seatLockPath(homeDir);
-    mkdirSync(join(homeDir, ".gemini"), { recursive: true });
+    mkdirSync(dirname(lockPath), { recursive: true });
 
     // Corrupt lock older than 5s
     writeFileSync(lockPath, "{truncated", "utf8");
@@ -437,7 +437,7 @@ describe("v0.3.100 shared bridge cli_version upgrade & stale lock cleanup", () =
       expect(forceShutdownCalls).toBe(1);
       expect(upgraded.reusedSharedBridge).toBe(false);
       expect(upgraded.bridge.cli_version).toBe("0.3.100");
-      expect(readSharedBridgeRecord(stateDir)?.cli_version).toBe("0.3.100");
+      expect(readHomeSharedBridgeRecord(homeDir)?.cli_version).toBe("0.3.100");
       await detachSharedBridgeSession(upgraded, { forceRestore: true });
       const deadline = Date.now() + 5_000;
       while (Date.now() < deadline && isPidAlive(upgraded.bridge.pid)) {
