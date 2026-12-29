@@ -26,6 +26,13 @@ export {
   type BridgeStatusEvent,
   type SeatLocalBridge,
 } from "./bridge";
+export {
+  SeatBridgeEngine,
+  attachNamedSignalHandlers,
+  hasLeaseInvalidMarker,
+  type EngineLeaseSnapshot,
+  type SeatBridgeEngineOptions,
+} from "./bridge-engine";
 export { isBlockedSeatNoProxyEntry } from "./bridge-hosts";
 export {
   DEFAULT_NO_PROXY_ENTRIES,
@@ -85,6 +92,8 @@ export {
   type CarpoolPlanItem,
   type CarpoolVehicleCard,
   type HardwareDeviceIdentity,
+  type MySeatSummary,
+  type PoolSummary,
   type ReleaseReceiptRequest,
   type ReleaseSeatResponse,
   type ResolvedSeatCredentials,
@@ -94,20 +103,35 @@ export {
   type SwitchSeatResponse,
 } from "./gateway-client";
 export {
+  desktopSeatHook,
+  isDesktopClientKind,
+  prepareDesktopAppStorage,
+  resolveDesktopAppStoragePath,
+  type DesktopSeatHook,
+} from "./desktop";
+export {
+  PlaceholderManager,
+  PLACEHOLDER_TARGETS,
+  applyCloudInstallationId,
+  buildPlaceholderTokenPayload,
+  inspectPersonalGoogleAuth,
+  inspectPlaceholderFile,
+  restorePersonalOrClearPlaceholder,
+  writePlaceholderTokens,
+  type HeadlessEnsureOptions,
+  type PlaceholderFileHealth,
+  type PlaceholderManagerOptions,
+} from "./placeholder-manager";
+export {
   PLACEHOLDER_ACCESS_PREFIX,
   PLACEHOLDER_REFRESH_TOKEN,
   UntracedSeatPlaceholderError,
-  applyCloudInstallationId,
+  atomicWriteFile,
   extractPlaceholderAccessToken,
-  inspectPersonalGoogleAuth,
   isPlaceholderOwnedByStateDir,
   isPlaceholderTokenContent,
-  prepareDesktopAppStorage,
   readLivePlaceholderTokens,
-  resolveDesktopAppStoragePath,
-  restorePersonalOrClearPlaceholder,
   sha256Hex,
-  writePlaceholderTokens,
   type GeminiSessionManifest,
   type ManagedFileEntry,
   type ManagedFileKey,
@@ -115,7 +139,16 @@ export {
   type PlaceholderWriteResult,
   type RestoreOptions,
   type RestoreResult,
-} from "./tokens";
+} from "./storage";
+export {
+  homeSeatStateDir,
+  migrateLegacyBackupDir,
+  migrateLegacyGeminiStateFiles,
+  migrateLegacySeatState,
+  personalBackupDir,
+  seatStateFilePath,
+  type SeatStateDocument,
+} from "./state-store";
 export {
   canonicalizeSeatPath,
   computeSeatOwnerHash,
@@ -197,6 +230,40 @@ export {
   type AttachedSharedBridgeHandle,
 } from "./shared-bridge";
 export {
+  SEAT_PURCHASE_URL,
+  applyAgySeatModeSync,
+  buildAgyOptionRows,
+  collectAgyDirectUnsetKeys,
+  formatAgySeatSummary,
+  getSavedAgySeatMode,
+  maybeSyncAgySeatShim,
+  nextAgySeatMode,
+  normalizeAgySeatMode,
+  openExternalUrl,
+  persistAgySeatMode,
+  resolveEffectiveAgySeatAllowed,
+  resolveMySeatSummary,
+  useAgySeatMode,
+  useSeatWhitelistAccess,
+  useSeatWhitelistAccessState,
+  type AgySeatAccessOptions,
+  type AgySeatMode,
+  type AgySeatModeState,
+} from "./mode";
+export {
+  inspectAgySeatShim,
+  installAgySeatShim,
+  resolveRealAgyBinary,
+  restoreAgySeatShim,
+  syncAgySeatShimForMode,
+  type AgyShimInspection,
+  type AgyShimMetadata,
+  type AgyShimOptions,
+  type AgyShimResult,
+  type AgyShimStatusKind,
+} from "./shim";
+export {
+  outputError,
   shouldPauseOnSeatError,
   waitForSeatErrorAck,
   type SeatErrorPauseOptions,

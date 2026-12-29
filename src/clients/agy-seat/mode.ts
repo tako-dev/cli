@@ -1,15 +1,9 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CONFIG_PATH } from "../../config";
+import { getLocale } from "../../i18n";
 import type { OptionRow } from "../../ui/shared/types";
-import {
-  getCarpoolHall,
-  resolveSeatCredentials,
-  type MySeatSummary,
-  type PoolSummary,
-} from "./gateway-client";
 import {
   checkSeatAccess,
   readCachedSeatAccess,
@@ -19,11 +13,19 @@ import {
   type SeatAccessStatus,
   type SeatWhitelistState,
 } from "./access";
-import { getLocale } from "../../i18n";
-import { syncAgySeatShimForMode, type AgyShimResult } from "./shim";
+import { SEAT_PURCHASE_URL } from "./constants";
+import { atomicWriteFile } from "./fs-util";
+import {
+  getCarpoolHall,
+  resolveSeatCredentials,
+  type MySeatSummary,
+  type PoolSummary,
+} from "./gateway-client";
+import { openExternalUrlCommand } from "./platform";
 import { inspectLocalSeatHealth } from "./shared-bridge-state";
+import { syncAgySeatShimForMode, type AgyShimResult } from "./shim";
 
-export const SEAT_PURCHASE_URL = "https://tako.shiroha.tech/seats";
+export { SEAT_PURCHASE_URL };
 
 export type AgySeatMode = "proxy" | "cloud" | "local";
 
@@ -128,8 +130,7 @@ export function persistAgySeatMode(mode: AgySeatMode, configPath: string = CONFI
         existing = parsed as Record<string, unknown>;
       }
     }
-    mkdirSync(dirname(configPath), { recursive: true });
-    writeFileSync(configPath, JSON.stringify({ ...existing, agySeatMode: mode }, null, 2), "utf8");
+    atomicWriteFile(configPath, JSON.stringify({ ...existing, agySeatMode: mode }, null, 2), 0o600);
   } catch {
     // ignore read-only config errors in sandboxed tests
   }
@@ -137,19 +138,8 @@ export function persistAgySeatMode(mode: AgySeatMode, configPath: string = CONFI
 
 export function openExternalUrl(url: string): boolean {
   try {
-    const plat = process.platform;
-    let cmd = "xdg-open";
-    let args = [url];
-    if (plat === "darwin") {
-      cmd = "open";
-    } else if (plat === "win32") {
-      cmd = "cmd";
-      args = ["/c", "start", "", url];
-    }
-    const child = spawn(cmd, args, {
-      detached: true,
-      stdio: "ignore",
-    });
+    const { cmd, args } = openExternalUrlCommand(url);
+    const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
     child.unref();
     return true;
   } catch {
@@ -195,16 +185,12 @@ export function formatAgySeatSummary(
   if (state.loaded && state.totalSeats <= 0) {
     return {
       badge: zh ? "☁ 云端坐席（未开通）" : "☁ Cloud Seat (No Plan)",
-      detail: zh
-        ? `按 o 网页购买 ${SEAT_PURCHASE_URL}`
-        : `Press o to buy at ${SEAT_PURCHASE_URL}`,
+      detail: zh ? `按 o 网页购买 ${SEAT_PURCHASE_URL}` : `Press o to buy at ${SEAT_PURCHASE_URL}`,
       needsPurchase: true,
     };
   }
   const parts: string[] = [];
-  if (state.totalSeats > 0) {
-    parts.push(zh ? `${state.totalSeats}席` : `${state.totalSeats} seats`);
-  }
+  if (state.totalSeats > 0) parts.push(zh ? `${state.totalSeats}席` : `${state.totalSeats} seats`);
   if (state.quotaKnown) {
     const w5 = Math.round(state.window5hPct);
     const w7 = Math.round(state.window7dPct);
@@ -219,20 +205,20 @@ export function formatAgySeatSummary(
   }
   return {
     badge: zh ? "☁ 云端坐席（自动高额度）" : "☁ Cloud Seat (Auto Best)",
-    detail:
-      parts.length > 0
-        ? parts.join(" · ")
-        : zh
-          ? "自动分配高额度节点"
-          : "auto highest-quota node",
+    detail: parts.length > 0 ? parts.join(" · ") : zh ? "自动分配高额度节点" : "auto highest-quota node",
     needsPurchase: false,
   };
 }
 
-export function maybeSyncAgySeatShim(mode: AgySeatMode): AgyShimResult | null {
-  if (process.env.TAKO_DISABLE_AGY_SHIM === "1" || process.env.NODE_ENV === "test") {
-    return null;
-  }
+/**
+ * Explicit opt-in shim sync helper for interactive UI action handlers.
+ * Never checks `NODE_ENV`; controlled strictly by explicit caller invocation and `TAKO_DISABLE_AGY_SHIM`.
+ */
+export function maybeSyncAgySeatShim(
+  mode: AgySeatMode,
+  env: Record<string, string | undefined> = process.env,
+): AgyShimResult | null {
+  if (env.TAKO_DISABLE_AGY_SHIM === "1") return null;
   try {
     return syncAgySeatShimForMode(mode);
   } catch {
@@ -256,6 +242,8 @@ export interface AgySeatAccessOptions {
   accessNotice?: string | null;
   cachedAllowed?: boolean;
   cachedDenied?: boolean;
+  /** Optional explicit shim synchronizer injected by UI shell (zero implicit filesystem writes inside React hooks). */
+  syncShim?: (mode: AgySeatMode) => AgyShimResult | null;
 }
 
 export function applyAgySeatModeSync(opts: {
@@ -276,7 +264,6 @@ export function applyAgySeatModeSync(opts: {
     opts.cachedDenied ?? false,
   );
   const safe = normalizeAgySeatMode(opts.nextMode, effectiveAllowed);
-  // Never downgrade a persisted cloud mode to proxy or uninstall the shim while access check is still loading or errored.
   if (
     opts.currentSavedMode === "cloud" &&
     safe === "proxy" &&
@@ -287,8 +274,7 @@ export function applyAgySeatModeSync(opts: {
     return { mode: "cloud", persisted: false, shimResult: null };
   }
   persistAgySeatMode(safe, opts.configPath ?? CONFIG_PATH);
-  const shimFn = opts.syncShim ?? maybeSyncAgySeatShim;
-  return { mode: safe, persisted: true, shimResult: shimFn(safe) };
+  return { mode: safe, persisted: true, shimResult: opts.syncShim ? opts.syncShim(safe) : null };
 }
 
 export function useSeatWhitelistAccessState(): SeatWhitelistState {
@@ -323,9 +309,7 @@ export function useSeatWhitelistAccessState(): SeatWhitelistState {
     } catch {
       // keep initial safe state
     }
-    return () => {
-      cancelled = true;
-    };
+    return () => { cancelled = true; };
   }, [zh]);
 
   return state;
@@ -351,6 +335,7 @@ export function useAgySeatMode(
   const accessStatus = accessOpts?.accessStatus ?? "allowed";
   const cachedAllowed = accessOpts?.cachedAllowed ?? false;
   const cachedDenied = accessOpts?.cachedDenied ?? false;
+  const syncShim = accessOpts?.syncShim;
   const seatAllowed = resolveEffectiveAgySeatAllowed(rawMode, rawSeatAllowed, accessStatus, cachedAllowed, cachedDenied);
   const mode = normalizeAgySeatMode(rawMode, seatAllowed);
 
@@ -379,26 +364,21 @@ export function useAgySeatMode(
           setPoolSummary(hall.pool_summary?.gemini ?? null);
           setLoaded(true);
         })
-        .catch(() => {
-          // Keep loaded=false on network error so cloud mode does not falsely report 0 seats / unpaid.
-        });
-    } catch {
-      // Keep loaded=false on unexpected local/network error.
-    }
-    return () => {
-      cancelled = true;
-    };
+        .catch(() => {});
+    } catch {}
+    return () => { cancelled = true; };
   }, [isAgy, seatAllowed, mode]);
 
-  const setMode = useCallback(
-    (next: AgySeatMode) => {
+  const applyAndStore = useCallback(
+    (nextMode: AgySeatMode): AgySeatMode => {
       const applied = applyAgySeatModeSync({
-        nextMode: next,
+        nextMode,
         currentSavedMode: rawModeRef.current,
         seatAllowed,
         accessStatus,
         cachedAllowed,
         cachedDenied,
+        syncShim,
       });
       rawModeRef.current = applied.mode;
       setRawMode(applied.mode);
@@ -408,31 +388,17 @@ export function useAgySeatMode(
       } else {
         setNotice(null);
       }
+      return applied.mode;
     },
-    [seatAllowed, accessStatus, cachedAllowed, cachedDenied],
+    [seatAllowed, accessStatus, cachedAllowed, cachedDenied, syncShim],
   );
 
+  const setMode = useCallback((next: AgySeatMode) => { void applyAndStore(next); }, [applyAndStore]);
   const toggleMode = useCallback((): AgySeatMode => {
     const cur = normalizeAgySeatMode(rawModeRef.current, seatAllowed);
     const nextMode = nextAgySeatMode(cur, seatAllowed);
-    const applied = applyAgySeatModeSync({
-      nextMode,
-      currentSavedMode: rawModeRef.current,
-      seatAllowed,
-      accessStatus,
-      cachedAllowed,
-      cachedDenied,
-    });
-    rawModeRef.current = applied.mode;
-    setRawMode(applied.mode);
-    const shimRes = applied.shimResult;
-    if (shimRes && (shimRes.status === "overwritten_externally" || shimRes.status === "missing_backup" || shimRes.status === "error")) {
-      setNotice(shimRes.message);
-    } else {
-      setNotice(null);
-    }
-    return applied.mode;
-  }, [seatAllowed, accessStatus, cachedAllowed, cachedDenied]);
+    return applyAndStore(nextMode);
+  }, [seatAllowed, applyAndStore]);
 
   const openPurchasePage = useCallback(() => {
     openExternalUrl(SEAT_PURCHASE_URL);

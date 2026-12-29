@@ -1,27 +1,36 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { compareVersions } from "../../updater-verify";
+import { atomicWriteFile, safeUnlink, sha256Hex } from "./fs-util";
 import type { ResolvedSeatCredentials } from "./gateway-client";
-import {
-  describeReceiptSource,
-  homeSharedBridgeRecordPath,
-  isSameSeatOwner,
-} from "./ownership";
-import { isPidAlive, readSeatLockInfo, readSeatReceiptState } from "./session";
+import { inspectLocalSeatHealth, type LocalSeatHealth, type LocalSeatHealthStatus } from "./local-health";
+import { isPidAlive } from "./session";
 import {
   requestSharedBridgeControl,
   seatCoordLockPath,
   withSeatCoordLock,
 } from "./shared-bridge-protocol";
 import {
-  atomicWriteFile,
-  isPlaceholderOwnedByStateDir,
-  readLivePlaceholderTokens,
-  safeUnlink,
-  sha256Hex,
-} from "./storage";
+  homeSharedBridgeRecordPath,
+  isValidSharedBridgeRecord,
+  legacyGeminiBridgePath,
+  legacyLocalBridgePath,
+  migrateLegacySeatState,
+  mutateSeatStateFile,
+  readSeatStateFile,
+} from "./state-store";
+import { readLivePlaceholderTokens } from "./storage";
+import { BRIDGE_HEALTH_PROBE_TIMEOUT_MS } from "./timeouts";
 
-export { homeSharedBridgeRecordPath, requestSharedBridgeControl, seatCoordLockPath, withSeatCoordLock };
+export {
+  homeSharedBridgeRecordPath,
+  inspectLocalSeatHealth,
+  requestSharedBridgeControl,
+  seatCoordLockPath,
+  withSeatCoordLock,
+  type LocalSeatHealth,
+  type LocalSeatHealthStatus,
+};
 
 export interface SharedBridgeRecord {
   version: 1;
@@ -115,28 +124,18 @@ export interface SharedBridgeInspection {
 }
 
 export function sharedBridgeRecordPath(stateDir: string): string {
-  return join(stateDir, "shared-bridge.json");
+  return join(stateDir, "state.json");
 }
 
-function readSharedBridgeRecordAtPath(path: string): SharedBridgeRecord | null {
+function readBridgeRecordFromFile(path: string): SharedBridgeRecord | null {
   if (!existsSync(path)) return null;
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as SharedBridgeRecord;
-    if (
-      parsed &&
-      parsed.version === 1 &&
-      typeof parsed.instance_id === "string" &&
-      parsed.instance_id.length > 0 &&
-      typeof parsed.pid === "number" &&
-      parsed.pid > 0 &&
-      typeof parsed.control_port === "number" &&
-      parsed.control_port > 0 &&
-      typeof parsed.bridge_secret === "string" &&
-      parsed.bridge_secret.length > 0 &&
-      typeof parsed.proxy_url === "string" &&
-      parsed.proxy_url.startsWith("http://127.0.0.1:")
-    ) {
-      return parsed;
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (parsed.version === 2 && isValidSharedBridgeRecord(parsed.shared_bridge)) {
+        return parsed.shared_bridge;
+      }
+      if (isValidSharedBridgeRecord(parsed)) return parsed;
     }
   } catch {
     // ignore corrupt record
@@ -145,17 +144,22 @@ function readSharedBridgeRecordAtPath(path: string): SharedBridgeRecord | null {
 }
 
 export function readSharedBridgeRecord(stateDir: string): SharedBridgeRecord | null {
-  return readSharedBridgeRecordAtPath(sharedBridgeRecordPath(stateDir));
+  return (
+    readBridgeRecordFromFile(sharedBridgeRecordPath(stateDir)) ??
+    readBridgeRecordFromFile(legacyLocalBridgePath(stateDir))
+  );
 }
 
 export function readHomeSharedBridgeRecord(homeDir: string): SharedBridgeRecord | null {
-  return readSharedBridgeRecordAtPath(homeSharedBridgeRecordPath(homeDir));
+  const st = readSeatStateFile(homeDir);
+  return st.status === "valid" ? (st.doc?.shared_bridge ?? null) : null;
 }
 
 export function collectSharedBridgeCandidates(
   homeDir: string | undefined,
   stateDir: string,
 ): SharedBridgeCandidate[] {
+  if (homeDir) migrateLegacySeatState(homeDir, stateDir);
   const out: SharedBridgeCandidate[] = [];
   const pushUnique = (record: SharedBridgeRecord | null, source: "home" | "local") => {
     if (!record) return;
@@ -188,35 +192,83 @@ export function cleanupSharedBridgeCandidate(
 }
 
 export function writeSharedBridgeRecord(stateDir: string, rec: SharedBridgeRecord): void {
-  atomicWriteFile(sharedBridgeRecordPath(stateDir), JSON.stringify(rec, null, 2) + "\n", 0o600);
-}
-
-export function persistSharedBridgeRecord(homeDir: string, stateDir: string, rec: SharedBridgeRecord): void {
-  writeSharedBridgeRecord(stateDir, rec);
-  atomicWriteFile(homeSharedBridgeRecordPath(homeDir), JSON.stringify(rec, null, 2) + "\n", 0o600);
-}
-
-function clearSharedBridgeRecordAtPath(path: string, expectedInstanceId?: string): void {
-  if (expectedInstanceId) {
-    const cur = readSharedBridgeRecordAtPath(path);
-    if (cur && cur.instance_id !== expectedInstanceId) {
-      return;
+  const stateFile = sharedBridgeRecordPath(stateDir);
+  let base: Record<string, unknown> = { version: 2 };
+  if (existsSync(stateFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(stateFile, "utf8")) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.version === 2) {
+        base = { ...parsed };
+      }
+    } catch {
+      // overwrite corrupt local state
     }
   }
+  base.version = 2;
+  base.shared_bridge = rec;
+  base.updated_at = new Date().toISOString();
+  atomicWriteFile(stateFile, JSON.stringify(base, null, 2) + "\n", 0o600);
+  try { safeUnlink(legacyLocalBridgePath(stateDir)); } catch { /* ignore */ }
+}
+
+/**
+ * Single atomic write into `~/.tako/agy-seat/state.json` — eliminates the legacy
+ * non-atomic dual-write split-brain between `<stateDir>/shared-bridge.json` and
+ * `~/.gemini/.tako-seat-gemini-bridge.json`.
+ */
+export function persistSharedBridgeRecord(homeDir: string, stateDir: string, rec: SharedBridgeRecord): void {
+  mutateSeatStateFile(homeDir, (doc) => ({ ...doc, shared_bridge: rec }));
+  // Remove any stale legacy duplicate files once committed to the single authoritative state.json.
+  try { safeUnlink(legacyGeminiBridgePath(homeDir)); } catch { /* ignore */ }
+  try { safeUnlink(legacyLocalBridgePath(stateDir)); } catch { /* ignore */ }
+}
+
+function clearBridgeInStateFile(path: string, expectedInstanceId?: string): void {
+  if (!existsSync(path)) return;
   try {
+    const raw = readFileSync(path, "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && parsed.version === 2) {
+      const cur = isValidSharedBridgeRecord(parsed.shared_bridge) ? parsed.shared_bridge : null;
+      if (expectedInstanceId && cur && cur.instance_id !== expectedInstanceId) return;
+      if (!parsed.receipt) {
+        safeUnlink(path);
+      } else {
+        const next = { ...parsed };
+        delete next.shared_bridge;
+        next.updated_at = new Date().toISOString();
+        atomicWriteFile(path, JSON.stringify(next, null, 2) + "\n", 0o600);
+      }
+      return;
+    }
+    if (expectedInstanceId && isValidSharedBridgeRecord(parsed) && parsed.instance_id !== expectedInstanceId) {
+      return;
+    }
     safeUnlink(path);
   } catch {
-    // ignore cleanup race
+    try { safeUnlink(path); } catch { /* ignore */ }
   }
 }
 
 export function clearSharedBridgeRecord(stateDir: string, expectedInstanceId?: string): void {
-  clearSharedBridgeRecordAtPath(sharedBridgeRecordPath(stateDir), expectedInstanceId);
+  clearBridgeInStateFile(sharedBridgeRecordPath(stateDir), expectedInstanceId);
+  clearBridgeInStateFile(legacyLocalBridgePath(stateDir), expectedInstanceId);
 }
 
 export function removeSharedBridgeRecord(homeDir: string, stateDir: string, expectedInstanceId?: string): void {
-  clearSharedBridgeRecord(stateDir, expectedInstanceId);
-  clearSharedBridgeRecordAtPath(homeSharedBridgeRecordPath(homeDir), expectedInstanceId);
+  mutateSeatStateFile(homeDir, (doc) => {
+    if (expectedInstanceId && doc.shared_bridge && doc.shared_bridge.instance_id !== expectedInstanceId) {
+      return doc;
+    }
+    const next = { ...doc };
+    delete next.shared_bridge;
+    return next;
+  });
+  clearBridgeInStateFile(legacyGeminiBridgePath(homeDir), expectedInstanceId);
+  if (sharedBridgeRecordPath(stateDir) !== homeSharedBridgeRecordPath(homeDir)) {
+    clearBridgeInStateFile(sharedBridgeRecordPath(stateDir), expectedInstanceId);
+  }
+  clearBridgeInStateFile(legacyLocalBridgePath(stateDir), expectedInstanceId);
 }
 
 interface SharedBridgeProbeOutcome {
@@ -237,11 +289,6 @@ export function currentBridgeCliVersion(
   return v;
 }
 
-/**
- * Returns true when an existing healthy bridge lacks `cli_version` or runs an
- * older semantic version than the current CLI binary.
- * Returns false when `currentVersion` is unset / "dev" so local dev/tests are unaffected.
- */
 export function isSharedBridgeVersionOutdated(
   bridgeVersion: string | undefined,
   currentVersion: string | undefined,
@@ -256,12 +303,8 @@ export function isSharedBridgeVersionOutdated(
 export function classifySharedBridgeHealth(
   health: SharedBridgeHealth,
 ): { healthy: boolean; reason?: SharedBridgeInvalidationReason } {
-  if (health.reauth_required === true) {
-    return { healthy: false, reason: "reauth_required" };
-  }
-  if (health.lease_valid === false) {
-    return { healthy: false, reason: "lease_invalid" };
-  }
+  if (health.reauth_required === true) return { healthy: false, reason: "reauth_required" };
+  if (health.lease_valid === false) return { healthy: false, reason: "lease_invalid" };
   if (health.shutting_down === true || health.ok !== true || health.ready !== true) {
     return { healthy: false, reason: "shutting_down" };
   }
@@ -278,13 +321,11 @@ export async function probeSharedBridgeHealthDetailed(
       secret: rec.bridge_secret,
       method: "GET",
       path: "/health",
-      timeoutMs: 1_500,
+      timeoutMs: BRIDGE_HEALTH_PROBE_TIMEOUT_MS,
     });
     if (resp.status === 200 && resp.data && resp.data.instance_id === rec.instance_id) {
       const check = classifySharedBridgeHealth(resp.data);
-      if (check.healthy) {
-        return { state: "healthy", health: resp.data };
-      }
+      if (check.healthy) return { state: "healthy", health: resp.data };
       return { state: "invalidated", health: resp.data, invalidationReason: check.reason ?? "shutting_down" };
     }
   } catch {
@@ -308,6 +349,7 @@ export async function inspectSharedBridge(
     reason: SharedBridgeInvalidationReason;
   } | null = null;
   const staleRecords: SharedBridgeRecord[] = [];
+
   for (const cand of candidates) {
     const probe = await probeSharedBridgeHealthDetailed(cand.record);
     if (probe.state === "healthy" && probe.health) {
@@ -337,20 +379,10 @@ export async function inspectSharedBridge(
         }
       }
       if (invalidatedCand.health.gateway !== expectedGateway) {
-        return {
-          status: "mismatch",
-          record: invalidatedCand.record,
-          health: invalidatedCand.health,
-          mismatchReason: "gateway",
-        };
+        return { status: "mismatch", record: invalidatedCand.record, health: invalidatedCand.health, mismatchReason: "gateway" };
       }
       if (!expectedIdentity || invalidatedCand.health.identity !== expectedIdentity) {
-        return {
-          status: "mismatch",
-          record: invalidatedCand.record,
-          health: invalidatedCand.health,
-          mismatchReason: "identity",
-        };
+        return { status: "mismatch", record: invalidatedCand.record, health: invalidatedCand.health, mismatchReason: "identity" };
       }
       return {
         status: "invalidated",
@@ -384,159 +416,22 @@ export async function inspectSharedBridge(
   return { status: "healthy", record: matchedRec, health };
 }
 
-export type LocalSeatHealthStatus =
-  | "ok"
-  | "shared_reusable"
-  | "stale_cleanable"
-  | "corrupt_receipt"
-  | "foreign_conflict"
-  | "pending_other_account"
-  | "gateway_mismatch";
-
-export interface LocalSeatHealth {
-  status: LocalSeatHealthStatus;
-  hasLivePlaceholder: boolean;
-  hasReceipt: boolean;
-  activeLockPid?: number;
-  receiptStateDir?: string;
-  receiptOwnerPrefix?: string;
-  message?: string;
-  recoveryCommand?: string;
-}
-
-/**
- * Non-throwing local seat health diagnostic used by bare `tako` launcher and `SeatMenuView`
- * so corrupted/foreign receipts never crash the interactive menu.
- */
-export function inspectLocalSeatHealth(opts: {
-  homeDir: string;
-  stateDir: string;
-  gatewayUrl: string;
-  takoToken: string;
-}): LocalSeatHealth {
-  try {
-    const live = readLivePlaceholderTokens(opts.homeDir);
-    const hasLivePlaceholder = live.hashes.length > 0;
-    const lockInfo = readSeatLockInfo(opts.homeDir);
-    const activeLockPid =
-      lockInfo && lockInfo.alive && lockInfo.pid !== process.pid ? lockInfo.pid : undefined;
-    const receiptState = readSeatReceiptState(opts.homeDir);
-
-    if (receiptState.status === "corrupt") {
-      if (!activeLockPid && !hasLivePlaceholder) {
-        return { status: "stale_cleanable", hasLivePlaceholder: false, hasReceipt: true };
-      }
-      const cmd = hasLivePlaceholder
-        ? "tako agy seat restore-personal --forget-lease --claim-untraced"
-        : "tako agy seat restore-personal --forget-lease";
-      return {
-        status: "corrupt_receipt",
-        hasLivePlaceholder,
-        hasReceipt: true,
-        activeLockPid,
-        message: `检测到损坏的本地坐席回执，可执行 \`${cmd}\` 修复。`,
-        recoveryCommand: cmd,
-      };
-    }
-
-    const receipt = receiptState.receipt;
-    if (!receipt) {
-      if (live.hasMismatch || (hasLivePlaceholder && !isPlaceholderOwnedByStateDir(opts.homeDir, opts.stateDir))) {
-        const cmd = "tako agy seat restore-personal --claim-untraced";
-        return {
-          status: "foreign_conflict",
-          hasLivePlaceholder: true,
-          hasReceipt: false,
-          activeLockPid,
-          message: `检测到未归属的本地坐席占位凭证，可执行 \`${cmd}\` 清理。`,
-          recoveryCommand: cmd,
-        };
-      }
-      return { status: "ok", hasLivePlaceholder, hasReceipt: false, activeLockPid };
-    }
-
-    const gatewayHash = sha256Hex(opts.gatewayUrl.replace(/\/+$/, ""));
-    const identityHash = opts.takoToken ? sha256Hex(opts.takoToken) : "";
-    const sameOwner = isSameSeatOwner(receipt.owner, opts.stateDir, opts.homeDir);
-    const sameGateway = receipt.gateway === gatewayHash;
-    const sameIdentity = Boolean(receipt.identity && identityHash && receipt.identity === identityHash);
-    const base = {
-      hasLivePlaceholder,
-      hasReceipt: true,
-      activeLockPid,
-      receiptStateDir: receipt.state_dir,
-      receiptOwnerPrefix: receipt.owner.slice(0, 12),
-    };
-
-    if (sameIdentity && sameGateway) {
-      const bridgeRec = findLiveSharedBridgeRecord(opts.homeDir, opts.stateDir);
-      return { ...base, status: bridgeRec && activeLockPid ? "shared_reusable" : "ok" };
-    }
-    if (!sameOwner && !activeLockPid && !hasLivePlaceholder) {
-      return { ...base, status: "stale_cleanable" };
-    }
-    if (sameOwner && !sameGateway) {
-      const cmd = "tako agy seat restore-personal --forget-lease";
-      return {
-        ...base,
-        status: "gateway_mismatch",
-        message: `本地坐席回执与当前网关不一致，可执行 \`${cmd}\` 清理或切回原网关。`,
-        recoveryCommand: cmd,
-      };
-    }
-    if (sameOwner && receipt.identity && !sameIdentity) {
-      const cmd = "tako agy seat restore-personal --forget-lease";
-      return {
-        ...base,
-        status: "pending_other_account",
-        message: `本地存在另一 Tako 账号的未归还坐席回执，可执行 \`${cmd}\` 清理恢复。`,
-        recoveryCommand: cmd,
-      };
-    }
-
-    const cmd = hasLivePlaceholder
-      ? "tako agy seat restore-personal --forget-lease --claim-untraced"
-      : "tako agy seat restore-personal --forget-lease";
-    return {
-      ...base,
-      status: "foreign_conflict",
-      message: activeLockPid
-        ? `另一坐席进程正在运行（PID ${activeLockPid}），关闭原窗口后即可继续。`
-        : `本地存在另一坐席配置残留回执（${describeReceiptSource(receipt)}），可执行 \`${cmd}\` 自救。`,
-      recoveryCommand: activeLockPid ? undefined : cmd,
-    };
-  } catch {
-    return { status: "ok", hasLivePlaceholder: false, hasReceipt: false };
-  }
-}
-
 export function resolveSeatDaemonCommand(
   env: Record<string, string | undefined> = process.env,
   argv: string[] = process.argv,
   execPath: string = process.execPath,
 ): string[] {
   const explicitEntry = env.TAKO_SEAT_DAEMON_ENTRY?.trim();
-  if (explicitEntry) {
-    return [execPath, explicitEntry, "agy", "seat", "_bridge-daemon"];
-  }
+  if (explicitEntry) return [execPath, explicitEntry, "agy", "seat", "_bridge-daemon"];
 
   const argv1 = argv[1]?.trim();
   if (argv1 && existsSync(argv1) && !/\.test\.[cm]?[jt]sx?$/i.test(argv1)) {
     return [execPath, argv1, "agy", "seat", "_bridge-daemon"];
   }
 
-  // Fallback for direct module imports (e.g. unit tests) or bundled dist chunks.
   const dir = import.meta.dir;
-  const candidates = [
-    resolve(dir, "../../index.ts"),
-    resolve(dir, "../index.js"),
-    resolve(dir, "index.js"),
-  ];
-  for (const cand of candidates) {
-    if (existsSync(cand)) {
-      return [execPath, cand, "agy", "seat", "_bridge-daemon"];
-    }
+  for (const cand of [resolve(dir, "../../index.ts"), resolve(dir, "../index.js"), resolve(dir, "index.js")]) {
+    if (existsSync(cand)) return [execPath, cand, "agy", "seat", "_bridge-daemon"];
   }
-
   return [execPath, "agy", "seat", "_bridge-daemon"];
 }

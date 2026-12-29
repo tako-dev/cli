@@ -1,17 +1,17 @@
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { hostname, release } from "node:os";
+import { hostname } from "node:os";
+import { sha256Hex } from "./fs-util";
+import {
+  currentPlatform,
+  detectOsVersionLabel,
+  normalizeClientOs,
+  normalizeHardwareArch,
+  readOsHardwareUuid,
+} from "./platform";
 
 export interface HardwareDeviceIdentity {
   device_hardware_id: string;
   device_name: string;
   device_os_version: string;
-}
-
-export function buildDeviceFingerprint(homeDir: string): string {
-  const raw = `${hostname()}|${process.platform}|${process.arch}|${homeDir}`;
-  return `tako-cli-${createHash("sha256").update(raw).digest("hex").slice(0, 16)}`;
 }
 
 /**
@@ -24,98 +24,46 @@ export function formatCanonicalHardwareId(
   host: string,
   arch: string,
 ): string {
-  const rawOs = platform.trim().toLowerCase();
-  const normOs = rawOs === "win32" ? "windows" : rawOs;
+  const normOs = normalizeClientOs(platform.trim().toLowerCase() as NodeJS.Platform);
   const rawHw = rawHardwareUuid.trim().toLowerCase();
   const input = rawHw
     ? `tako-hw-v1|${normOs}|${rawHw}`
     : `tako-hw-v1|${normOs}|fallback|${normalizeHardwareHost(host)}|${normalizeHardwareArch(arch)}`;
-  return `hw-${createHash("sha256").update(input).digest("hex").slice(0, 32)}`;
-}
-
-function readOsHardwareUuid(): string {
-  try {
-    if (process.platform === "darwin") {
-      const out = execFileSync("ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
-        encoding: "utf8",
-        timeout: 2000,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      const m = out.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/);
-      return m?.[1]?.trim() ?? "";
-    }
-    if (process.platform === "linux") {
-      for (const p of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
-        if (existsSync(p)) {
-          const v = readFileSync(p, "utf8").trim();
-          if (v) return v;
-        }
-      }
-      return "";
-    }
-    if (process.platform === "win32") {
-      const out = execFileSync(
-        "reg",
-        ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"],
-        { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] },
-      );
-      const m = out.match(/MachineGuid\s+REG_SZ\s+([^\r\n]+)/i);
-      return m?.[1]?.trim() ?? "";
-    }
-  } catch {
-    // Fallback to normalized host+platform+arch
-  }
-  return "";
-}
-
-function detectOsVersionLabel(): string {
-  const arch = process.arch === "x64" ? "amd64" : process.arch;
-  if (process.platform === "darwin") {
-    try {
-      const ver = execFileSync("sw_vers", ["-productVersion"], {
-        encoding: "utf8",
-        timeout: 1500,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-      if (ver) return `macOS ${ver} (${arch})`;
-    } catch {
-      // ignore
-    }
-    return `macOS (${arch})`;
-  }
-  if (process.platform === "win32") return `Windows ${release()} (${arch})`;
-  if (process.platform === "linux") return `Linux (${arch})`;
-  return `${process.platform} (${arch})`;
+  return `hw-${sha256Hex(input).slice(0, 32)}`;
 }
 
 let cachedHardwareIdentity: HardwareDeviceIdentity | null = null;
 
 export function resolveHardwareDeviceIdentity(): HardwareDeviceIdentity {
   if (cachedHardwareIdentity) return cachedHardwareIdentity;
+  const plat = currentPlatform();
   const host = hostname().trim().replace(/\.local$/i, "").slice(0, 64);
-  const rawUuid = readOsHardwareUuid();
+  const rawUuid = readOsHardwareUuid(plat);
   cachedHardwareIdentity = {
-    device_hardware_id: formatCanonicalHardwareId(process.platform, rawUuid, host, process.arch),
-    device_name: host || `${process.platform}-device`,
-    device_os_version: detectOsVersionLabel(),
+    device_hardware_id: formatCanonicalHardwareId(plat, rawUuid, host, process.arch),
+    device_name: host || `${plat}-device`,
+    device_os_version: detectOsVersionLabel(plat, process.arch),
   };
   return cachedHardwareIdentity;
 }
 
-function normalizeHardwareHost(host: string): string {
-  return host.trim().toLowerCase().replace(/\.local$/, "");
+/**
+ * Preserves legacy `device_fingerprint` formulas alongside canonical `device_hardware_id` (`hw-<32hex>`)
+ * so gateways can seamlessly migrate existing `<0.3.101` CLI bindings (`tako-cli-<16hex>`) in-place
+ * and keep `.26` resident daemons (`--profile`) on zero-drift 32-hex fingerprints.
+ */
+export function buildDeviceFingerprint(
+  homeDir: string,
+  opts?: { profile?: string },
+): string {
+  const profile = opts?.profile?.trim();
+  if (profile) {
+    return sha256Hex(`tako-seat-daemon:${hostname()}:${profile}`).slice(0, 32);
+  }
+  const raw = `${hostname()}|${currentPlatform()}|${process.arch}|${homeDir}`;
+  return `tako-cli-${sha256Hex(raw).slice(0, 16)}`;
 }
 
-function normalizeHardwareArch(arch: string): string {
-  switch (arch.trim().toLowerCase()) {
-    case "x64":
-    case "x86_64":
-    case "amd64":
-      return "amd64";
-    case "aarch64":
-    case "arm64":
-      return "arm64";
-    default:
-      return arch.trim().toLowerCase();
-  }
+function normalizeHardwareHost(host: string): string {
+  return host.trim().toLowerCase().replace(/\.local$/, "");
 }

@@ -4,7 +4,6 @@ import {
   loadOrInitManifest,
   readOptionalText,
   readVerifiedBackup,
-  resolveDesktopAppStoragePath,
   resolveSafeBackupPath,
   safeUnlink,
   sha256Hex,
@@ -12,7 +11,10 @@ import {
   writeManifest,
   type ManagedFileEntry,
   type RestoreResult,
-} from "./storage";
+} from "../storage";
+import { resolveDesktopAppStoragePath } from "../platform";
+
+export { resolveDesktopAppStoragePath };
 
 function isAppStorageStillInSeatState(
   prev: ManagedFileEntry | undefined,
@@ -38,7 +40,7 @@ export function prepareDesktopAppStorage(
   stateDir: string,
   accountEmail: string,
   disableAutoUpdate = true,
-  platform: NodeJS.Platform = process.platform,
+  platform?: NodeJS.Platform,
   env: Record<string, string | undefined> = process.env,
 ): void {
   const storagePath = resolveDesktopAppStoragePath(homeDir, platform, env);
@@ -115,7 +117,7 @@ export function restoreAppStorageEntry(
   homeDir: string,
   stateDir: string,
   appEntry: ManagedFileEntry,
-  platform: NodeJS.Platform,
+  platform: NodeJS.Platform | undefined,
   env: Record<string, string | undefined>,
   backupsToRemove: string[],
   res: RestoreResult,

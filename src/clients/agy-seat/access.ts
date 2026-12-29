@@ -1,11 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DEFAULT_SEAT_ACCOUNT_DISPLAY } from "./constants";
+import { atomicWriteFile, sha256Hex } from "./fs-util";
 import { resolveSeatControlFetch } from "./network";
-import { atomicWriteFile, sha256Hex } from "./storage";
+import { SEAT_ACCESS_RETRY_DELAY_MS, SEAT_ACCESS_TIMEOUT_MS } from "./timeouts";
 
-export const SEAT_ACCESS_TIMEOUT_MS = 12_000;
-export const SEAT_ACCESS_RETRY_DELAY_MS = 500;
-export const DEFAULT_SEAT_ACCOUNT_DISPLAY = "云端高额度节点";
+export { DEFAULT_SEAT_ACCOUNT_DISPLAY, SEAT_ACCESS_RETRY_DELAY_MS, SEAT_ACCESS_TIMEOUT_MS };
 
 export type SeatAccessStatus = "allowed" | "denied" | "network_error";
 

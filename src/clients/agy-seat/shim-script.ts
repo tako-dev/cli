@@ -1,3 +1,5 @@
+import { AGY_SHIM_BYPASS_ENV_VAR, SEAT_ACTIVE_COMPAT_ENV_VARS } from "./constants";
+
 export const AGY_SHIM_MARKER = "# TAKO-AGY-SEAT-SHIM-V1";
 export const AGY_SHIM_WIN_MARKER = "REM TAKO-AGY-SEAT-SHIM-V1";
 
@@ -17,9 +19,8 @@ export const AGY_SHIM_PASSTHROUGH_ARGS = [
 ] as const;
 
 export const AGY_SHIM_BYPASS_ENV_VARS = [
-  "TAKO_AGY_SHIM_BYPASS",
-  "TAKO_AGY_SEAT_ACTIVE",
-  "TAKO_SEAT_ACTIVE",
+  AGY_SHIM_BYPASS_ENV_VAR,
+  ...SEAT_ACTIVE_COMPAT_ENV_VARS,
 ] as const;
 
 const UNSAFE_WIN_CMD_CHARS = /[\r\n\0"%!&|<>^]/;
@@ -39,6 +40,7 @@ export function renderPosixShimScript(realBinaryPath: string, takoCommand = "tak
   const quotedReal = shellSingleQuote(realBinaryPath);
   const quotedTako = shellSingleQuote(takoCommand);
   const passthroughCase = AGY_SHIM_PASSTHROUGH_ARGS.join("|");
+  const bypassCond = AGY_SHIM_BYPASS_ENV_VARS.map((k) => `[ "\${${k}:-}" = "1" ]`).join(" || ");
 
   return [
     "#!/bin/sh",
@@ -56,7 +58,7 @@ export function renderPosixShimScript(realBinaryPath: string, takoCommand = "tak
     "fi",
     "",
     "# Recursion guard: prevent agy -> tako -> agy loops",
-    'if [ "${TAKO_AGY_SHIM_BYPASS:-}" = "1" ] || [ "${TAKO_AGY_SEAT_ACTIVE:-}" = "1" ] || [ "${TAKO_SEAT_ACTIVE:-}" = "1" ]; then',
+    `if ${bypassCond}; then`,
     '  exec "$REAL_BIN" "$@"',
     "fi",
     "",
@@ -83,7 +85,7 @@ export function renderPosixShimScript(realBinaryPath: string, takoCommand = "tak
     "fi",
     "",
     'export AGY_PATH="$REAL_BIN"',
-    "export TAKO_AGY_SHIM_BYPASS=1",
+    `export ${AGY_SHIM_BYPASS_ENV_VAR}=1`,
     'exec "$TAKO_BIN" agy --seat -- "$@"',
     "",
   ].join("\n");
@@ -97,6 +99,8 @@ export function renderWindowsShimCmd(realBinaryPath: string, takoCommand = "tako
     throw new Error("Unsafe characters detected in Windows tako command path");
   }
   const passthroughList = AGY_SHIM_PASSTHROUGH_ARGS.join(" ");
+  const bypassLines = AGY_SHIM_BYPASS_ENV_VARS.map((k) => `if "%${k}%"=="1" goto :passthrough`);
+
   return [
     "@echo off",
     AGY_SHIM_WIN_MARKER,
@@ -104,9 +108,7 @@ export function renderWindowsShimCmd(realBinaryPath: string, takoCommand = "tako
     `set "REAL_BIN=${realBinaryPath}"`,
     `set "TAKO_BIN=${takoCommand}"`,
     'if not exist "%REAL_BIN%" goto :missing_real',
-    'if "%TAKO_AGY_SHIM_BYPASS%"=="1" goto :passthrough',
-    'if "%TAKO_AGY_SEAT_ACTIVE%"=="1" goto :passthrough',
-    'if "%TAKO_SEAT_ACTIVE%"=="1" goto :passthrough',
+    ...bypassLines,
     'if "%1"=="" goto :launch',
     `for %%F in (${passthroughList}) do if /i %1==%%F goto :passthrough`,
     `for %%F in (${passthroughList}) do if /i %1=="%%F" goto :passthrough`,
@@ -118,7 +120,7 @@ export function renderWindowsShimCmd(realBinaryPath: string, takoCommand = "tako
     'set "TAKO_BIN=tako"',
     ":run_tako",
     'set "AGY_PATH=%REAL_BIN%"',
-    'set "TAKO_AGY_SHIM_BYPASS=1"',
+    `set "${AGY_SHIM_BYPASS_ENV_VAR}=1"`,
     '"%TAKO_BIN%" agy --seat -- %*',
     "exit /b %ERRORLEVEL%",
     ":passthrough",

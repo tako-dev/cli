@@ -1,3 +1,8 @@
+import { formatSeatAccountDisplay } from "./access";
+import { executeSeatRelease, executeSeatRestorePersonal, executeSeatSwitch } from "./actions";
+import { outputError, parseSeatArgs, printSeatHelp, waitForSeatErrorAck } from "./cli-args";
+import { SEAT_PURCHASE_URL } from "./constants";
+import { sha256Hex } from "./fs-util";
 import {
   getCarpoolHall,
   getMySeat,
@@ -5,20 +10,15 @@ import {
   resolveSeatCredentials,
   resolveSeatStateDir,
 } from "./gateway-client";
-import { formatSeatAccountDisplay } from "./access";
-import { executeSeatRelease, executeSeatRestorePersonal, executeSeatSwitch } from "./actions";
 import { resolveMySeatSummary } from "./mode";
-import { clearSeatReceipt, readSeatReceipt } from "./session";
-import {
-  inspectPersonalGoogleAuth,
-  sha256Hex,
-  type RestoreResult,
-} from "./tokens";
-import { outputError, parseSeatArgs, printSeatHelp, waitForSeatErrorAck } from "./cli-args";
+import { inspectPersonalGoogleAuth } from "./placeholder-manager";
 import { runResidentSeatDaemon } from "./resident-daemon";
 import { runSeatSession, type RunSeatSessionOptions } from "./runner";
+import { clearSeatReceipt, readSeatReceipt } from "./session";
 import { runSharedBridgeDaemon } from "./shared-bridge";
 import { inspectAgySeatShim, installAgySeatShim, restoreAgySeatShim } from "./shim";
+import { migrateLegacySeatState } from "./state-store";
+import type { RestoreResult } from "./storage";
 
 export { findDesktopAntigravityBinary, formatSeatError, type SeatClientKind } from "./cli-args";
 
@@ -128,6 +128,7 @@ export async function runAgySeatCommand(
 
   if (sub === "inspect-personal") {
     const { homeDir, stateDir } = resolveSeatStateDir();
+    migrateLegacySeatState(homeDir, stateDir);
     const info = inspectPersonalGoogleAuth(homeDir, stateDir);
     if (flags.json) {
       console.log(JSON.stringify(info));
@@ -164,6 +165,7 @@ export async function runAgySeatCommand(
   if (sub === "daemon" || (sub === "bridge" && (flags.daemon || flags.keepAlive))) {
     return runResidentSeatDaemon(flags, creds);
   }
+  migrateLegacySeatState(creds.homeDir, creds.stateDir);
 
   if (sub === "carpool" || sub === "hall") {
     try {
@@ -192,7 +194,7 @@ export async function runAgySeatCommand(
         if (poolGem) {
           console.log(`弹性池定价: ¥${poolGem.unit_price_cny}/席 · 最低 ${poolGem.min_purchase_seats} 席起购 · 单号 30 天限 ${poolGem.max_devices_per_account_30d} 台设备`);
         }
-        console.log("购买或加购坐席请访问 Tako 网页端: https://tako.shiroha.tech/seats");
+        console.log(`购买或加购坐席请访问 Tako 网页端: ${SEAT_PURCHASE_URL}`);
       } else {
         for (const v of vehicles) {
           const mark = v.is_current_lease ? "*" : " ";

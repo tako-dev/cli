@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { ParsedFlags, SeatClientKind } from "./cli-args";
 import type { ResolvedSeatCredentials } from "./gateway-client";
 import { buildSeatDaemonSpawnEnv } from "./network";
+import { supportsSigpipe } from "./platform";
 import { sanitizeDaemonStderr } from "./redact";
 import {
   bridgeSecretMatches,
@@ -18,16 +19,16 @@ import {
   type HandshakePayload,
 } from "./shared-bridge-protocol";
 import { resolveSeatDaemonCommand, type SharedBridgeRecord } from "./shared-bridge-state";
+import { DAEMON_HANDSHAKE_TIMEOUT_MS } from "./timeouts";
 
-export { sanitizeDaemonStderr } from "./redact";
+export { DAEMON_HANDSHAKE_TIMEOUT_MS, sanitizeDaemonStderr };
 
-export const DAEMON_HANDSHAKE_TIMEOUT_MS = 15_000;
 const MAX_STDERR_BYTES = 2 * 1024;
 
 export function installDaemonPipeErrorGuards(): void {
   process.stderr?.on("error", () => {});
   process.stdout?.on("error", () => {});
-  if (process.platform !== "win32") {
+  if (supportsSigpipe()) {
     process.on("SIGPIPE", () => {});
   }
 }
@@ -41,6 +42,7 @@ export async function spawnSharedBridgeDaemon(
 ): Promise<{ bridge: SharedBridgeRecord; activeWindowCount: number }> {
   const handshakeTimeoutMs = opts?.handshakeTimeoutMs ?? DAEMON_HANDSHAKE_TIMEOUT_MS;
   const handshakeToken = randomBytes(24).toString("hex");
+  const daemonSecrets = [creds.token, flags.token ?? "", flags.invite ?? "", handshakeToken].filter(Boolean);
   let settleHandshake!: (payload: HandshakePayload) => void;
   let rejectHandshake!: (err: Error) => void;
   let settled = false;
@@ -130,7 +132,9 @@ export async function spawnSharedBridgeDaemon(
 
   const formatStderrSuffix = (): string => {
     if (stderrChunks.length === 0) return "";
-    const detail = sanitizeDaemonStderr(Buffer.concat(stderrChunks).toString("utf8"));
+    const detail = sanitizeDaemonStderr(Buffer.concat(stderrChunks).toString("utf8"), {
+      secrets: daemonSecrets,
+    });
     return detail ? `（${detail}）` : "";
   };
 
@@ -146,7 +150,6 @@ export async function spawnSharedBridgeDaemon(
     rejectHandshake(new Error(`启动本机坐席共享桥失败: ${err.message}${formatStderrSuffix()}`));
   };
   const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
-    // Allow an in-flight loopback error handshake to arrive first so exact gateway error codes are preserved.
     exitFallbackTimer = setTimeout(() => {
       rejectHandshake(
         new Error(
@@ -160,11 +163,7 @@ export async function spawnSharedBridgeDaemon(
   child.once("exit", onChildExit);
 
   const killStalledDaemon = () => {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore if already exited
-    }
+    try { child.kill("SIGTERM"); } catch { /* ignore */ }
   };
   const timeoutSec = Math.max(1, Math.round(handshakeTimeoutMs / 1000));
   const timer = setTimeout(() => {
