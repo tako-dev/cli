@@ -1,8 +1,18 @@
 # Tako CLI Windows Install Script
 # Usage: irm https://cdn.jsdelivr.net/npm/tako-cli/install.ps1 | iex
+# Fallback: irm https://unpkg.com/tako-cli/install.ps1 | iex
 # Or: powershell -c "irm https://cdn.jsdelivr.net/npm/tako-cli/install.ps1 | iex"
 
 $ErrorActionPreference = "Stop"
+
+# Ensure modern TLS protocols on Windows PowerShell 5.1
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+} catch {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    } catch {}
+}
 
 # Config
 $TAKO_DIR = "$env:USERPROFILE\.tako"
@@ -148,11 +158,32 @@ function Install-Bun-Direct {
 
     Write-Info "Downloading Bun: $downloadUrl"
 
-    # Download
-    try {
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $zipFile -UseBasicParsing -TimeoutSec 120
-    } catch {
-        Write-Err "Failed to download Bun: $_"
+    # Download with retry and cross-mirror fallback
+    $downloaded = $false
+    $fallbackUrl = if ($Mirror -like "*npmmirror*") {
+        "https://github.com/oven-sh/bun/releases/latest/download/$zipName"
+    } else {
+        "https://registry.npmmirror.com/-/binary/bun/bun-v1.1.38/$zipName"
+    }
+    $urls = @($downloadUrl, $fallbackUrl)
+    foreach ($candidateUrl in $urls) {
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            try {
+                if ($attempt -gt 1 -or $candidateUrl -ne $downloadUrl) {
+                    Write-Info "Retrying Bun download ($attempt): $candidateUrl"
+                }
+                Invoke-WebRequest -Uri $candidateUrl -OutFile $zipFile -UseBasicParsing -TimeoutSec 120
+                $downloaded = $true
+                break
+            } catch {
+                Write-Warn "Download attempt $attempt failed from ${candidateUrl}: $_"
+                Start-Sleep -Seconds 1
+            }
+        }
+        if ($downloaded) { break }
+    }
+    if (-not $downloaded) {
+        Write-Err "Failed to download Bun from all mirrors"
     }
 
     # Extract
@@ -207,15 +238,28 @@ function Install-Tako {
         # Disable Bun color output to avoid ANSI code pollution
         $env:NO_COLOR = "1"
 
-        # Install tako-cli using BUN_CONFIG_REGISTRY (bun add doesn't support --registry)
-        $env:BUN_CONFIG_REGISTRY = $registry
+        # Install tako-cli using BUN_CONFIG_REGISTRY with mirror fallback (bun add doesn't support --registry)
+        $fallbackRegistry = if ($registry -eq "https://registry.npmmirror.com") {
+            "https://registry.npmjs.org"
+        } else {
+            "https://registry.npmmirror.com"
+        }
         $prevErrorAction = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        Write-Info "Using npm registry: $registry"
-        & $bun add "tako-cli@latest" 2>&1 | ForEach-Object { Write-Host $_ }
+        $installed = $false
+        foreach ($candidateRegistry in @($registry, $fallbackRegistry)) {
+            $env:BUN_CONFIG_REGISTRY = $candidateRegistry
+            Write-Info "Using npm registry: $candidateRegistry"
+            & $bun add "tako-cli@latest" 2>&1 | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -eq 0) {
+                $installed = $true
+                break
+            }
+            Write-Warn "Install failed via $candidateRegistry, trying fallback if available..."
+        }
         $ErrorActionPreference = $prevErrorAction
 
-        if ($LASTEXITCODE -ne 0) {
+        if (-not $installed) {
             Write-Err "Tako CLI installation failed"
         }
     } finally {
@@ -246,8 +290,8 @@ function Create-Command {
     New-Item -ItemType Directory -Force -Path $TAKO_BIN_DIR | Out-Null
 
     # Create tako.cmd batch file
-    # 注意：这份 cmd/ps1 wrapper 逻辑与 src/windows-wrapper.ts 等价（更新时由那里重写）。
-    # 改这里必须同步改 windows-wrapper.ts，否则安装期与更新期写的 wrapper 会漂移。
+    # NOTE: Keep this cmd/ps1 wrapper logic in sync with src/windows-wrapper.ts
+    # (which rewrites the wrappers on self-update) to avoid install vs update drift.
     $cmdContent = @"
 @echo off
 set "TAKO_WINDOWS_HANDOFF_FILE=%TEMP%\tako-handoff-%RANDOM%-%RANDOM%.ps1"

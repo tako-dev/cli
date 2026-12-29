@@ -36,15 +36,15 @@ function HintFooter({
   zh: boolean;
 }) {
   return (
-    <Box marginTop={0} justifyContent="center" gap={2}>
-      {hints.flatMap((h, i) => {
-        const sep = i > 0 ? <Text key={`s${i}`} dimColor>│</Text> : null;
-        return [
-          sep,
-          <Text key={`k${i}`} dimColor bold>{h[0]}</Text>,
-          <Text key={`l${i}`} dimColor>{zh ? h[1] : h[2]}</Text>,
-        ];
-      })}
+    <Box marginTop={0} justifyContent="center" overflow="hidden">
+      <Text wrap="truncate-end" dimColor>
+        {hints.map((h, i) => (
+          <React.Fragment key={h[0]}>
+            {i > 0 && " │ "}
+            <Text bold>{h[0]}</Text> {zh ? h[1] : h[2]}
+          </React.Fragment>
+        ))}
+      </Text>
     </Box>
   );
 }

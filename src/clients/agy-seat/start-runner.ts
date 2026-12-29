@@ -103,6 +103,20 @@ export async function runStartWithSharedBridge(
   let attached: AttachedSharedBridgeHandle | null = null;
   let spawnFailed = false;
   try {
+    if (!flags.json && clientKind === "cli") {
+      if (opts?.interactiveLauncher && process.stdout.isTTY) {
+        try {
+          process.stdout.write("\x1b[2J\x1b[H");
+        } catch {
+          // ignore screen clear error
+        }
+      }
+      try {
+        process.stdout.write("\n⏳ 正在连接 tako 云端坐席并核验租约...\n");
+      } catch {
+        // ignore progress output error
+      }
+    }
     attached = await attachOrStartSharedBridge(creds, flags, clientKind);
     const { bridge, reusedSharedBridge, activeWindowCount } = attached;
     const { env: childEnv } = buildSeatChildEnv(
@@ -117,7 +131,7 @@ export async function runStartWithSharedBridge(
     const hasTty = Boolean(process.stdin.isTTY || process.stdout.isTTY);
     if (opts?.interactiveLauncher && clientKind === "cli" && process.stdout.isTTY) {
       try {
-        process.stdout.write("\x1b[2J\x1b[3J\x1b[H");
+        process.stdout.write("\x1b[2J\x1b[H");
       } catch {
         // ignore screen clear error
       }

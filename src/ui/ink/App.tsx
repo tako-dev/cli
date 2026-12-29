@@ -19,6 +19,7 @@ import { ClientVersionView } from "./views/ClientVersionView";
 import { AgentsView } from "./views/AgentsView";
 import { SeatMenuView } from "./views/SeatMenuView";
 import { setLogHandler, resetLogHandler } from "../../logger";
+import { enterAlternateScreen, leaveAlternateScreen } from "../../terminal-control";
 
 type View = "launcher" | "providers" | "stats" | "config" | "language" | "key-guide" | "client-versions" | "agents" | "seats";
 
@@ -218,6 +219,24 @@ export type { LauncherResult };
 export function startApp(options: { initialSessionSearch?: boolean } = {}): Promise<LauncherResult | null> {
   return new Promise((resolve) => {
     let instance: ReturnType<typeof render> | null = null;
+    let settled = false;
+    let altActive = enterAlternateScreen(process.stdout);
+
+    const leaveAlt = () => {
+      if (!altActive) return;
+      altActive = false;
+      leaveAlternateScreen(process.stdout);
+    };
+
+    const onProcessExit = () => leaveAlt();
+    const onSigInt = () => {
+      cleanup();
+      resolve(null);
+    };
+    const onSigTerm = () => {
+      cleanup();
+      resolve(null);
+    };
 
     function restoreStdin() {
       try {
@@ -231,23 +250,35 @@ export function startApp(options: { initialSessionSearch?: boolean } = {}): Prom
       } catch { /* ignore */ }
     }
 
-    function handleLaunch(result: LauncherResult) {
+    function cleanup() {
+      if (settled) return;
+      settled = true;
+      process.off("exit", onProcessExit);
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
       instance?.clear();
       instance?.unmount();
       instance = null;
+      leaveAlt();
       restoreStdin();
       resetLogHandler();
+    }
+
+    function handleLaunch(result: LauncherResult) {
+      if (settled) return;
+      cleanup();
       resolve(result);
     }
 
     function handleExit() {
-      instance?.clear();
-      instance?.unmount();
-      instance = null;
-      restoreStdin();
-      resetLogHandler();
+      if (settled) return;
+      cleanup();
       resolve(null);
     }
+
+    process.once("exit", onProcessExit);
+    process.once("SIGINT", onSigInt);
+    process.once("SIGTERM", onSigTerm);
 
     instance = render(
       <App onLaunch={handleLaunch} onExit={handleExit} initialSessionSearch={options.initialSessionSearch} />
@@ -261,19 +292,52 @@ export function startApp(options: { initialSessionSearch?: boolean } = {}): Prom
 export function startApiKeySetup(): Promise<boolean> {
   return new Promise((resolve) => {
     let instance: ReturnType<typeof render> | null = null;
+    let settled = false;
+    let altActive = enterAlternateScreen(process.stdout);
+
+    const leaveAlt = () => {
+      if (!altActive) return;
+      altActive = false;
+      leaveAlternateScreen(process.stdout);
+    };
+
+    const onProcessExit = () => leaveAlt();
+    const onSigInt = () => {
+      cleanup();
+      resolve(false);
+    };
+    const onSigTerm = () => {
+      cleanup();
+      resolve(false);
+    };
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      process.off("exit", onProcessExit);
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
+      instance?.clear();
+      instance?.unmount();
+      instance = null;
+      leaveAlt();
+      try {
+        process.stdin.removeAllListeners();
+        if (process.stdin.isTTY) process.stdin.setRawMode(false);
+        process.stdin.pause();
+        process.stdin.unref();
+      } catch { /* ignore */ }
+    };
+
+    process.once("exit", onProcessExit);
+    process.once("SIGINT", onSigInt);
+    process.once("SIGTERM", onSigTerm);
 
     instance = render(
       <ApiKeyInputView
         isReconfigure={false}
         onDone={(ok) => {
-          instance?.clear();
-          instance?.unmount();
-          try {
-            process.stdin.removeAllListeners();
-            if (process.stdin.isTTY) process.stdin.setRawMode(false);
-            process.stdin.pause();
-            process.stdin.unref();
-          } catch { /* ignore */ }
+          if (settled) return;
+          cleanup();
           resolve(ok ?? false);
         }}
       />

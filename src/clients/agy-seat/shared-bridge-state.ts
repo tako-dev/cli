@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
 import { join, resolve } from "node:path";
+import { compareVersions } from "../../updater-verify";
 import type { ResolvedSeatCredentials } from "./gateway-client";
 import {
   describeReceiptSource,
@@ -21,6 +22,7 @@ export { homeSharedBridgeRecordPath, seatCoordLockPath, withSeatCoordLock };
 
 export interface SharedBridgeRecord {
   version: 1;
+  cli_version?: string;
   instance_id: string;
   pid: number;
   owner: string;
@@ -49,6 +51,7 @@ export interface SharedBridgeRecord {
 export interface SharedBridgeHealth {
   ok: boolean;
   ready: boolean;
+  cli_version?: string;
   shutting_down?: boolean;
   lease_valid?: boolean;
   lease_refreshing?: boolean;
@@ -267,6 +270,34 @@ interface SharedBridgeProbeOutcome {
   state: "healthy" | "invalidated" | "unreachable";
   health?: SharedBridgeHealth;
   invalidationReason?: SharedBridgeInvalidationReason;
+}
+
+// Keep literal `process.env.VERSION` so Bun.build({ define }) statically inlines the release version in dist/.
+const BUILT_CLI_VERSION = process.env.VERSION;
+
+export function currentBridgeCliVersion(
+  env?: Record<string, string | undefined>,
+): string | undefined {
+  const raw = env ? env.VERSION : (BUILT_CLI_VERSION ?? process.env.VERSION);
+  const v = raw?.trim();
+  if (!v || v === "dev" || !/^\d+\.\d+\.\d+/.test(v)) return undefined;
+  return v;
+}
+
+/**
+ * Returns true when an existing healthy bridge lacks `cli_version` or runs an
+ * older semantic version than the current CLI binary.
+ * Returns false when `currentVersion` is unset / "dev" so local dev/tests are unaffected.
+ */
+export function isSharedBridgeVersionOutdated(
+  bridgeVersion: string | undefined,
+  currentVersion: string | undefined,
+): boolean {
+  const cur = currentVersion?.trim();
+  if (!cur || cur === "dev" || !/^\d+\.\d+\.\d+/.test(cur)) return false;
+  const old = bridgeVersion?.trim();
+  if (!old || old === "dev" || !/^\d+\.\d+\.\d+/.test(old)) return true;
+  return compareVersions(old, cur) < 0;
 }
 
 export function classifySharedBridgeHealth(

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Box, Text, render, useInput } from "ink";
 import { Divider } from "./LauncherChrome";
 import { getLocale } from "../../../i18n";
+import { enterAlternateScreen, leaveAlternateScreen } from "../../../terminal-control";
 import { AGY_SKIP_PERMISSIONS_FLAG } from "../../../clients/agy";
 import { formatSeatError } from "../../../clients/agy-seat/cli-args";
 import {
@@ -501,16 +502,18 @@ export function SeatMenuView({
         {!error && !notice && localHealth?.message && <Text color="yellow">⚠ {localHealth.message}</Text>}
 
         <Divider color="cyan" />
-        <Box justifyContent="center" gap={2}>
-          <Text dimColor>↑↓ {zh ? "选择" : "select"}</Text>
-          <Text dimColor>│</Text>
-          <Text dimColor>Enter/Space {zh ? "执行" : "run"}</Text>
-          <Text dimColor>│</Text>
-          <Text dimColor>o {zh ? "网页购席" : "buy"}</Text>
-          <Text dimColor>│</Text>
-          <Text dimColor>r {zh ? "刷新" : "refresh"}</Text>
-          <Text dimColor>│</Text>
-          <Text dimColor>Esc {zh ? "返回" : "back"}</Text>
+        <Box justifyContent="center" overflow="hidden">
+          <Text wrap="truncate-end" dimColor>
+            <Text bold>↑↓</Text> {zh ? "选择" : "select"}
+            {" │ "}
+            <Text bold>Enter</Text> {zh ? "执行" : "run"}
+            {" │ "}
+            <Text bold>o</Text> {zh ? "购席" : "buy"}
+            {" │ "}
+            <Text bold>r</Text> {zh ? "刷新" : "refresh"}
+            {" │ "}
+            <Text bold>Esc</Text> {zh ? "返回" : "back"}
+          </Text>
         </Box>
       </Box>
     </Box>
@@ -525,12 +528,23 @@ export function startSeatTui(opts?: {
   return new Promise((resolve) => {
     let settled = false;
     let instance: ReturnType<typeof render> | null = null;
+    let altActive = enterAlternateScreen(process.stdout);
+    const leaveAlt = () => {
+      if (!altActive) return;
+      altActive = false;
+      leaveAlternateScreen(process.stdout);
+    };
+    const onProcessExit = () => leaveAlt();
     const cleanup = () => {
       if (settled) return;
       settled = true;
+      process.off("exit", onProcessExit);
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
       instance?.clear();
       instance?.unmount();
       instance = null;
+      leaveAlt();
       try {
         process.stdin.removeAllListeners();
         if (process.stdin.isTTY) process.stdin.setRawMode(false);
@@ -540,6 +554,11 @@ export function startSeatTui(opts?: {
         // ignore
       }
     };
+    const onSigInt = () => { cleanup(); resolve(null); };
+    const onSigTerm = () => { cleanup(); resolve(null); };
+    process.once("exit", onProcessExit);
+    process.once("SIGINT", onSigInt);
+    process.once("SIGTERM", onSigTerm);
     instance = render(
       <SeatMenuView
         gatewayUrl={opts?.gatewayUrl}

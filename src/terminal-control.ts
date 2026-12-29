@@ -10,6 +10,9 @@ type StdoutLike = {
   write?: (chunk: string) => unknown;
 };
 
+const ALT_SCREEN_ENTER = "\x1b[?1049h\x1b[2J\x1b[H";
+const ALT_SCREEN_LEAVE = "\x1b[?1049l\x1b[?25h";
+
 const TERMINAL_MODE_RESET =
   "\x1b[?1000l" +
   "\x1b[?1002l" +
@@ -21,6 +24,25 @@ const TERMINAL_MODE_RESET =
   "\x1b[?2004l" +
   "\x1b[0m" +
   "\x1b[?25h";
+
+export function enterAlternateScreen(stdout: StdoutLike = process.stdout): boolean {
+  if (!stdout.isTTY || typeof stdout.write !== "function") return false;
+  try {
+    stdout.write(ALT_SCREEN_ENTER);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function leaveAlternateScreen(stdout: StdoutLike = process.stdout): void {
+  if (!stdout.isTTY || typeof stdout.write !== "function") return;
+  try {
+    stdout.write(ALT_SCREEN_LEAVE);
+  } catch {
+    // Best-effort cleanup when restoring the primary screen buffer.
+  }
+}
 
 export function releaseStdinForExternalChild(stdin: StdinLike = process.stdin): void {
   try {
