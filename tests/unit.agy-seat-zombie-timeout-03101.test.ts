@@ -9,6 +9,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startSeatLocalBridge } from "../src/clients/agy-seat/bridge";
 import { SeatLocalCA } from "../src/clients/agy-seat/ca";
+import {
+  attachOrStartSharedBridge,
+  detachSharedBridgeSession,
+  sanitizeDaemonStderr,
+} from "../src/clients/agy-seat/shared-bridge";
+import { seatLockPath, terminateInvalidatedSharedBridge } from "../src/clients/agy-seat";
 import { parseSeatArgs } from "../src/clients/agy-seat/cli-args";
 import {
   acquireSeat,
@@ -486,7 +492,7 @@ srv.listen(0, "127.0.0.1", () => {
     );
     const elapsed = Date.now() - start;
     try {
-      expect(elapsed).toBeLessThan(18_000);
+      expect(elapsed).toBeLessThan(28_000);
       expect(isPidAlive(fakePid)).toBe(false);
       expect(handle.reusedSharedBridge).toBe(false);
       expect(handle.bridge.pid).not.toBe(fakePid);
@@ -496,7 +502,106 @@ srv.listen(0, "127.0.0.1", () => {
       await detachSharedBridgeSession(handle, { forceRestore: true });
       await waitForPidDead(handle.bridge.pid);
     }
-  }, 30_000);
+  }, 40_000);
+
+  test("P0-3c: timeout/network teardown never marks the lease invalid and re-verifies the PID before signaling", async () => {
+    const { root, homeDir, stateDir } = setupTempEnv("tako-z03101-terminate-");
+    const shutdownBodies: Array<Record<string, unknown>> = [];
+    const srv = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on("end", () => {
+        const url = (req.url ?? "/").split("?")[0];
+        if (url === "/shutdown") {
+          try {
+            shutdownBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+          } catch {
+            shutdownBodies.push({});
+          }
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: true, active_sessions: 0, shutting_down: true }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+    });
+    activeServers.push(srv);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const controlPort = (srv.address() as AddressInfo).port;
+    const selfRec: SharedBridgeRecord = {
+      version: 1,
+      instance_id: "term-inst",
+      pid: process.pid,
+      owner: "owner",
+      state_dir: stateDir,
+      gateway: "gw",
+      identity: "ident",
+      device_fingerprint: "fp",
+      proxy_url: "http://127.0.0.1:19993",
+      control_port: controlPort,
+      bridge_secret: "sec-term",
+      ca_cert_path: "",
+      ca_bundle_path: "",
+      lease_id: 1,
+      lease_token_hash: "hash-term",
+      account_code: "acct",
+      account_email: "acct@example.com",
+      slot_no: 1,
+      auto_switch: true,
+      remain_cny: 0,
+      personal_backed_up: false,
+      started_at: new Date().toISOString(),
+    };
+
+    // Default (timeout/hang recovery) must NOT mark the lease invalid so exit release still runs.
+    await terminateInvalidatedSharedBridge({
+      homeDir,
+      stateDir,
+      record: selfRec,
+      reason: "attach_unreachable_hang",
+    });
+    expect(shutdownBodies.length).toBe(1);
+    expect(shutdownBodies[0]!.force).toBe(true);
+    expect(shutdownBodies[0]!.lease_invalidated).toBe(false);
+    // Only gateway/daemon-confirmed invalidation may skip release.
+    await terminateInvalidatedSharedBridge({
+      homeDir,
+      stateDir,
+      record: selfRec,
+      reason: "attach_lease_invalidated",
+      leaseInvalidated: true,
+    });
+    expect(shutdownBodies.length).toBe(2);
+    expect(shutdownBodies[1]!.lease_invalidated).toBe(true);
+
+    // PID re-verification: a recycled/foreign PID must never be signaled on stale record data.
+    const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const sleeperPid = sleeper.pid!;
+    childPids.push(sleeperPid);
+    mkdirSync(join(homeDir, ".gemini"), { recursive: true });
+    writeFileSync(
+      seatLockPath(homeDir),
+      JSON.stringify({ pid: process.pid, mode: "shared-bridge", instance_id: "other-instance" }),
+      "utf8",
+    );
+    const foreignRec: SharedBridgeRecord = {
+      ...selfRec,
+      instance_id: "stale-record-instance",
+      pid: sleeperPid,
+      control_port: 1, // unreachable health probe
+    };
+    await terminateInvalidatedSharedBridge({
+      homeDir,
+      stateDir,
+      record: foreignRec,
+      reason: "attach_unreachable_hang",
+    });
+    expect(isPidAlive(sleeperPid)).toBe(true);
+    rmSync(seatLockPath(homeDir), { force: true });
+    try { process.kill(sleeperPid, "SIGKILL"); } catch {}
+    expect(root.length).toBeGreaterThan(0);
+  }, 20_000);
 
   test("P1-1: bridge.close() converges within <= 2s even with active keep-alive socket, coord lock & stderr sanitization", async () => {
     const { homeDir, stateDir } = setupTempEnv("tako-z03101-close-");

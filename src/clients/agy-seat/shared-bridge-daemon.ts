@@ -32,6 +32,7 @@ import {
 } from "./shared-bridge-state";
 import {
   applyLeaseToLocalState,
+  BRIDGE_ATTACH_WAIT_FOR_REACQUIRE_MS,
   canAttemptBridgeReacquire,
   createOnDemandLeaseGuard,
   finalizeBridgeLocalResources,
@@ -470,7 +471,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           reacquireInFlight.catch(() => false),
-          new Promise<void>((r) => { timer = setTimeout(r, 8_000); timer.unref?.(); }),
+          new Promise<void>((r) => { timer = setTimeout(r, BRIDGE_ATTACH_WAIT_FOR_REACQUIRE_MS); timer.unref?.(); }),
         ]).finally(() => { if (timer) clearTimeout(timer); });
       },
       switchAccountIfNeeded: async ({ requestedAccount, inviteCode, clientKind }) => {

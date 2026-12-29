@@ -2,6 +2,7 @@ import { unlinkSync } from "node:fs";
 import {
   getMySeat,
   releaseSeat,
+  SEAT_ACQUIRE_TIMEOUT_MS,
   SeatGatewayError,
   switchSeat,
   verifySwitchReceipt,
@@ -22,6 +23,7 @@ import {
 } from "./session";
 import {
   cleanupSharedBridgeCandidate,
+  probeSharedBridgeHealthDetailed,
   requestSharedBridgeControl,
   type SharedBridgeHealth,
   type SharedBridgeRecord,
@@ -39,6 +41,13 @@ export const BRIDGE_REACQUIRE_WINDOW_MS = 60_000;
 export const BRIDGE_REACQUIRE_MAX_ATTEMPTS = 3;
 export const BRIDGE_LEASE_REFRESH_GRACE_MS = 12_000;
 export const ON_DEMAND_LEASE_RECHECK_FALLBACK_MS = 30_000;
+// How long the daemon's /attach handler waits for an in-flight lease refresh. It must cover the
+// full acquireSeat budget (SEAT_ACQUIRE_TIMEOUT_MS) plus a short settle margin so a refresh that
+// finishes in 9-11s can still answer the waiting window instead of being cut off mid-flight.
+export const BRIDGE_ATTACH_WAIT_FOR_REACQUIRE_MS = SEAT_ACQUIRE_TIMEOUT_MS + 1_000;
+// Client-side /attach timeout must strictly outlast the daemon's wait so a slow-but-successful
+// refresh is never mistaken for a hung bridge.
+export const BRIDGE_ATTACH_CLIENT_TIMEOUT_MS = BRIDGE_ATTACH_WAIT_FOR_REACQUIRE_MS + 2_000;
 
 export interface GatewayLeaseCheckResult {
   state: "active" | "inactive" | "unknown";
@@ -167,7 +176,7 @@ export function shouldReacquireOnDemandLeaseStatus(status: GatewayLeaseCheckResu
   return null;
 }
 
-function isFreshLeaseRefresh(
+export function isFreshLeaseRefresh(
   health: Pick<SharedBridgeHealth, "lease_refreshing" | "lease_refresh_started_at">,
   nowMs: number,
 ): boolean {
@@ -459,42 +468,61 @@ export function applyLeaseToLocalState(opts: {
 }
 
 /**
+ * Confirms that `rec.pid` still belongs to this exact shared-bridge instance right before a
+ * signal is sent, instead of trusting a liveness snapshot taken before a long timeout.
+ */
+async function isSameBridgeInstanceLive(homeDir: string, rec: SharedBridgeRecord): Promise<boolean> {
+  if (!isPidAlive(rec.pid)) return false;
+  const lockInfo = readSeatLockInfo(homeDir);
+  if (lockInfo?.alive) {
+    if (lockInfo.pid !== rec.pid) return false;
+    if (lockInfo.mode !== "shared-bridge") return false;
+    if (lockInfo.instance_id && lockInfo.instance_id !== rec.instance_id) return false;
+    return true;
+  }
+  const probe = await probeSharedBridgeHealthDetailed(rec);
+  return probe.state !== "unreachable" && probe.health?.instance_id === rec.instance_id;
+}
+
+/**
  * Terminates a zombie/invalidated shared bridge (graceful control-plane force shutdown first,
  * then verified SIGTERM/SIGKILL fallback) and cleans up its state files, stale lock, and invalidated
  * placeholder/receipt so the caller can immediately launch a fresh bridge and acquire a new lease.
+ *
+ * `leaseInvalidated` must only be true when the gateway (or the daemon itself) confirmed the lease
+ * is invalid. Connection timeouts and network failures are NOT lease invalidation: closing a hung
+ * bridge to recover must still take the daemon's normal exit path so `release_on_exit` releases
+ * the seat.
  */
 export async function terminateInvalidatedSharedBridge(opts: {
   homeDir: string;
   stateDir: string;
   record: SharedBridgeRecord;
   reason?: string;
-  verifiedLiveInstance?: boolean;
+  leaseInvalidated?: boolean;
   gracefulTimeoutMs?: number;
   killTimeoutMs?: number;
 }): Promise<void> {
   const rec = opts.record;
+  const leaseInvalidated = Boolean(opts.leaseInvalidated);
   const gracefulTimeoutMs = opts.gracefulTimeoutMs ?? 2_000;
   const killTimeoutMs = opts.killTimeoutMs ?? 1_500;
   const isSelfProcess = rec.pid === process.pid;
 
-  let controlConfirmed = Boolean(opts.verifiedLiveInstance);
   if (isPidAlive(rec.pid)) {
     try {
-      const resp = await requestSharedBridgeControl<{ ok?: boolean; shutting_down?: boolean }>({
+      await requestSharedBridgeControl<{ ok?: boolean; shutting_down?: boolean }>({
         port: rec.control_port,
         secret: rec.bridge_secret,
         method: "POST",
         path: "/shutdown",
         body: {
           force: true,
-          lease_invalidated: true,
-          reason: opts.reason ?? "lease_invalidated",
+          lease_invalidated: leaseInvalidated,
+          reason: opts.reason ?? (leaseInvalidated ? "lease_invalidated" : "bridge_restart"),
         },
         timeoutMs: 2_000,
       });
-      if (resp.status === 200) {
-        controlConfirmed = true;
-      }
     } catch {
       // Fall back to verified signal termination below if still alive
     }
@@ -504,21 +532,14 @@ export async function terminateInvalidatedSharedBridge(opts: {
   }
 
   if (!isSelfProcess && isPidAlive(rec.pid)) {
-    const lockInfo = readSeatLockInfo(opts.homeDir);
-    const lockMatches = Boolean(
-      lockInfo &&
-        lockInfo.pid === rec.pid &&
-        lockInfo.mode === "shared-bridge" &&
-        (!lockInfo.instance_id || lockInfo.instance_id === rec.instance_id),
-    );
-    if (controlConfirmed || lockMatches) {
+    if (await isSameBridgeInstanceLive(opts.homeDir, rec)) {
       try {
         process.kill(rec.pid, "SIGTERM");
       } catch {
         // already exited
       }
       const exitedAfterTerm = await waitForPidExit(rec.pid, killTimeoutMs);
-      if (!exitedAfterTerm && isPidAlive(rec.pid)) {
+      if (!exitedAfterTerm && isPidAlive(rec.pid) && (await isSameBridgeInstanceLive(opts.homeDir, rec))) {
         try {
           process.kill(rec.pid, "SIGKILL");
         } catch {
