@@ -302,10 +302,20 @@ export function startApiKeySetup(): Promise<boolean> {
     };
 
     const onProcessExit = () => leaveAlt();
+    const onSigInt = () => {
+      cleanup();
+      resolve(false);
+    };
+    const onSigTerm = () => {
+      cleanup();
+      resolve(false);
+    };
     const cleanup = () => {
       if (settled) return;
       settled = true;
       process.off("exit", onProcessExit);
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
       instance?.clear();
       instance?.unmount();
       instance = null;
@@ -319,6 +329,8 @@ export function startApiKeySetup(): Promise<boolean> {
     };
 
     process.once("exit", onProcessExit);
+    process.once("SIGINT", onSigInt);
+    process.once("SIGTERM", onSigTerm);
 
     instance = render(
       <ApiKeyInputView

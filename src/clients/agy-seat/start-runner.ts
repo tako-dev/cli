@@ -106,7 +106,7 @@ export async function runStartWithSharedBridge(
     if (!flags.json && clientKind === "cli") {
       if (opts?.interactiveLauncher && process.stdout.isTTY) {
         try {
-          process.stdout.write("\x1b[2J\x1b[3J\x1b[H");
+          process.stdout.write("\x1b[2J\x1b[H");
         } catch {
           // ignore screen clear error
         }
@@ -131,7 +131,7 @@ export async function runStartWithSharedBridge(
     const hasTty = Boolean(process.stdin.isTTY || process.stdout.isTTY);
     if (opts?.interactiveLauncher && clientKind === "cli" && process.stdout.isTTY) {
       try {
-        process.stdout.write("\x1b[2J\x1b[3J\x1b[H");
+        process.stdout.write("\x1b[2J\x1b[H");
       } catch {
         // ignore screen clear error
       }

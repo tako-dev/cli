@@ -165,9 +165,33 @@ export const CLIENT_STYLE: Record<string, { icon: string; color: string }> = {
 };
 export const DEFAULT_STYLE = { icon: "▪", color: "white" };
 
-export function Divider({ color }: { color?: string }) {
+export function useTerminalSize(): { columns: number; rows: number } {
   const { stdout } = useStdout();
-  const w = Math.max((stdout.columns || 80) - 6, 20);
+  const [size, setSize] = React.useState<{ columns: number; rows: number }>(() => ({
+    columns: stdout.columns || 80,
+    rows: stdout.rows || 24,
+  }));
+  React.useEffect(() => {
+    const onResize = () => {
+      const columns = stdout.columns || 80;
+      const rows = stdout.rows || 24;
+      setSize((prev) => (prev.columns === columns && prev.rows === rows ? prev : { columns, rows }));
+    };
+    onResize();
+    if (typeof stdout.on === "function") {
+      stdout.on("resize", onResize);
+      return () => {
+        if (typeof stdout.off === "function") stdout.off("resize", onResize);
+      };
+    }
+    return undefined;
+  }, [stdout]);
+  return size;
+}
+
+export function Divider({ color }: { color?: string }) {
+  const { columns } = useTerminalSize();
+  const w = Math.max(columns - 6, 20);
   return <Box marginY={0}><Text dimColor color={color}>{"─".repeat(w)}</Text></Box>;
 }
 
@@ -510,8 +534,7 @@ export function LauncherFooter({
   seatCloudActive?: boolean;
   zh: boolean;
 }) {
-  const { stdout } = useStdout();
-  const columns = stdout.columns || 80;
+  const { columns } = useTerminalSize();
   const allItems = buildLauncherFooterItems({
     focus, resumeUnsupported, agyModeActive, showProvider, seatAllowed, seatCloudActive, zh,
   });

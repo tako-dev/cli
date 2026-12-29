@@ -272,10 +272,14 @@ interface SharedBridgeProbeOutcome {
   invalidationReason?: SharedBridgeInvalidationReason;
 }
 
+// Keep literal `process.env.VERSION` so Bun.build({ define }) statically inlines the release version in dist/.
+const BUILT_CLI_VERSION = process.env.VERSION;
+
 export function currentBridgeCliVersion(
-  env: Record<string, string | undefined> = process.env,
+  env?: Record<string, string | undefined>,
 ): string | undefined {
-  const v = env.VERSION?.trim();
+  const raw = env ? env.VERSION : (BUILT_CLI_VERSION ?? process.env.VERSION);
+  const v = raw?.trim();
   if (!v || v === "dev" || !/^\d+\.\d+\.\d+/.test(v)) return undefined;
   return v;
 }

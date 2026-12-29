@@ -193,20 +193,23 @@ async function spawnSharedBridgeDaemon(
 const SEAT_PROCESS_CMD_RE = /\b(?:tako|bun|node|deno|agy|antigravity|seat)\b/i;
 
 function isLikelyStaleRecycledSeatLockPid(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
-  if (process.platform === "win32") return false;
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || process.platform === "win32") return false;
   try {
-    const res = spawnSync("ps", ["-p", String(pid), "-o", "command="], {
-      encoding: "utf8",
-      timeout: 1_000,
-    });
-    if (res.status !== 0) return false;
-    const cmdLine = (res.stdout || "").trim();
-    if (!cmdLine) return false;
-    return !SEAT_PROCESS_CMD_RE.test(cmdLine);
+    const res = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 1_000 });
+    const cmdLine = res.status === 0 ? (res.stdout || "").trim() : "";
+    return Boolean(cmdLine && !SEAT_PROCESS_CMD_RE.test(cmdLine));
   } catch {
     return false;
   }
+}
+
+function safeUnlinkStaleSeatLock(homeDir: string, expectedPid: number, expectedInstanceId?: string): void {
+  try {
+    const latest = readSeatLockInfo(homeDir);
+    if (latest && latest.pid === expectedPid && (!expectedInstanceId || latest.instance_id === expectedInstanceId)) {
+      unlinkSync(seatLockPath(homeDir));
+    }
+  } catch { /* ignore concurrent lock race */ }
 }
 
 export async function attachOrStartSharedBridge(
@@ -249,7 +252,7 @@ export async function attachOrStartSharedBridge(
             terminationReason = gwCheck.reason ?? "gateway_lease_inactive";
           }
         } else if (
-          (inspected.health.active_sessions ?? 0) === 0 &&
+          inspected.health.active_sessions === 0 &&
           isSharedBridgeVersionOutdated(
             inspected.health.cli_version ?? inspected.record.cli_version,
             currentVersion,
@@ -382,19 +385,8 @@ export async function attachOrStartSharedBridge(
 
       // Check whether another TAKO_HOME or foreground `tako agy seat bridge` holds the live seat lock
       let lockInfo = readSeatLockInfo(creds.homeDir);
-      if (lockInfo && !lockInfo.alive) {
-        try {
-          unlinkSync(seatLockPath(creds.homeDir));
-        } catch {
-          // ignore race
-        }
-        lockInfo = readSeatLockInfo(creds.homeDir);
-      } else if (lockInfo && lockInfo.alive && isLikelyStaleRecycledSeatLockPid(lockInfo.pid)) {
-        try {
-          unlinkSync(seatLockPath(creds.homeDir));
-        } catch {
-          // ignore race
-        }
+      if (lockInfo && (!lockInfo.alive || isLikelyStaleRecycledSeatLockPid(lockInfo.pid))) {
+        safeUnlinkStaleSeatLock(creds.homeDir, lockInfo.pid, lockInfo.instance_id);
         lockInfo = readSeatLockInfo(creds.homeDir);
       }
       if (lockInfo && lockInfo.alive) {

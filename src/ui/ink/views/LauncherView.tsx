@@ -5,7 +5,7 @@
  */
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
-import { Box, Text, useInput, useStdout } from "ink";
+import { Box, Text, useInput } from "ink";
 import { getClientLaunchOptions } from "../../../clients/base";
 import { agySeatMenuArgs } from "../../../clients/agy";
 import { GROK_DEFAULT_MODEL } from "../../../clients/grok";
@@ -28,7 +28,7 @@ import { ProviderPicker, GroupPicker } from "./LauncherPickers";
 import {
   CLIENT_STYLE, DEFAULT_STYLE, LauncherClientTabs, LauncherFooter,
   LauncherOptionsSection, ProviderBadge, QuotaLine,
-  computeLauncherLayout, sliceVisibleProjects,
+  computeLauncherLayout, sliceVisibleProjects, useTerminalSize,
 } from "./LauncherChrome";
 import {
   LauncherSessionDetail,
@@ -75,9 +75,7 @@ function LauncherViewInner({
   initialSessionSearch?: boolean;
   onResult: (r: LauncherResult) => void;
 }) {
-  const { stdout } = useStdout();
-  const columns = stdout.columns || 80;
-  const rows = stdout.rows || 30;
+  const { columns, rows } = useTerminalSize();
   const [clientIdx, setClientIdx] = useState(defaultIdx);
   const [focus, setFocus] = useState<LauncherFocus>(initialSessionSearch ? "search" : "projects");
   const [projectIdx, setProjectIdx] = useState(0);

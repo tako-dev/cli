@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -376,7 +376,54 @@ describe("v0.3.100 shared bridge cli_version upgrade & stale lock cleanup", () =
     expect(attachCalls).toBe(1);
     expect(forceShutdownCalls).toBe(0);
 
-    // 2. Now make old bridge idle (active_sessions = 0) -> must force-shutdown and spawn fresh bridge
+    // 2. Legacy bridge with active_sessions = undefined must NOT be killed either
+    let omitActiveSessions = true;
+    activeSessions = 0;
+    const origHealthEnd = legacyBridge.listeners("request")[0] as (req: http.IncomingMessage, res: http.ServerResponse) => void;
+    legacyBridge.removeAllListeners("request");
+    legacyBridge.on("request", (req, res) => {
+      if ((req.url ?? "/").split("?")[0] === "/health" && omitActiveSessions) {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            ok: true,
+            ready: true,
+            instance_id: "legacy-inst",
+            pid: process.pid,
+            owner: computeSeatOwnerHash(canonicalizeSeatPath(stateDir, homeDir), homeDir),
+            state_dir: canonicalizeSeatPath(stateDir, homeDir),
+            gateway: sha256Hex(gwUrl),
+            identity: sha256Hex("sk-up-user"),
+            proxy_url: "http://127.0.0.1:19999",
+            control_port: (legacyBridge.address() as AddressInfo).port,
+            ca_cert_path: "",
+            ca_bundle_path: "",
+            lease_id: nextLeaseId,
+            lease_token_hash: legacyHash,
+            account_code: "acct-up",
+            account_email: "acct@example.com",
+            slot_no: 1,
+            auto_switch: true,
+            remain_cny: 100,
+            personal_backed_up: false,
+          }),
+        );
+        return;
+      }
+      origHealthEnd(req, res);
+    });
+    const reusedUnknownSessions = await attachOrStartSharedBridge(
+      creds,
+      parseSeatArgs(["start", "cli", "--restore-on-exit"]),
+      "cli",
+      { currentCliVersion: "0.3.100" },
+    );
+    expect(reusedUnknownSessions.reusedSharedBridge).toBe(true);
+    expect(forceShutdownCalls).toBe(0);
+    expect(attachCalls).toBe(2);
+
+    // 3. Now make old bridge explicitly idle (active_sessions = 0) -> must force-shutdown and spawn fresh bridge
+    omitActiveSessions = false;
     activeSessions = 0;
     const prevEnvVersion = process.env.VERSION;
     process.env.VERSION = "0.3.100";
@@ -400,6 +447,27 @@ describe("v0.3.100 shared bridge cli_version upgrade & stale lock cleanup", () =
       if (prevEnvVersion === undefined) delete process.env.VERSION;
       else process.env.VERSION = prevEnvVersion;
     }
+  });
+
+  test("built dist bundle statically inlines package.json version for currentBridgeCliVersion", () => {
+    const repoRoot = join(import.meta.dir, "..");
+    const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { version: string };
+    const chunksDir = join(repoRoot, "dist", "chunks");
+    if (!existsSync(chunksDir)) {
+      throw new Error("dist/chunks missing — run `bun run build` before this test");
+    }
+    const combined = readdirSync(chunksDir)
+      .filter((f) => f.endsWith(".js"))
+      .map((f) => readFileSync(join(chunksDir, f), "utf8"))
+      .join("\n");
+    expect(combined).toContain(`"${pkg.version}"`);
+    expect(combined).not.toMatch(/function\s+\w+\([^)]*=\s*process\.env\)\s*\{[^}]*\.VERSION/);
+  });
+
+  test("start-runner does not wipe terminal scrollback with \\x1b[3J", () => {
+    const src = readFileSync(join(import.meta.dir, "..", "src", "clients", "agy-seat", "start-runner.ts"), "utf8");
+    expect(src).not.toContain("\\x1b[3J");
+    expect(src).toContain("正在连接 tako 云端坐席并核验租约");
   });
 });
 
