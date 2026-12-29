@@ -328,7 +328,7 @@ export async function withSeatCoordLock<T>(
 ): Promise<T> {
   const lockPath = seatCoordLockPath(homeDir);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const timeoutMs = opts?.timeoutMs ?? 15_000;
+  const timeoutMs = opts?.timeoutMs ?? 25_000;
   const pollMs = opts?.pollMs ?? 50;
   const deadline = Date.now() + timeoutMs;
   const lockToken = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
@@ -372,7 +372,7 @@ export async function withSeatCoordLock<T>(
               stale = true;
             } else {
               const st = statSync(lockPath);
-              if (Date.now() - st.mtimeMs > 20_000) stale = true;
+              if (Date.now() - st.mtimeMs > 35_000) stale = true;
             }
           }
         }

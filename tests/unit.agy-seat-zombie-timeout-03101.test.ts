@@ -13,11 +13,13 @@ import { parseSeatArgs } from "../src/clients/agy-seat/cli-args";
 import {
   acquireSeat,
   getCarpoolHall,
+  getMySeat,
   releaseSeat,
   releaseSeatByReceipt,
   SEAT_ACQUIRE_TIMEOUT_MS,
   SEAT_HALL_TIMEOUT_MS,
   SEAT_RELEASE_TIMEOUT_MS,
+  SEAT_STATUS_TIMEOUT_MS,
   SEAT_SWITCH_TIMEOUT_MS,
   SeatGatewayError,
   switchSeat,
@@ -51,25 +53,13 @@ const childPids: number[] = [];
 
 afterEach(async () => {
   for (const pid of childPids.splice(0)) {
-    if (isPidAlive(pid)) {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // ignore
-      }
-    }
+    if (isPidAlive(pid)) { try { process.kill(pid, "SIGKILL"); } catch {} }
   }
   for (const srv of activeServers.splice(0)) {
-    try {
-      srv.closeAllConnections?.();
-    } catch {
-      // ignore
-    }
+    try { srv.closeAllConnections?.(); } catch {}
     await new Promise<void>((r) => srv.close(() => r()));
   }
-  for (const d of tempDirs.splice(0)) {
-    rmSync(d, { recursive: true, force: true });
-  }
+  for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
 async function startMockGateway(opts?: { inactiveOnMe?: boolean }) {
@@ -154,6 +144,7 @@ describe("v0.3.101 zombie bridge & timeout fixes", () => {
     expect(SEAT_SWITCH_TIMEOUT_MS).toBe(12_000);
     expect(SEAT_RELEASE_TIMEOUT_MS).toBe(6_000);
     expect(SEAT_HALL_TIMEOUT_MS).toBe(8_000);
+    expect(SEAT_STATUS_TIMEOUT_MS).toBe(8_000);
 
     // Intentionally ignore AbortSignal to prove wall-clock timer catches even non-abort-aware transports.
     const hangingFetch = ((_url: string | URL | Request, _init?: RequestInit) =>
@@ -229,6 +220,17 @@ describe("v0.3.101 zombie bridge & timeout fixes", () => {
     await assertTimeout(
       () => getCarpoolHall("http://127.0.0.1:9999", "sk-test", hangingFetch, { timeoutMs: 80 }),
       "查询坐席大厅超时",
+    );
+    await assertTimeout(
+      () => getMySeat("http://127.0.0.1:9999", "sk-test", "gemini", hangingFetch, undefined, { timeoutMs: 80 }),
+      "查询坐席状态超时",
+    );
+    // Slow-drip body after 200 OK headers must still be bounded by the same wall-clock timeout.
+    const slowBodyFetch = (async () =>
+      new Response(new ReadableStream({ start() {} }), { status: 200, headers: { "Content-Type": "application/json" } })) as typeof fetch;
+    await assertTimeout(
+      () => getMySeat("http://127.0.0.1:9999", "sk-test", "gemini", slowBodyFetch, undefined, { timeoutMs: 80 }),
+      "查询坐席状态超时",
     );
   });
 
@@ -539,25 +541,47 @@ srv.listen(0, "127.0.0.1", () => {
     expect(Date.now() - closeStart).toBeLessThanOrEqual(2_400);
     req.destroy();
 
-    // Coord lock with live PID older than 20s is reclaimed immediately as stale.
+    // Live-PID coord lock at 25s must NOT be stolen (threshold >= 35s); at 40s it IS reclaimed.
     const lockPath = seatCoordLockPath(homeDir);
     mkdirSync(join(homeDir, ".gemini"), { recursive: true });
-    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "old-live", created_at: new Date().toISOString() }));
-    const oldTime = new Date(Date.now() - 25_000);
-    utimesSync(lockPath, oldTime, oldTime);
-    const lockVal = await withSeatCoordLock(homeDir, async () => "reclaimed", { timeoutMs: 1_000 });
-    expect(lockVal).toBe("reclaimed");
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "active-live", created_at: new Date().toISOString() }));
+    const activeTime = new Date(Date.now() - 25_000);
+    utimesSync(lockPath, activeTime, activeTime);
+    await expect(withSeatCoordLock(homeDir, async () => "stolen", { timeoutMs: 120, pollMs: 20 })).rejects.toThrow("协调锁超时");
+    const staleTime = new Date(Date.now() - 40_000);
+    utimesSync(lockPath, staleTime, staleTime);
+    expect(await withSeatCoordLock(homeDir, async () => "reclaimed", { timeoutMs: 1_000 })).toBe("reclaimed");
 
-    // Daemon stderr sanitization strips tokens/secrets/JWTs cleanly.
+    // Daemon stderr sanitization strips all credential classes cleanly.
     const scrubbed = sanitizeDaemonStderr(
-      'error Authorization: Bearer sk-abcdef123456 token=ya29.tako-seat.secret99 {"api_key":"topsecret","lease_token":"ya29.xyz"} eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig',
+      'Authorization: Bearer sk-abcdef123456 Authorization: Basic dXNlcjpwYXNz x-tako-bridge-secret: deadbeef1234 x-tako-handshake-token: cafebabe5678 x-api-key: my-key-999 https://alice:SuperSecretPass@proxy.corp.local:8080/path?key=AIzaSySecret12345&pass=p123 token=ya29.tako-seat.secret99 {"api_key":"topsecret","lease_token":"ya29.xyz","client_secret":"cs123","password":"pw456","key":"jk789"} eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig',
     );
-    expect(scrubbed).not.toContain("sk-abcdef123456");
-    expect(scrubbed).not.toContain("ya29.tako-seat.secret99");
-    expect(scrubbed).not.toContain("topsecret");
-    expect(scrubbed).not.toContain("ya29.xyz");
-    expect(scrubbed).not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(scrubbed).toContain("[REDACTED]");
     expect(scrubbed).toContain("[JWT_REDACTED]");
+    for (const secret of [
+      "sk-abcdef123456", "dXNlcjpwYXNz", "deadbeef1234", "cafebabe5678", "my-key-999",
+      "SuperSecretPass", "AIzaSySecret12345", "p123", "ya29.tako-seat.secret99",
+      "topsecret", "ya29.xyz", "cs123", "pw456", "jk789", "eyJhbGciOiJIUzI1NiJ9",
+    ]) expect(scrubbed).not.toContain(secret);
+
+    // Detached daemon stderr pipe guard prevents EPIPE crash when parent destroys stderr pipe.
+    const epipeProc = spawn(
+      process.execPath,
+      [
+        "-e",
+        `import { installDaemonPipeErrorGuards } from ${JSON.stringify(join(import.meta.dir, "..", "src", "clients", "agy-seat", "shared-bridge-spawn.ts"))};
+installDaemonPipeErrorGuards();
+process.stdin.once("data", () => {
+  process.stderr.write("after-pipe-destroyed\\n");
+  setTimeout(() => process.exit(0), 60);
+});`,
+      ],
+      { stdio: ["pipe", "ignore", "pipe"] },
+    );
+    childPids.push(epipeProc.pid!);
+    epipeProc.stderr?.destroy();
+    epipeProc.stdin?.write("go\n");
+    const epipeExit = await new Promise<number | null>((res) => epipeProc.once("exit", (code) => res(code)));
+    expect(epipeExit).toBe(0);
   });
 });

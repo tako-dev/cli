@@ -12,10 +12,12 @@ import { PLACEHOLDER_ACCESS_PREFIX } from "./storage";
 import { canonicalizeSeatPath } from "./ownership";
 import {
   formatTimeoutDuration, resolveSeatControlFetch, SEAT_ACQUIRE_TIMEOUT_MS, SEAT_HALL_TIMEOUT_MS,
-  SEAT_RELEASE_TIMEOUT_MS, SEAT_SWITCH_TIMEOUT_MS, seatFetchWithTimeout, type SeatRequestOptions,
+  SEAT_RELEASE_TIMEOUT_MS, SEAT_STATUS_TIMEOUT_MS, SEAT_SWITCH_TIMEOUT_MS, seatFetchWithTimeout,
+  type SeatRequestOptions,
 } from "./network";
 export {
-  SEAT_ACQUIRE_TIMEOUT_MS, SEAT_HALL_TIMEOUT_MS, SEAT_RELEASE_TIMEOUT_MS, SEAT_SWITCH_TIMEOUT_MS, type SeatRequestOptions,
+  SEAT_ACQUIRE_TIMEOUT_MS, SEAT_HALL_TIMEOUT_MS, SEAT_RELEASE_TIMEOUT_MS,
+  SEAT_STATUS_TIMEOUT_MS, SEAT_SWITCH_TIMEOUT_MS, type SeatRequestOptions,
 };
 export {
   checkSeatAccess, SEAT_ACCESS_TIMEOUT_MS, SEAT_ACCESS_RETRY_DELAY_MS,
@@ -384,7 +386,7 @@ async function requestSeatJson<T>(
   opts?: SeatRequestOptions,
 ): Promise<T> {
   const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
-  const resp = await seatFetchWithTimeout(
+  return await seatFetchWithTimeout<T>(
     `${gatewayUrl.replace(/\/+$/, "")}${path}`,
     { ...init, redirect: "manual" },
     {
@@ -393,10 +395,12 @@ async function requestSeatJson<T>(
       signal: opts?.signal,
       createTimeoutError: (ms) =>
         new SeatGatewayError(504, "GATEWAY_TIMEOUT", `${timeoutLabel}（${formatTimeoutDuration(ms)}），请检查网络或代理设置`),
+      consume: async (resp) => {
+        if (!resp.ok) throw await parseError(resp);
+        return (await resp.json()) as T;
+      },
     },
   );
-  if (!resp.ok) throw await parseError(resp);
-  return (await resp.json()) as T;
 }
 
 export async function acquireSeat(
@@ -429,17 +433,18 @@ export async function getMySeat(
   provider?: "gemini" | "gpt" | "all",
   fetchFn: typeof fetch = fetch,
   signal?: AbortSignal,
+  opts?: SeatRequestOptions,
 ): Promise<SeatStatusResponse> {
   const qs = provider ? `?provider=${encodeURIComponent(provider)}` : "";
-  const effectiveFetch = resolveSeatControlFetch(gatewayUrl, fetchFn);
-  const resp = await effectiveFetch(`${gatewayUrl.replace(/\/+$/, "")}/api/v1/leases/me${qs}`, {
-    method: "GET",
-    redirect: "manual",
-    headers: { Authorization: `Bearer ${takoToken}` },
-    ...(signal ? { signal } : {}),
-  });
-  if (!resp.ok) throw await parseError(resp);
-  return (await resp.json()) as SeatStatusResponse;
+  return requestSeatJson<SeatStatusResponse>(
+    gatewayUrl,
+    `/api/v1/leases/me${qs}`,
+    { method: "GET", headers: { Authorization: `Bearer ${takoToken}` } },
+    SEAT_STATUS_TIMEOUT_MS,
+    "查询坐席状态超时",
+    fetchFn,
+    { timeoutMs: opts?.timeoutMs, signal: signal ?? opts?.signal },
+  );
 }
 
 export async function getCarpoolHall(

@@ -49,8 +49,10 @@ import {
   type AttachedSessionEntry,
   type DaemonInitConfig,
 } from "./shared-bridge-protocol";
+import { installDaemonPipeErrorGuards } from "./shared-bridge-spawn";
 
 export async function runSharedBridgeDaemon(): Promise<number> {
+  installDaemonPipeErrorGuards();
   const { rawConfig, takoToken, handshakeUrl, handshakeToken } = consumeDaemonBootstrapEnv();
 
   const notifyFailure = async (err: unknown): Promise<number> => {

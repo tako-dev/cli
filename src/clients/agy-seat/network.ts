@@ -15,6 +15,7 @@ export const SEAT_ACQUIRE_TIMEOUT_MS = 12_000;
 export const SEAT_SWITCH_TIMEOUT_MS = 12_000;
 export const SEAT_RELEASE_TIMEOUT_MS = 6_000;
 export const SEAT_HALL_TIMEOUT_MS = 8_000;
+export const SEAT_STATUS_TIMEOUT_MS = 8_000;
 
 export interface SeatRequestOptions {
   timeoutMs?: number;
@@ -27,10 +28,11 @@ export function formatTimeoutDuration(timeoutMs: number): string {
 }
 
 /**
- * Executes a control-plane fetch bounded by both AbortSignal and an explicit wall-clock timer
- * so hung sockets or non-abort-aware transports/mocks cannot stall callers indefinitely.
+ * Executes a control-plane fetch (and optional response body consumption) bounded by both
+ * AbortSignal and a single explicit wall-clock timer so hung sockets, non-abort-aware
+ * transports/mocks, or slow-drip response bodies cannot stall callers indefinitely.
  */
-export async function seatFetchWithTimeout(
+export async function seatFetchWithTimeout<T = Response>(
   url: string,
   init: RequestInit,
   opts: {
@@ -38,8 +40,9 @@ export async function seatFetchWithTimeout(
     fetchFn: typeof fetch;
     signal?: AbortSignal;
     createTimeoutError: (timeoutMs: number) => Error;
+    consume?: (resp: Response) => Promise<T>;
   },
-): Promise<Response> {
+): Promise<T> {
   const timeoutMs = opts.timeoutMs;
   const ac = new AbortController();
   const extSignal = opts.signal;
@@ -50,7 +53,7 @@ export async function seatFetchWithTimeout(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onExternalAbort: (() => void) | undefined;
 
-  const racePromise = new Promise<Response>((resolveRace, rejectRace) => {
+  const racePromise = new Promise<T>((resolveRace, rejectRace) => {
     timer = setTimeout(() => {
       timedOut = true;
       const err = opts.createTimeoutError(timeoutMs);
@@ -68,8 +71,14 @@ export async function seatFetchWithTimeout(
       extSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
-    const fetchPromise = Promise.resolve().then(() => opts.fetchFn(url, { ...init, signal: ac.signal }));
-    fetchPromise.then(resolveRace, rejectRace);
+    const workPromise = Promise.resolve().then(async () => {
+      const resp = await opts.fetchFn(url, { ...init, signal: ac.signal });
+      if (opts.consume) {
+        return await opts.consume(resp);
+      }
+      return resp as unknown as T;
+    });
+    workPromise.then(resolveRace, rejectRace);
   });
 
   try {
