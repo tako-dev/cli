@@ -218,7 +218,9 @@ describe("startResidentSeatDaemon lifecycle & resilience", () => {
       expect(healthRaw).not.toContain(secret);
       expect(logs.join("\n")).not.toContain(secret);
     }
-    expect(statSync(handle.leaseFile).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(statSync(handle.leaseFile).mode & 0o777).toBe(0o600);
+    }
 
     const p = tokenPaths(home, stateDir);
     const cli = JSON.parse(readFileSync(p.cliTokenPath, "utf8")) as Record<string, any>;
@@ -310,14 +312,17 @@ describe("startResidentSeatDaemon lifecycle & resilience", () => {
     expect(handle.getStatusSnapshot().ready).toBe(false);
   });
 
-  it("repairs missing/empty/corrupt/non-placeholder files idempotently without overwriting healthy ones", async () => {
+  it("normalizes placeholder files, protects personal OAuth tokens (even without email), and skips healthy ones", async () => {
     const home = makeTempDir();
     const stateDir = join(home, "state");
     const p = tokenPaths(home, stateDir);
     mkdirSync(dirname(p.cliTokenPath), { recursive: true, mode: 0o700 });
     writeFileSync(p.cliTokenPath, "{not-json", { mode: 0o600 });
-    writeFileSync(p.cliUnifiedTokenPath, "", { mode: 0o600 });
-    writeFileSync(p.hubTokenPath, JSON.stringify({ token: { access_token: "ya29.personal-oauth" } }), { mode: 0o600 });
+    // Placeholder missing unified/expires_in -> must normalize
+    writeFileSync(p.cliUnifiedTokenPath, JSON.stringify({ token: { access_token: `${PLACEHOLDER_ACCESS_PREFIX}old`, expiry: "2099-01-01T00:00:00Z" }, id_token_email: "old@shiroha.tech" }), { mode: 0o600 });
+    // Real personal OAuth token without id_token_email -> must be protected and untouched
+    const personalRaw = JSON.stringify({ token: { access_token: "ya29.personal-oauth-no-email" }, auth_method: "consumer" });
+    writeFileSync(p.hubTokenPath, personalRaw, { mode: 0o600 });
 
     const mockFetch = (async (url: string | URL | Request) =>
       String(url).endsWith("/api/v1/leases/acquire")
@@ -331,14 +336,62 @@ describe("startResidentSeatDaemon lifecycle & resilience", () => {
     );
     handles.push(handle);
 
-    expect((JSON.parse(readFileSync(p.cliTokenPath, "utf8")) as any).id_token_email).toBe("allow1@shiroha.tech");
-    expect((JSON.parse(readFileSync(p.cliUnifiedTokenPath, "utf8")) as any).unified).toBe(true);
-    expect((JSON.parse(readFileSync(p.hubTokenPath, "utf8")) as any).token.access_token.startsWith(PLACEHOLDER_ACCESS_PREFIX)).toBe(true);
+    const cli = JSON.parse(readFileSync(p.cliTokenPath, "utf8")) as Record<string, any>;
+    const unified = JSON.parse(readFileSync(p.cliUnifiedTokenPath, "utf8")) as Record<string, any>;
+    expect(cli.id_token_email).toBe("allow1@shiroha.tech");
+    expect("unified" in cli).toBe(false);
+    expect(unified.unified).toBe(true);
+    expect(unified.token.expires_in).toBe(3599);
+    expect(unified.auth_method).toBe("consumer");
+    expect(readFileSync(p.hubTokenPath, "utf8")).toBe(personalRaw);
 
     const past = new Date("2024-01-01T00:00:00Z");
     utimesSync(p.cliTokenPath, past, past);
     handle.ensurePlaceholders();
     expect(statSync(p.cliTokenPath).mtimeMs).toBe(past.getTime());
+  });
+
+  it("releases late in-flight acquire on shutdown without writing lease.json or ready=true", async () => {
+    const home = makeTempDir();
+    const stateDir = join(home, "state");
+    let acquireCalls = 0;
+    const releasedTokens: string[] = [];
+    let releaseLateAcquire!: () => void;
+    const lateAcquireGate = new Promise<void>((r) => { releaseLateAcquire = r; });
+
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/api/v1/leases/acquire")) {
+        acquireCalls += 1;
+        if (acquireCalls === 1) return new Response(JSON.stringify(makeLeaseResp({ lease_token: `${PLACEHOLDER_ACCESS_PREFIX}first` })), { status: 200 });
+        await lateAcquireGate;
+        return new Response(JSON.stringify(makeLeaseResp({ lease_token: `${PLACEHOLDER_ACCESS_PREFIX}late-second` })), { status: 200 });
+      }
+      if (String(url).endsWith("/api/v1/leases/release")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (typeof body.lease_token === "string") releasedTokens.push(body.lease_token);
+        return new Response(JSON.stringify({ ok: true, released: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const handle = await startResidentSeatDaemon(
+      parseSeatArgs(["--state-dir", stateDir, "--no-placeholders"]),
+      makeCreds(home, "http://127.0.0.1:9", "sk-test"),
+      { fetchFn: mockFetch, registerSignals: false, reacquireCooldownMs: 0, log: () => {} },
+    );
+    handles.push(handle);
+
+    const pending = handle.ensureLease({ force: true, invalidateCurrent: true });
+    await waitFor(() => acquireCalls === 2, 1_000);
+    const shuttingDown = handle.shutdown("SIGTERM");
+    releaseLateAcquire();
+    expect(await pending).toBe(false);
+    await shuttingDown;
+    handles.pop();
+
+    expect(releasedTokens).toContain(`${PLACEHOLDER_ACCESS_PREFIX}late-second`);
+    expect(existsSync(handle.leaseFile)).toBe(false);
+    expect((JSON.parse(readFileSync(handle.statusFile, "utf8")) as Record<string, unknown>).ready).toBe(false);
   });
 
   it("reacquires singleflight on 401/503 lease-invalid markers and counts gateway seat switches", async () => {
@@ -367,11 +420,14 @@ describe("startResidentSeatDaemon lifecycle & resilience", () => {
     const gwPort = (mockGateway.address() as net.AddressInfo).port;
 
     let acquireCount = 0;
+    let acquireCompleted = 0;
     const mockFetch = (async (url: string | URL | Request) => {
       if (String(url).endsWith("/api/v1/leases/acquire")) {
         acquireCount += 1;
+        const seq = acquireCount;
         await new Promise((r) => setTimeout(r, 40));
-        return new Response(JSON.stringify(makeLeaseResp({ lease_id: 200 + acquireCount, lease_token: `${PLACEHOLDER_ACCESS_PREFIX}tok-${acquireCount}` })), { status: 200 });
+        acquireCompleted = seq;
+        return new Response(JSON.stringify(makeLeaseResp({ lease_id: 200 + seq, lease_token: `${PLACEHOLDER_ACCESS_PREFIX}tok-${seq}` })), { status: 200 });
       }
       return new Response(JSON.stringify({ ok: true, released: true }), { status: 200 });
     }) as typeof fetch;
@@ -379,7 +435,7 @@ describe("startResidentSeatDaemon lifecycle & resilience", () => {
     const handle = await startResidentSeatDaemon(
       parseSeatArgs(["--state-dir", join(home, "state"), "--no-placeholders"]),
       makeCreds(home, `http://127.0.0.1:${gwPort}`, "sk-test"),
-      { fetchFn: mockFetch, registerSignals: false, log: () => {} },
+      { fetchFn: mockFetch, registerSignals: false, reacquireCooldownMs: 80, log: () => {} },
     );
     handles.push(handle);
 
@@ -389,12 +445,17 @@ describe("startResidentSeatDaemon lifecycle & resilience", () => {
 
     mode = "503-expired";
     await Promise.all([sendViaBridge(handle.port, handle.caCertPath), sendViaBridge(handle.port, handle.caCertPath)]);
-    await waitFor(() => acquireCount === 2 && handle.getStatusSnapshot().ready === true, 3_000);
+    await waitFor(() => acquireCompleted === 2 && handle.getStatusSnapshot().ready === true, 3_000);
     expect(acquireCount).toBe(2);
 
+    // Immediate repeated 401 within cooldown must NOT storm /api/v1/leases/acquire
     mode = "401-expired";
     expect(await sendViaBridge(handle.port, handle.caCertPath)).toBe(401);
-    await waitFor(() => acquireCount === 3 && handle.getStatusSnapshot().ready === true, 3_000);
+    expect(acquireCount).toBe(2);
+
+    await new Promise((r) => setTimeout(r, 95));
+    expect(await sendViaBridge(handle.port, handle.caCertPath)).toBe(401);
+    await waitFor(() => acquireCompleted === 3 && handle.getStatusSnapshot().ready === true, 3_000);
 
     mode = "ok";
     expect(await sendViaBridge(handle.port, handle.caCertPath)).toBe(200);
@@ -467,7 +528,12 @@ describe("startResidentSeatDaemon lifecycle & resilience", () => {
       } finally {
         const exited = new Promise<number | null>((r) => child.once("exit", (code) => r(code)));
         child.kill("SIGTERM");
-        expect(await exited).toBe(0);
+        const exitCode = await exited;
+        if (process.platform === "win32") {
+          expect(exitCode === 0 || exitCode === null).toBe(true);
+        } else {
+          expect(exitCode).toBe(0);
+        }
       }
     }
   });

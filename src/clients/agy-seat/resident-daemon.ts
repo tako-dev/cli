@@ -28,9 +28,12 @@ import {
 const DEFAULT_RENEW_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_RETRY_INTERVAL_MS = 30_000;
 const DEFAULT_HEARTBEAT_MS = 10_000;
+const DEFAULT_REACQUIRE_COOLDOWN_MS = 5_000;
 const RELEASE_HARD_TIMEOUT_MS = 6_000;
 const DEFAULT_PLACEHOLDER_EMAIL = "tako-seat@shiroha.tech";
 const FALLBACK_PLACEHOLDER_TOKEN = `${PLACEHOLDER_ACCESS_PREFIX}resident-placeholder`;
+const PLACEHOLDER_EXPIRY = "2099-01-01T00:00:00Z";
+const PLACEHOLDER_EXPIRES_IN = 3599;
 const LEASE_INVALID_MARKERS = [
   "TAKO_SEAT_LEASE_EXPIRED_OR_REVOKED",
   "TAKO_ACCOUNT_NOT_ACTIVE_REACQUIRE_SEAT",
@@ -76,6 +79,7 @@ export interface ResidentSeatDaemonOptions {
   onExit?: (code: number) => void;
   registerSignals?: boolean;
   releaseTimeoutMs?: number;
+  reacquireCooldownMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -169,24 +173,44 @@ function firstAllowedEmail(env: Record<string, string | undefined>): string {
   return raw ? (raw.split(/[,;\s]+/).map((s) => s.trim()).find(Boolean) ?? "") : "";
 }
 
-function isHealthyPlaceholderFile(filePath: string, expectUnified: boolean): boolean {
+type PlaceholderInspection = "healthy" | "needs_write" | "protected_personal";
+
+function inspectPlaceholderFile(filePath: string, expectUnified: boolean): PlaceholderInspection {
   try {
-    if (!existsSync(filePath)) return false;
+    if (!existsSync(filePath)) return "needs_write";
     const raw = readFileSync(filePath, "utf8");
-    if (!raw.trim()) return false;
+    if (!raw.trim()) return "needs_write";
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || (expectUnified && parsed.unified !== true)) return false;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "needs_write";
     const tok = parsed.token && typeof parsed.token === "object" ? (parsed.token as Record<string, unknown>) : null;
-    if (!tok) return false;
-    const access = typeof tok.access_token === "string" ? tok.access_token : "";
-    const refresh = typeof tok.refresh_token === "string" ? tok.refresh_token : "";
-    return access.startsWith(PLACEHOLDER_ACCESS_PREFIX) || refresh === PLACEHOLDER_REFRESH_TOKEN;
+    const access = (
+      typeof tok?.access_token === "string" ? tok.access_token
+        : typeof parsed.access_token === "string" ? parsed.access_token : ""
+    ).trim();
+    const refresh = typeof tok?.refresh_token === "string" ? tok.refresh_token.trim() : "";
+
+    // Protect any real personal Google OAuth token (even if id_token_email is missing).
+    if (access && !access.startsWith(PLACEHOLDER_ACCESS_PREFIX)) return "protected_personal";
+    if (!tok || (!access.startsWith(PLACEHOLDER_ACCESS_PREFIX) && refresh !== PLACEHOLDER_REFRESH_TOKEN)) {
+      return "needs_write";
+    }
+    const emailOk = typeof parsed.id_token_email === "string" && parsed.id_token_email.trim().length > 0;
+    const expiryOk = typeof tok.expiry === "string" && tok.expiry.trim().length > 0;
+    const expiresInOk = tok.expires_in === PLACEHOLDER_EXPIRES_IN;
+    const authMethodOk = parsed.auth_method === "consumer";
+    const unifiedOk = expectUnified ? parsed.unified === true : !("unified" in parsed);
+    return emailOk && expiryOk && expiresInOk && authMethodOk && unifiedOk ? "healthy" : "needs_write";
   } catch {
-    return false;
+    return "needs_write";
   }
 }
 
-function ensurePlaceholderFiles(placeholderHome: string, leaseToken: string | undefined, email: string): void {
+function ensurePlaceholderFiles(
+  placeholderHome: string,
+  leaseToken: string | undefined,
+  email: string,
+  onProtected?: (filePath: string) => void,
+): void {
   const p = tokenPaths(placeholderHome, "");
   const effectiveToken = leaseToken?.startsWith(PLACEHOLDER_ACCESS_PREFIX) ? leaseToken : FALLBACK_PLACEHOLDER_TOKEN;
   const baseObj = {
@@ -194,8 +218,8 @@ function ensurePlaceholderFiles(placeholderHome: string, leaseToken: string | un
       access_token: effectiveToken,
       token_type: "Bearer",
       refresh_token: PLACEHOLDER_REFRESH_TOKEN,
-      expiry: "2099-01-01T00:00:00Z",
-      expires_in: 3599,
+      expiry: PLACEHOLDER_EXPIRY,
+      expires_in: PLACEHOLDER_EXPIRES_IN,
     },
     auth_method: "consumer",
     id_token_email: email || DEFAULT_PLACEHOLDER_EMAIL,
@@ -206,7 +230,12 @@ function ensurePlaceholderFiles(placeholderHome: string, leaseToken: string | un
     { path: p.hubTokenPath, unified: false },
   ];
   for (const t of targets) {
-    if (isHealthyPlaceholderFile(t.path, t.unified)) continue;
+    const state = inspectPlaceholderFile(t.path, t.unified);
+    if (state === "healthy") continue;
+    if (state === "protected_personal") {
+      onProtected?.(t.path);
+      continue;
+    }
     atomicWriteFile(t.path, JSON.stringify(t.unified ? { ...baseObj, unified: true } : baseObj, null, 2) + "\n", 0o600);
   }
 }
@@ -222,6 +251,31 @@ function isLeaseNotExpired(lease: PersistedDaemonLease | null): boolean {
   if (!lease?.lease_token) return false;
   const expMs = Date.parse(lease.expires_at);
   return !Number.isFinite(expMs) || expMs > Date.now() + 30_000;
+}
+
+async function releaseBestEffort(
+  gatewayUrl: string,
+  takoToken: string,
+  leaseToken: string,
+  fetchFn: typeof fetch,
+  timeoutMs: number,
+): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    await Promise.race([
+      releaseSeat(gatewayUrl, takoToken, { leaseToken, provider: "gemini" }, fetchFn, {
+        timeoutMs,
+        signal: controller.signal,
+      }),
+      new Promise<void>((res) => { const t = setTimeout(res, timeoutMs); t.unref?.(); }),
+    ]);
+  } catch {
+    // best-effort release
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function startResidentSeatDaemon(
@@ -247,6 +301,7 @@ export async function startResidentSeatDaemon(
   const renewIntervalMs = flags.renewIntervalMs ?? DEFAULT_RENEW_INTERVAL_MS;
   const retryIntervalMs = flags.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
   const heartbeatMs = flags.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
+  const reacquireCooldownMs = opts.reacquireCooldownMs ?? DEFAULT_REACQUIRE_COOLDOWN_MS;
   const releaseTimeoutMs = opts.releaseTimeoutMs ?? RELEASE_HARD_TIMEOUT_MS;
   const cliVersion = currentBridgeCliVersion() ?? "";
   const ca = SeatLocalCA.loadOrCreate(join(stateDir, "ca"));
@@ -255,6 +310,7 @@ export async function startResidentSeatDaemon(
   let activeLeaseTokenHash = activeLease ? sha256Hex(activeLease.lease_token) : "";
   let switchesObserved = 0;
   let lastError = "";
+  let lastInvalidReacquireAtMs = 0;
   let shuttingDown = false;
   let closed = false;
   let inFlightLease: Promise<boolean> | null = null;
@@ -263,6 +319,7 @@ export async function startResidentSeatDaemon(
   let renewTimer: ReturnType<typeof setInterval> | null = null;
   let retryTimer: ReturnType<typeof setInterval> | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  const warnedProtectedPaths = new Set<string>();
   let resolveExited!: (code: number) => void;
   const exited = new Promise<number>((res) => { resolveExited = res; });
 
@@ -275,7 +332,12 @@ export async function startResidentSeatDaemon(
   const ensurePlaceholders = (): void => {
     if (flags.noPlaceholders || shuttingDown) return;
     try {
-      ensurePlaceholderFiles(placeholderHome, activeLease?.lease_token, resolvePlaceholderEmail());
+      ensurePlaceholderFiles(placeholderHome, activeLease?.lease_token, resolvePlaceholderEmail(), (filePath) => {
+        if (!warnedProtectedPaths.has(filePath)) {
+          warnedProtectedPaths.add(filePath);
+          log(`protected personal oauth token skipped: ${filePath}`);
+        }
+      });
     } catch (err) {
       lastError = `PLACEHOLDER_ERROR: ${formatSafeError(err, currentSecrets())}`;
       log(lastError);
@@ -348,27 +410,47 @@ export async function startResidentSeatDaemon(
       client_os: clientOs,
       device_fingerprint: deviceFingerprint,
       lease_token: reuseToken || undefined,
-    }, fetchFn);
+    }, fetchFn, { timeoutMs: releaseTimeoutMs });
 
   const ensureLease = async (leaseOpts: { force?: boolean; invalidateCurrent?: boolean } = {}): Promise<boolean> => {
     if (shuttingDown) return false;
     if (inFlightLease) return inFlightLease;
     if (!leaseOpts.force && activeLease && isLeaseNotExpired(activeLease)) return true;
+    if (leaseOpts.invalidateCurrent && reacquireCooldownMs > 0 && Date.now() - lastInvalidReacquireAtMs < reacquireCooldownMs) {
+      return false;
+    }
+    if (leaseOpts.invalidateCurrent) lastInvalidReacquireAtMs = Date.now();
 
     const doAcquire = async (): Promise<boolean> => {
       const takoToken = readToken();
       if (!takoToken) { lastError = "MISSING_TAKO_TOKEN"; writeStatus(); return false; }
       const persisted = readPersistedLease(leaseFile);
       const staleToken = activeLease?.lease_token || persisted?.lease_token || undefined;
-      if (leaseOpts.invalidateCurrent) { activeLease = null; activeLeaseTokenHash = ""; bridge?.updateLeaseToken(undefined); }
       try {
-        applyAcquiredLease(await requestAcquire(takoToken, leaseOpts.invalidateCurrent ? undefined : staleToken));
+        const acquired = await requestAcquire(takoToken, leaseOpts.invalidateCurrent ? undefined : staleToken);
+        if (shuttingDown) {
+          await releaseBestEffort(creds.gatewayUrl, takoToken, acquired.lease_token, fetchFn, releaseTimeoutMs);
+          return false;
+        }
+        applyAcquiredLease(acquired);
         return true;
       } catch (err) {
+        if (shuttingDown) return false;
         if (err instanceof SeatGatewayError && err.status === 409 && staleToken) {
-          try { applyAcquiredLease(await requestAcquire(takoToken, staleToken)); return true; } catch (retryErr) { err = retryErr; }
+          try {
+            const retried = await requestAcquire(takoToken, staleToken);
+            if (shuttingDown) {
+              await releaseBestEffort(creds.gatewayUrl, takoToken, retried.lease_token, fetchFn, releaseTimeoutMs);
+              return false;
+            }
+            applyAcquiredLease(retried);
+            return true;
+          } catch (retryErr) {
+            if (shuttingDown) return false;
+            err = retryErr;
+          }
         }
-        if (err instanceof SeatGatewayError && err.status === 403) clearPersistedLease();
+        if (err instanceof SeatGatewayError && (err.status === 401 || err.status === 403)) clearPersistedLease();
         lastError = formatSafeError(err, currentSecrets());
         log(`lease acquire failed: ${lastError}`);
         writeStatus();
@@ -443,25 +525,15 @@ export async function startResidentSeatDaemon(
       detachSignals();
       clearTimers();
       writeStatus();
-
+      if (inFlightLease) {
+        await Promise.race([
+          inFlightLease.catch(() => false),
+          new Promise<void>((res) => { const t = setTimeout(res, releaseTimeoutMs); t.unref?.(); }),
+        ]);
+      }
       const leaseToRelease = activeLease?.lease_token || readPersistedLease(leaseFile)?.lease_token;
       if (leaseToRelease) {
-        const controller = new AbortController();
-        const releaseTimer = setTimeout(() => controller.abort(), releaseTimeoutMs);
-        releaseTimer.unref?.();
-        try {
-          await Promise.race([
-            releaseSeat(creds.gatewayUrl, readToken(), { leaseToken: leaseToRelease, provider: "gemini" }, fetchFn, {
-              timeoutMs: releaseTimeoutMs,
-              signal: controller.signal,
-            }),
-            new Promise<void>((res) => { const t = setTimeout(res, releaseTimeoutMs); t.unref?.(); }),
-          ]);
-        } catch {
-          // best-effort release on shutdown
-        } finally {
-          clearTimeout(releaseTimer);
-        }
+        await releaseBestEffort(creds.gatewayUrl, readToken(), leaseToRelease, fetchFn, releaseTimeoutMs);
         clearPersistedLease();
       }
       if (bridge) await bridge.close().catch(() => {});
@@ -499,7 +571,9 @@ export async function runResidentSeatDaemon(
     const handle = await startResidentSeatDaemon(flags, creds, opts);
     return await handle.exited;
   } catch (err) {
-    process.stderr?.write?.(`[tako-seat-daemon] fatal: ${sanitizeDaemonStderr(err instanceof Error ? err.message : String(err))}\n`);
+    const secrets = [readTrimmedFile(flags.tokenFile), readTrimmedFile(flags.inviteFile), flags.token ?? "", flags.invite ?? "", creds.token ?? ""].filter(Boolean);
+    const msg = redactSecretValues(err instanceof Error ? err.message : String(err), secrets);
+    process.stderr?.write?.(`[tako-seat-daemon] fatal: ${msg}\n`);
     return 1;
   }
 }
