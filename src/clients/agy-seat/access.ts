@@ -211,6 +211,7 @@ export async function checkSeatAccess(
   const attemptOnce = async (): Promise<SeatAccessResponse> => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
     try {
       const resp = await effectiveFetch(`${normalizedGateway}/api/v1/carpool/access`, {
         method: "GET",

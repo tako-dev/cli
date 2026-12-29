@@ -6,6 +6,13 @@ const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 const MAX_HEADER_BYTES = 128 * 1024;
 const MAX_CHUNK_LINE_BYTES = 16 * 1024;
 const MAX_TRAILER_BYTES = 64 * 1024;
+export const DEFAULT_DIRECT_HTTP_IDLE_TIMEOUT_MS = 30_000;
+export const DEFAULT_DIRECT_HTTP_MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+export interface DirectNodeFetchOptions extends RequestInit {
+  idleTimeoutMs?: number;
+  maxResponseBytes?: number;
+}
 
 function stripIpv6Brackets(host: string): string {
   return host.replace(/^\[|\]$/g, "");
@@ -68,6 +75,7 @@ async function resolveRequestBody(
 function decodeResponseBody(
   buf: Buffer,
   encodingValues: string[] | undefined,
+  maxOutputBytes: number,
 ): { body: Buffer; decoded: boolean } {
   if (buf.length === 0 || !encodingValues?.length) return { body: buf, decoded: false };
   const encodings = encodingValues
@@ -79,18 +87,32 @@ function decodeResponseBody(
   if (!encodings.every((e) => e === "gzip" || e === "x-gzip" || e === "deflate" || e === "br")) {
     return { body: buf, decoded: false };
   }
+  const zlibOpts = { maxOutputLength: maxOutputBytes };
   let current = buf;
   for (const enc of encodings.reverse()) {
-    if (enc === "gzip" || enc === "x-gzip") {
-      current = gunzipSync(current);
-    } else if (enc === "deflate") {
-      try {
-        current = inflateSync(current);
-      } catch {
-        current = inflateRawSync(current);
+    try {
+      if (enc === "gzip" || enc === "x-gzip") {
+        current = gunzipSync(current, zlibOpts);
+      } else if (enc === "deflate") {
+        try {
+          current = inflateSync(current, zlibOpts);
+        } catch (inflateErr) {
+          if ((inflateErr as NodeJS.ErrnoException)?.code === "ERR_BUFFER_TOO_LARGE") {
+            throw inflateErr;
+          }
+          current = inflateRawSync(current, zlibOpts);
+        }
+      } else {
+        current = brotliDecompressSync(current, zlibOpts);
       }
-    } else {
-      current = brotliDecompressSync(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ERR_BUFFER_TOO_LARGE") {
+        throw new Error(`HTTP response body exceeds maximum allowed size (${maxOutputBytes} bytes)`);
+      }
+      throw err;
+    }
+    if (current.length > maxOutputBytes) {
+      throw new Error(`HTTP response body exceeds maximum allowed size (${maxOutputBytes} bytes)`);
     }
   }
   return { body: current, decoded: true };
@@ -151,6 +173,12 @@ class ChunkedBodyDecoder {
   private readonly chunks: Buffer[] = [];
   private state: "size" | "data" | "data-crlf" | "trailers" | "done" = "size";
   private remaining = 0;
+  private totalBytes = 0;
+  private readonly maxBodyBytes: number;
+
+  constructor(maxBodyBytes = DEFAULT_DIRECT_HTTP_MAX_BODY_BYTES) {
+    this.maxBodyBytes = maxBodyBytes;
+  }
 
   feed(input: Buffer): boolean {
     if (input.length > 0) this.buf = this.buf.length > 0 ? Buffer.concat([this.buf, input]) : input;
@@ -167,6 +195,9 @@ class ChunkedBodyDecoder {
         if (!/^[0-9a-fA-F]+$/.test(sizeHex)) throw new Error(`Malformed HTTP chunk size: ${sizeHex.slice(0, 32)}`);
         const size = Number.parseInt(sizeHex, 16);
         if (!Number.isSafeInteger(size) || size < 0) throw new Error("HTTP chunk size out of range");
+        if (this.totalBytes + size > this.maxBodyBytes) {
+          throw new Error(`HTTP response body exceeds maximum allowed size (${this.maxBodyBytes} bytes)`);
+        }
         if (size === 0) {
           this.state = "trailers";
         } else {
@@ -176,6 +207,10 @@ class ChunkedBodyDecoder {
       } else if (this.state === "data") {
         if (this.buf.length === 0) return false;
         const take = Math.min(this.buf.length, this.remaining);
+        this.totalBytes += take;
+        if (this.totalBytes > this.maxBodyBytes) {
+          throw new Error(`HTTP response body exceeds maximum allowed size (${this.maxBodyBytes} bytes)`);
+        }
         this.chunks.push(this.buf.subarray(0, take));
         this.buf = this.buf.subarray(take);
         this.remaining -= take;
@@ -261,7 +296,7 @@ function isChunkedTransfer(teValues: string[] | undefined): boolean {
  */
 export async function directNodeFetch(
   input: string | URL | Request,
-  init?: RequestInit,
+  init?: DirectNodeFetchOptions,
 ): Promise<Response> {
   const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
   const parsed = new URL(urlStr);
@@ -272,6 +307,8 @@ export async function directNodeFetch(
   const isHttps = parsed.protocol === "https:";
   const method = (init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
   const redirectMode = init?.redirect ?? (input instanceof Request ? input.redirect : undefined);
+  const idleTimeoutMs = init?.idleTimeoutMs ?? DEFAULT_DIRECT_HTTP_IDLE_TIMEOUT_MS;
+  const maxResponseBytes = init?.maxResponseBytes ?? DEFAULT_DIRECT_HTTP_MAX_BODY_BYTES;
   const rawHeaders = normalizeRequestHeaders(
     init?.headers ?? (input instanceof Request ? input.headers : undefined),
   );
@@ -310,6 +347,7 @@ export async function directNodeFetch(
       if (settled) return;
       settled = true;
       signal?.removeEventListener("abort", onAbort);
+      socket.setTimeout(0);
       socket.destroy();
       resolveResp(resp);
     };
@@ -318,9 +356,17 @@ export async function directNodeFetch(
       if (settled) return;
       settled = true;
       signal?.removeEventListener("abort", onAbort);
+      socket.setTimeout(0);
       socket.destroy();
       rejectResp(err);
     };
+
+    if (idleTimeoutMs > 0) {
+      socket.setTimeout(idleTimeoutMs);
+      socket.on("timeout", () => {
+        finishReject(new Error(`Direct HTTP socket idle timeout after ${idleTimeoutMs}ms`));
+      });
+    }
 
     const finalizeResponse = (rawBody: Buffer | null) => {
       if (!parsedHead) return finishReject(new Error("Missing parsed HTTP response head"));
@@ -333,7 +379,11 @@ export async function directNodeFetch(
         const nullBodyStatus = status === 204 || status === 205 || status === 304 || method === "HEAD";
         let payload: Buffer | null = null;
         if (!nullBodyStatus) {
-          const { body, decoded } = decodeResponseBody(rawBody ?? Buffer.alloc(0), headerMap.get("content-encoding"));
+          const { body, decoded } = decodeResponseBody(
+            rawBody ?? Buffer.alloc(0),
+            headerMap.get("content-encoding"),
+            maxResponseBytes,
+          );
           payload = body;
           if (decoded) {
             respHeaders.delete("content-encoding");
@@ -360,8 +410,12 @@ export async function directNodeFetch(
       }
       if (framing === "content-length") {
         if (chunk.length > 0) {
-          bodyChunks.push(chunk);
-          receivedBodyBytes += chunk.length;
+          const remaining = Math.max(0, expectedLength - receivedBodyBytes);
+          const bounded = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+          if (bounded.length > 0) {
+            bodyChunks.push(bounded);
+            receivedBodyBytes += bounded.length;
+          }
         }
         if (receivedBodyBytes >= expectedLength) {
           const merged = bodyChunks.length === 1 ? bodyChunks[0]! : Buffer.concat(bodyChunks);
@@ -369,7 +423,14 @@ export async function directNodeFetch(
         }
         return;
       }
-      if (chunk.length > 0) bodyChunks.push(chunk);
+      if (chunk.length > 0) {
+        receivedBodyBytes += chunk.length;
+        if (receivedBodyBytes > maxResponseBytes) {
+          finishReject(new Error(`HTTP response body exceeds maximum allowed size (${maxResponseBytes} bytes)`));
+          return;
+        }
+        bodyChunks.push(chunk);
+      }
     };
 
     const onAbort = () => finishReject(createAbortError(signal?.reason));
@@ -440,7 +501,7 @@ export async function directNodeFetch(
 
         if (isChunkedTransfer(head.headerMap.get("transfer-encoding"))) {
           framing = "chunked";
-          chunkDecoder = new ChunkedBodyDecoder();
+          chunkDecoder = new ChunkedBodyDecoder(maxResponseBytes);
           return feedBodyChunk(leftover);
         }
         let contentLength: number | null;
@@ -450,13 +511,18 @@ export async function directNodeFetch(
           return finishReject(err);
         }
         if (contentLength !== null) {
+          if (contentLength > maxResponseBytes) {
+            return finishReject(
+              new Error(`HTTP response body exceeds maximum allowed size (${maxResponseBytes} bytes)`),
+            );
+          }
           framing = "content-length";
           expectedLength = contentLength;
           if (expectedLength === 0) return finalizeResponse(Buffer.alloc(0));
           return feedBodyChunk(leftover);
         }
         framing = "eof";
-        if (leftover.length > 0) bodyChunks.push(leftover);
+        return feedBodyChunk(leftover);
       }
     });
 

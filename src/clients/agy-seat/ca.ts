@@ -121,35 +121,70 @@ function pemToDer(pem: string): Buffer {
   return Buffer.from(body, "base64");
 }
 
-function extractSpkiBitStringPayload(spkiDer: Buffer): Buffer {
+export interface DerTlv {
+  tag: number;
+  length: number;
+  contentStart: number;
+  end: number;
+}
+
+export function readDerTlv(buf: Buffer, offset: number): DerTlv {
+  if (!Number.isInteger(offset) || offset < 0 || offset + 2 > buf.length) {
+    throw new RangeError(`Malformed DER TLV at offset ${offset}: truncated header (buf.length=${buf.length})`);
+  }
+  const tag = buf[offset]!;
+  const firstLenByte = buf[offset + 1]!;
+  let contentStart = offset + 2;
+  let len: number;
+
+  if ((firstLenByte & 0x80) === 0) {
+    len = firstLenByte;
+  } else {
+    const numBytes = firstLenByte & 0x7f;
+    if (numBytes < 1 || numBytes > 4) {
+      throw new RangeError(`Malformed DER TLV at offset ${offset}: unsupported length byte count ${numBytes}`);
+    }
+    if (contentStart + numBytes > buf.length) {
+      throw new RangeError(
+        `Malformed DER TLV at offset ${offset}: truncated length field (need ${numBytes}, remaining=${buf.length - contentStart})`,
+      );
+    }
+    len = buf.readUIntBE(contentStart, numBytes);
+    contentStart += numBytes;
+  }
+
+  if (!Number.isSafeInteger(len) || len < 0 || contentStart + len > buf.length) {
+    throw new RangeError(
+      `Malformed DER TLV at offset ${offset}: content length ${len} exceeds buffer bounds (remaining=${buf.length - contentStart})`,
+    );
+  }
+  const end = contentStart + len;
+  return { tag, length: len, contentStart, end };
+}
+
+export function extractSpkiBitStringPayload(spkiDer: Buffer): Buffer {
   // Parse outer SEQUENCE { AlgorithmIdentifier, BIT STRING } to get raw public key bytes for SKI.
-  let off = 1;
-  let lenByte = spkiDer[off++]!;
-  if (lenByte & 0x80) off += lenByte & 0x7f;
-  // Skip AlgorithmIdentifier SEQUENCE
-  if (spkiDer[off] === 0x30) {
-    off++;
-    let algLen = spkiDer[off++]!;
-    if (algLen & 0x80) {
-      const n = algLen & 0x7f;
-      algLen = 0;
-      for (let i = 0; i < n; i++) algLen = (algLen << 8) | spkiDer[off++]!;
-    }
-    off += algLen;
+  const outer = readDerTlv(spkiDer, 0);
+  if (outer.tag !== 0x30) {
+    throw new RangeError(`Malformed SPKI DER: expected outer SEQUENCE (0x30), got 0x${outer.tag.toString(16)}`);
   }
-  // Read BIT STRING
-  if (spkiDer[off] === 0x03) {
-    off++;
-    let bsLen = spkiDer[off++]!;
-    if (bsLen & 0x80) {
-      const n = bsLen & 0x7f;
-      bsLen = 0;
-      for (let i = 0; i < n; i++) bsLen = (bsLen << 8) | spkiDer[off++]!;
-    }
-    // Skip unused-bits byte (0x00)
-    return spkiDer.subarray(off + 1, off + bsLen);
+  const alg = readDerTlv(spkiDer, outer.contentStart);
+  if (alg.tag !== 0x30 || alg.end > outer.end) {
+    throw new RangeError(`Malformed SPKI DER: expected AlgorithmIdentifier SEQUENCE (0x30) within outer SEQUENCE`);
   }
-  return spkiDer;
+  const bitString = readDerTlv(spkiDer, alg.end);
+  if (bitString.tag !== 0x03 || bitString.end > outer.end) {
+    throw new RangeError(`Malformed SPKI DER: expected BIT STRING (0x03) within outer SEQUENCE`);
+  }
+  if (bitString.length < 1) {
+    throw new RangeError("Malformed SPKI DER: BIT STRING missing unused-bits octet");
+  }
+  const unusedBits = spkiDer[bitString.contentStart]!;
+  if (unusedBits > 7) {
+    throw new RangeError(`Malformed SPKI DER: invalid BIT STRING unused-bits count ${unusedBits}`);
+  }
+  // Skip unused-bits byte (0x00)
+  return spkiDer.subarray(bitString.contentStart + 1, bitString.end);
 }
 
 function keyIdFromSpki(spkiDer: Buffer): Buffer {
@@ -199,46 +234,31 @@ function parseCaIssuer(certPem: string): { issuerCn: string; issuerOrg: string }
   }
 }
 
-function readDerTlv(buf: Buffer, offset: number): { tag: number; contentStart: number; end: number } | null {
-  if (offset + 2 > buf.length) return null;
-  const tag = buf[offset]!;
-  let len = buf[offset + 1]!;
-  let contentStart = offset + 2;
-  if (len & 0x80) {
-    const numBytes = len & 0x7f;
-    if (numBytes === 0 || numBytes > 4 || contentStart + numBytes > buf.length) return null;
-    len = 0;
-    for (let i = 0; i < numBytes; i++) {
-      len = (len << 8) | buf[contentStart + i]!;
-    }
-    contentStart += numBytes;
-  }
-  const end = contentStart + len;
-  if (end > buf.length) return null;
-  return { tag, contentStart, end };
-}
-
 function extractSubjectDer(certDer: Buffer): Buffer | undefined {
-  const cert = readDerTlv(certDer, 0);
-  if (!cert || cert.tag !== 0x30) return undefined;
-  const tbs = readDerTlv(certDer, cert.contentStart);
-  if (!tbs || tbs.tag !== 0x30) return undefined;
+  try {
+    const cert = readDerTlv(certDer, 0);
+    if (cert.tag !== 0x30) return undefined;
+    const tbs = readDerTlv(certDer, cert.contentStart);
+    if (tbs.tag !== 0x30 || tbs.end > cert.end) return undefined;
 
-  let off = tbs.contentStart;
-  let field = readDerTlv(certDer, off);
-  if (!field) return undefined;
-  if (field.tag === 0xa0) {
-    off = field.end;
-    field = readDerTlv(certDer, off);
-    if (!field) return undefined;
+    let off = tbs.contentStart;
+    let field = readDerTlv(certDer, off);
+    if (field.end > tbs.end) return undefined;
+    if (field.tag === 0xa0) {
+      off = field.end;
+      field = readDerTlv(certDer, off);
+      if (field.end > tbs.end) return undefined;
+    }
+    for (let i = 0; i < 4; i++) {
+      off = field.end;
+      field = readDerTlv(certDer, off);
+      if (field.end > tbs.end) return undefined;
+    }
+    if (field.tag !== 0x30) return undefined;
+    return Buffer.from(certDer.subarray(off, field.end));
+  } catch {
+    return undefined;
   }
-  for (let i = 0; i < 4; i++) {
-    off = field.end;
-    field = readDerTlv(certDer, off);
-    if (!field || field.end > tbs.end) return undefined;
-  }
-  if (field.tag !== 0x30) return undefined;
-  return Buffer.from(certDer.subarray(off, field.end));
 }
 
 function buildSignedCert(opts: {
