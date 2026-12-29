@@ -86,7 +86,7 @@ export interface ResidentSeatDaemonHandle {
   readonly exited: Promise<number>;
 }
 
-/** Unified canonical `hw-<32hex>` fingerprint scoped by profile when provided. */
+/** Builds the device fingerprint scoped by profile when provided (preserves legacy `tako-cli-<16hex>` and 32hex profile formats). */
 export function buildResidentDeviceFingerprint(profile: string | undefined, homeDir: string): string {
   return buildDeviceFingerprint(homeDir, { profile });
 }
@@ -313,8 +313,10 @@ export async function startResidentSeatDaemon(
   writeStatus();
   await ensureLease({ force: true, invalidateCurrent: false });
 
-  const shutdown = (reason = "SIGTERM"): Promise<void> =>
-    engine.shutdown(async () => {
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (reason = "SIGTERM"): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = engine.shutdown(async () => {
       log(`shutting down (${reason})`);
       writeStatus();
       const leaseToRelease = engine.currentLease?.leaseToken || readPersistedLease(leaseFile)?.lease_token;
@@ -333,6 +335,8 @@ export async function startResidentSeatDaemon(
       resolveExited(0);
       opts.onExit?.(0);
     });
+    return shutdownPromise;
+  };
 
   if (opts.registerSignals !== false) {
     engine.attachSignals((sig) => { void shutdown(sig); });
