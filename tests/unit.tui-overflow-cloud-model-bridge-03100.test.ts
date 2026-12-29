@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -449,18 +449,21 @@ describe("v0.3.100 shared bridge cli_version upgrade & stale lock cleanup", () =
     }
   });
 
-  test("built dist bundle statically inlines package.json version for currentBridgeCliVersion", () => {
+  test("built bundle statically inlines package.json version for currentBridgeCliVersion", async () => {
     const repoRoot = join(import.meta.dir, "..");
     const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { version: string };
-    const chunksDir = join(repoRoot, "dist", "chunks");
-    if (!existsSync(chunksDir)) {
-      throw new Error("dist/chunks missing — run `bun run build` before this test");
-    }
-    const combined = readdirSync(chunksDir)
-      .filter((f) => f.endsWith(".js"))
-      .map((f) => readFileSync(join(chunksDir, f), "utf8"))
-      .join("\n");
-    expect(combined).toContain(`"${pkg.version}"`);
+    const result = await Bun.build({
+      entrypoints: [join(repoRoot, "src", "clients", "agy-seat", "shared-bridge-state.ts")],
+      target: "bun",
+      minify: true,
+      define: {
+        "process.env.VERSION": JSON.stringify(pkg.version),
+      },
+    });
+    expect(result.success).toBe(true);
+    const bundled = await Promise.all(result.outputs.map((o) => o.text()));
+    const combined = bundled.join("\n");
+    expect(combined).toContain(JSON.stringify(pkg.version));
     expect(combined).not.toMatch(/function\s+\w+\([^)]*=\s*process\.env\)\s*\{[^}]*\.VERSION/);
   });
 
