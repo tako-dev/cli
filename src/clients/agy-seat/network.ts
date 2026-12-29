@@ -11,6 +11,91 @@ export const DEFAULT_SEAT_GATEWAY_HOST = "seat.shiroha.tech";
 export const DEFAULT_TAKO_CONTROL_HOST = "tako.shiroha.tech";
 export const DEFAULT_NO_PROXY_ENTRIES = ["localhost", "127.0.0.1", "::1"] as const;
 
+export const SEAT_ACQUIRE_TIMEOUT_MS = 12_000;
+export const SEAT_SWITCH_TIMEOUT_MS = 12_000;
+export const SEAT_RELEASE_TIMEOUT_MS = 6_000;
+export const SEAT_HALL_TIMEOUT_MS = 8_000;
+export const SEAT_STATUS_TIMEOUT_MS = 8_000;
+
+export interface SeatRequestOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export function formatTimeoutDuration(timeoutMs: number): string {
+  if (timeoutMs >= 1_000 && timeoutMs % 1_000 === 0) return `${timeoutMs / 1_000}s`;
+  return `${timeoutMs}ms`;
+}
+
+/**
+ * Executes a control-plane fetch (and optional response body consumption) bounded by both
+ * AbortSignal and a single explicit wall-clock timer so hung sockets, non-abort-aware
+ * transports/mocks, or slow-drip response bodies cannot stall callers indefinitely.
+ */
+export async function seatFetchWithTimeout<T = Response>(
+  url: string,
+  init: RequestInit,
+  opts: {
+    timeoutMs: number;
+    fetchFn: typeof fetch;
+    signal?: AbortSignal;
+    createTimeoutError: (timeoutMs: number) => Error;
+    consume?: (resp: Response) => Promise<T>;
+  },
+): Promise<T> {
+  const timeoutMs = opts.timeoutMs;
+  const ac = new AbortController();
+  const extSignal = opts.signal;
+  if (extSignal?.aborted) {
+    throw extSignal.reason instanceof Error ? extSignal.reason : new Error("请求已取消");
+  }
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onExternalAbort: (() => void) | undefined;
+
+  const racePromise = new Promise<T>((resolveRace, rejectRace) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const err = opts.createTimeoutError(timeoutMs);
+      ac.abort(err);
+      rejectRace(err);
+    }, timeoutMs);
+    timer.unref?.();
+
+    if (extSignal) {
+      onExternalAbort = () => {
+        const reason = extSignal.reason instanceof Error ? extSignal.reason : new Error("请求已取消");
+        ac.abort(reason);
+        rejectRace(reason);
+      };
+      extSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const workPromise = Promise.resolve().then(async () => {
+      const resp = await opts.fetchFn(url, { ...init, signal: ac.signal });
+      if (opts.consume) {
+        return await opts.consume(resp);
+      }
+      return resp as unknown as T;
+    });
+    workPromise.then(resolveRace, rejectRace);
+  });
+
+  try {
+    return await racePromise;
+  } catch (err) {
+    if (timedOut) {
+      throw opts.createTimeoutError(timeoutMs);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (extSignal && onExternalAbort) {
+      extSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+
 const PROXY_ENV_NAMES_LOWER = new Set<string>(["https_proxy", "http_proxy", "all_proxy"]);
 const SEAT_ACTIVE_ENV_NAMES_LOWER = new Set<string>(["tako_seat_active", "tako_agy_seat_active"]);
 const NO_PROXY_ENV_NAMES_LOWER = new Set<string>(["no_proxy"]);

@@ -571,22 +571,21 @@ export async function startSeatLocalBridge(opts: {
       activeLeaseTokenHash = hashLeaseToken(nextToken);
     },
     async close() {
-      for (const s of openSockets) {
-        try {
-          s.destroy();
-        } catch {
-          // ignore
-        }
-      }
-      const endpoints = await Promise.all(
-        [...mitmEndpoints.values()].map((p) => p.catch(() => null)),
-      );
-      await Promise.all([
-        new Promise<void>((done) => proxyServer.close(() => done())),
-        ...endpoints
-          .filter((ep): ep is InternalTlsEndpoint => ep !== null)
-          .map((ep) => new Promise<void>((done) => ep.server.close(() => done()))),
-      ]);
+      for (const s of openSockets) { try { s.destroy(); } catch {} }
+      const endpoints = await Promise.all([...mitmEndpoints.values()].map((p) => p.catch(() => null)));
+      const closeServer = (srv: { close(cb: () => void): unknown; closeAllConnections?: () => void }) =>
+        new Promise<void>((done) => {
+          try { srv.closeAllConnections?.(); } catch {}
+          try { srv.close(() => done()); } catch { done(); }
+        });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.all([
+          closeServer(proxyServer),
+          ...endpoints.filter((ep): ep is InternalTlsEndpoint => ep !== null).map((ep) => closeServer(ep.server)),
+        ]),
+        new Promise<void>((done) => { timer = setTimeout(done, 2_000); timer.unref?.(); }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
     },
   };
 }

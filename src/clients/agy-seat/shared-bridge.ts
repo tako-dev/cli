@@ -1,10 +1,7 @@
-import { randomBytes, randomUUID } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { unlinkSync } from "node:fs";
-import http from "node:http";
-import type { AddressInfo } from "node:net";
 import type { ResolvedSeatCredentials } from "./gateway-client";
-import { buildSeatDaemonSpawnEnv } from "./network";
 import { formatForeignSeatMessage, isSameSeatOwner } from "./ownership";
 import {
   ForeignSeatOwnerError,
@@ -23,7 +20,6 @@ import {
   isSharedBridgeVersionOutdated,
   probeSharedBridgeHealthDetailed,
   requestSharedBridgeControl,
-  resolveSeatDaemonCommand,
   withSeatCoordLock,
   type SharedBridgeAttachResponse,
   type SharedBridgeDetachResponse,
@@ -36,158 +32,19 @@ import {
   waitForPidExit,
 } from "./shared-bridge-lease";
 import {
-  bridgeSecretMatches,
-  DAEMON_CONFIG_ENV,
-  DAEMON_HANDSHAKE_TOKEN_ENV,
-  DAEMON_HANDSHAKE_URL_ENV,
-  DAEMON_TOKEN_ENV,
   deserializeBridgeError,
-  readControlJsonBody,
-  type DaemonInitConfig,
-  type HandshakePayload,
   type SerializedBridgeError,
 } from "./shared-bridge-protocol";
+import { spawnSharedBridgeDaemon } from "./shared-bridge-spawn";
 
 export { runSharedBridgeDaemon } from "./shared-bridge-daemon";
+export { DAEMON_HANDSHAKE_TIMEOUT_MS, sanitizeDaemonStderr } from "./shared-bridge-spawn";
 
 export interface AttachedSharedBridgeHandle {
   sessionId: string;
   reusedSharedBridge: boolean;
   activeWindowCount: number;
   bridge: SharedBridgeRecord;
-}
-
-async function spawnSharedBridgeDaemon(
-  creds: ResolvedSeatCredentials,
-  flags: ParsedFlags,
-  clientKind: SeatClientKind,
-  initialSessionId: string,
-): Promise<{ bridge: SharedBridgeRecord; activeWindowCount: number }> {
-  const handshakeToken = randomBytes(24).toString("hex");
-  let settleHandshake!: (payload: HandshakePayload) => void;
-  let rejectHandshake!: (err: Error) => void;
-  let settled = false;
-
-  const handshakePromise = new Promise<HandshakePayload>((res, rej) => {
-    settleHandshake = (p) => {
-      if (settled) return;
-      settled = true;
-      res(p);
-    };
-    rejectHandshake = (e) => {
-      if (settled) return;
-      settled = true;
-      rej(e);
-    };
-  });
-
-  const server = http.createServer((req, res) => {
-    void (async () => {
-      const hdr = Array.isArray(req.headers["x-tako-handshake-token"])
-        ? req.headers["x-tako-handshake-token"][0]
-        : req.headers["x-tako-handshake-token"];
-      if (!bridgeSecretMatches(hdr, handshakeToken)) {
-        res.writeHead(401);
-        res.end();
-        return;
-      }
-      const payload = await readControlJsonBody<HandshakePayload>(req);
-      res.writeHead(200);
-      res.end("ok");
-      settleHandshake(payload);
-    })().catch(() => {
-      res.writeHead(400);
-      res.end();
-    });
-  });
-
-  await new Promise<void>((resListen, rejListen) => {
-    server.once("error", rejListen);
-    server.listen(0, "127.0.0.1", () => {
-      server.off("error", rejListen);
-      resListen();
-    });
-  });
-
-  const handshakePort = (server.address() as AddressInfo).port;
-  const cmd = resolveSeatDaemonCommand();
-  const initConfig: DaemonInitConfig = {
-    homeDir: creds.homeDir,
-    stateDir: creds.stateDir,
-    gatewayUrl: creds.gatewayUrl,
-    clientKind,
-    accountCode: flags.account?.trim() || undefined,
-    inviteCode: flags.invite?.trim() || undefined,
-    noAutoSwitch: flags.noAutoSwitch,
-    initialSessionId,
-    initialPid: process.pid,
-    restoreOnExit: flags.restoreOnExit,
-    releaseOnExit: flags.releaseOnExit,
-  };
-
-  const child = spawn(cmd[0]!, cmd.slice(1), {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env: {
-      ...buildSeatDaemonSpawnEnv(process.env, creds.gatewayUrl),
-      [DAEMON_CONFIG_ENV]: JSON.stringify(initConfig),
-      [DAEMON_TOKEN_ENV]: creds.token,
-      [DAEMON_HANDSHAKE_URL_ENV]: `http://127.0.0.1:${handshakePort}/ready`,
-      [DAEMON_HANDSHAKE_TOKEN_ENV]: handshakeToken,
-    },
-  });
-
-  let exitFallbackTimer: ReturnType<typeof setTimeout> | null = null;
-  const onChildError = (err: Error) => {
-    rejectHandshake(new Error(`启动本机坐席共享桥失败: ${err.message}`));
-  };
-  const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
-    // Allow an in-flight loopback error handshake to arrive first so exact gateway error codes are preserved.
-    exitFallbackTimer = setTimeout(() => {
-      rejectHandshake(
-        new Error(`本机坐席共享桥未能完成初始化即退出（code=${code ?? "null"}, signal=${signal ?? "null"}）。`),
-      );
-    }, 80);
-    exitFallbackTimer.unref?.();
-  };
-  child.once("error", onChildError);
-  child.once("exit", onChildExit);
-
-  const killStalledDaemon = () => {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // ignore if already exited
-    }
-  };
-  const timer = setTimeout(() => {
-    killStalledDaemon();
-    rejectHandshake(new Error("等待本机坐席共享桥初始化超时（25s），请检查网络连接后重试。"));
-  }, 25_000);
-  timer.unref?.();
-
-  try {
-    const payload = await handshakePromise;
-    if (!payload.ok || !payload.bridge) {
-      killStalledDaemon();
-      throw deserializeBridgeError(payload.error);
-    }
-    child.unref();
-    return {
-      bridge: payload.bridge,
-      activeWindowCount: payload.active_window_count ?? 1,
-    };
-  } catch (err) {
-    killStalledDaemon();
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    if (exitFallbackTimer) clearTimeout(exitFallbackTimer);
-    child.off("error", onChildError);
-    child.off("exit", onChildExit);
-    server.close();
-  }
 }
 
 const SEAT_PROCESS_CMD_RE = /\b(?:tako|bun|node|deno|agy|antigravity|seat)\b/i;
@@ -216,10 +73,17 @@ export async function attachOrStartSharedBridge(
   creds: ResolvedSeatCredentials,
   flags: ParsedFlags,
   clientKind: SeatClientKind,
-  opts?: { currentCliVersion?: string },
+  opts?: { currentCliVersion?: string; onProgress?: (stage: string) => void },
 ): Promise<AttachedSharedBridgeHandle> {
   const sessionId = randomUUID();
   const currentVersion = opts?.currentCliVersion ?? currentBridgeCliVersion();
+  const emitProgress = (stage: string) => {
+    try {
+      opts?.onProgress?.(stage);
+    } catch {
+      // progress callbacks must never break bridge startup
+    }
+  };
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const outcome = await withSeatCoordLock(creds.homeDir, async () => {
@@ -228,6 +92,7 @@ export async function attachOrStartSharedBridge(
         let shouldTerminateAndReacquire = false;
         let terminationReason: string | undefined;
 
+        emitProgress("verifying_existing");
         const gwCheck = await verifyBridgeLeaseWithGateway({
           gatewayUrl: creds.gatewayUrl,
           token: creds.token,
@@ -265,6 +130,7 @@ export async function attachOrStartSharedBridge(
         }
 
         if (shouldTerminateAndReacquire) {
+          emitProgress("restarting_bridge");
           await terminateInvalidatedSharedBridge({
             homeDir: creds.homeDir,
             stateDir: creds.stateDir,
@@ -294,16 +160,22 @@ export async function attachOrStartSharedBridge(
                 restore_on_exit: flags.restoreOnExit,
                 release_on_exit: flags.releaseOnExit,
               },
-              timeoutMs: 15_000,
+              timeoutMs: 8_000,
             });
-          } catch (attachErr) {
-            if (!isPidAlive(inspected.record.pid)) {
-              return { retry: true as const, dyingPid: inspected.record.pid };
-            }
-            throw attachErr;
+          } catch {
+            emitProgress("restarting_bridge");
+            await terminateInvalidatedSharedBridge({
+              homeDir: creds.homeDir,
+              stateDir: creds.stateDir,
+              record: inspected.record,
+              reason: "attach_failed_or_timeout",
+              verifiedLiveInstance: true,
+            });
+            return { retry: true as const, dyingPid: inspected.record.pid };
           }
           if (resp.status === 410) {
             if (resp.data?.code === "LEASE_INVALIDATED") {
+              emitProgress("restarting_bridge");
               await terminateInvalidatedSharedBridge({
                 homeDir: creds.homeDir,
                 stateDir: creds.stateDir,
@@ -337,6 +209,7 @@ export async function attachOrStartSharedBridge(
       }
 
       if (inspected.status === "invalidated" && inspected.record) {
+        emitProgress("restarting_bridge");
         for (const staleRec of inspected.staleRecords ?? []) {
           cleanupSharedBridgeCandidate(creds.homeDir, creds.stateDir, staleRec);
         }
@@ -471,6 +344,7 @@ export async function attachOrStartSharedBridge(
         );
       }
 
+      emitProgress("acquiring_lease");
       const started = await spawnSharedBridgeDaemon(creds, flags, clientKind, sessionId);
       return {
         retry: false as const,

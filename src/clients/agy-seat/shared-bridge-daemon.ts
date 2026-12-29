@@ -49,8 +49,10 @@ import {
   type AttachedSessionEntry,
   type DaemonInitConfig,
 } from "./shared-bridge-protocol";
+import { installDaemonPipeErrorGuards } from "./shared-bridge-spawn";
 
 export async function runSharedBridgeDaemon(): Promise<number> {
+  installDaemonPipeErrorGuards();
   const { rawConfig, takoToken, handshakeUrl, handshakeToken } = consumeDaemonBootstrapEnv();
 
   const notifyFailure = async (err: unknown): Promise<number> => {
@@ -128,6 +130,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
     let desktopPrepared = false;
     let switchInFlight: Promise<void> | null = null;
     let reacquireInFlight: Promise<boolean> | null = null;
+    let reacquireStartedAt: string | undefined;
     let recentReacquireTimestamps: number[] = [];
     let leaseSawSuccess = false;
     let reauthRequired = false;
@@ -275,6 +278,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       }
       const prevLeaseToken = leaseToken;
       const prevLeaseTokenHash = leaseTokenHash;
+      reacquireStartedAt = new Date().toISOString();
       reacquireInFlight = (async (): Promise<boolean> => {
         try {
           const nextLease = await acquireSeat(cfg.gatewayUrl, takoToken, {
@@ -307,6 +311,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         }
       })().finally(() => {
         reacquireInFlight = null;
+        reacquireStartedAt = undefined;
       });
       return reacquireInFlight;
     };
@@ -451,6 +456,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
           shutting_down: shuttingDown,
           lease_valid: !reauthRequired,
           lease_refreshing: Boolean(reacquireInFlight),
+          ...(reacquireStartedAt ? { lease_refresh_started_at: reacquireStartedAt } : {}),
           reauth_required: reauthRequired,
           ...(reauthReason ? { reauth_reason: reauthReason } : {}),
           ...(reauthAt ? { reauth_at: reauthAt } : {}),
@@ -460,9 +466,12 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       },
       isUnavailable: () => ({ unavailable: shuttingDown || reauthRequired, reauthRequired }),
       waitForPendingReacquire: async () => {
-        if (reacquireInFlight) {
-          await reacquireInFlight.catch(() => false);
-        }
+        if (!reacquireInFlight) return;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          reacquireInFlight.catch(() => false),
+          new Promise<void>((r) => { timer = setTimeout(r, 8_000); timer.unref?.(); }),
+        ]).finally(() => { if (timer) clearTimeout(timer); });
       },
       switchAccountIfNeeded: async ({ requestedAccount, inviteCode, clientKind }) => {
         if (

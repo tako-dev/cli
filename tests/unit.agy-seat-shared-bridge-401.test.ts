@@ -1018,11 +1018,34 @@ describe("agy-seat shared bridge 401 self-healing & zombie lease eviction", () =
     expect(shouldReacquireOnDemandLeaseStatus({ state: "inactive", reason: "HTTP_401" })).toBeNull();
     expect(shouldReacquireOnDemandLeaseStatus({ state: "active", activeLeaseId: 101 })).toBeNull();
 
+    const freshTs = new Date().toISOString();
+    const staleTs = new Date(Date.now() - 15_000).toISOString();
+    expect(
+      shouldKeepBridgeAfterInactiveGatewayCheck({
+        gwCheck: { state: "inactive", reason: "no_active_lease" },
+        previousLeaseId: 101,
+        currentHealth: { lease_id: 101, lease_refreshing: true, lease_refresh_started_at: freshTs },
+      }),
+    ).toBe(true);
     expect(
       shouldKeepBridgeAfterInactiveGatewayCheck({
         gwCheck: { state: "inactive", reason: "no_active_lease" },
         previousLeaseId: 101,
         currentHealth: { lease_id: 101, lease_refreshing: true },
+      }),
+    ).toBe(false);
+    expect(
+      shouldKeepBridgeAfterInactiveGatewayCheck({
+        gwCheck: { state: "inactive", reason: "no_active_lease" },
+        previousLeaseId: 101,
+        currentHealth: { lease_id: 101, lease_refreshing: true, lease_refresh_started_at: staleTs },
+      }),
+    ).toBe(false);
+    expect(
+      shouldKeepBridgeAfterInactiveGatewayCheck({
+        gwCheck: { state: "inactive", reason: "lease_id_mismatch", activeLeaseId: 202 },
+        previousLeaseId: 101,
+        currentHealth: { lease_id: 101, lease_refreshing: true, lease_refresh_started_at: freshTs },
       }),
     ).toBe(true);
     expect(
@@ -1031,7 +1054,7 @@ describe("agy-seat shared bridge 401 self-healing & zombie lease eviction", () =
         previousLeaseId: 101,
         currentHealth: { lease_id: 101, lease_refreshing: true },
       }),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       shouldKeepBridgeAfterInactiveGatewayCheck({
         gwCheck: { state: "inactive", reason: "lease_id_mismatch", activeLeaseId: 202 },

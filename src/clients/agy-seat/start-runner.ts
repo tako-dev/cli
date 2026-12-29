@@ -103,7 +103,16 @@ export async function runStartWithSharedBridge(
   let attached: AttachedSharedBridgeHandle | null = null;
   let spawnFailed = false;
   try {
-    if (!flags.json && clientKind === "cli") {
+    const writeProgress = (msg: string) => {
+      try {
+        process.stdout.write(`${msg}\n`);
+      } catch {
+        // ignore progress output error
+      }
+    };
+    const showProgress = !flags.json && clientKind === "cli";
+    let lastProgressStage = "";
+    if (showProgress) {
       if (opts?.interactiveLauncher && process.stdout.isTTY) {
         try {
           process.stdout.write("\x1b[2J\x1b[H");
@@ -111,13 +120,28 @@ export async function runStartWithSharedBridge(
           // ignore screen clear error
         }
       }
-      try {
-        process.stdout.write("\n⏳ 正在连接 tako 云端坐席并核验租约...\n");
-      } catch {
-        // ignore progress output error
-      }
+      writeProgress("\n⏳ 正在连接 tako 云端坐席并核验租约...");
     }
-    attached = await attachOrStartSharedBridge(creds, flags, clientKind);
+    const PROGRESS_LABELS: Record<string, string> = {
+      verifying_existing: "⏳ 正在核验本机旧坐席租约...",
+      restarting_bridge: "♻ 检测到旧坐席已失效或无响应，正在自动重启坐席桥...",
+      acquiring_lease: "⏳ 正在向云端申请新坐席租约...",
+    };
+    attached = await attachOrStartSharedBridge(
+      creds,
+      flags,
+      clientKind,
+      showProgress
+        ? {
+            onProgress: (stage) => {
+              const label = PROGRESS_LABELS[stage];
+              if (!label || stage === lastProgressStage) return;
+              lastProgressStage = stage;
+              writeProgress(label);
+            },
+          }
+        : undefined,
+    );
     const { bridge, reusedSharedBridge, activeWindowCount } = attached;
     const { env: childEnv } = buildSeatChildEnv(
       process.env,
