@@ -545,6 +545,8 @@ describe("3. spawnDetachedManagedRun 0ms registration, sidecar PID (zero TOCTOU)
 
     let spawnedRunFile = "";
     let spawnedAt = 0;
+    let spawnerDoneAt = 0;
+    let finishedAt = 0;
     let preSpawnState: { liveStatus?: string; metaExists: boolean; streamExists: boolean } | undefined;
     const t0 = Date.now();
     const res = await bus.launchSession({
@@ -565,15 +567,24 @@ describe("3. spawnDetachedManagedRun 0ms registration, sidecar PID (zero TOCTOU)
           streamExists: existsSync(getManagedRunStreamPath(meta.sessionKey, dir)),
         };
         probeDb.close();
+        spawnerDoneAt = Date.now();
         return { pid: process.pid };
       },
     });
+    finishedAt = Date.now();
     expect(preSpawnState).toEqual({ liveStatus: "running", metaExists: true, streamExists: true });
     expect(spawnedAt).toBeGreaterThanOrEqual(t0);
+    expect(spawnerDoneAt).toBeGreaterThanOrEqual(spawnedAt);
+    expect(finishedAt).toBeGreaterThanOrEqual(spawnerDoneAt);
     // POSIX runners finish registration in tens of ms; shared Windows runners can
     // stall for hundreds of ms on NTFS/Defender I/O, so allow a calibrated bound
     // there while keeping idWaitMs far above it to catch accidental polling waits.
-    expect(spawnedAt - t0).toBeLessThan(process.platform === "win32" ? 2_000 : 500);
+    // Measure the full end-to-end launchSession duration, excluding only the
+    // test-only probeDb inspection cost inside workerSpawner, so worker.pid
+    // sidecar persistence and the post-spawn idWaitMs polling loop are both
+    // covered by this bound (not just pre-spawn registration).
+    const launchElapsedMs = (spawnedAt - t0) + (finishedAt - spawnerDoneAt);
+    expect(launchElapsedMs).toBeLessThan(process.platform === "win32" ? 2_000 : 500);
     expect(res.ok).toBe(true);
     expect(res.async).toBe(true);
     expect(res.running).toBe(true);
