@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { release } from "node:os";
 import { join, posix as posixPath, win32 as win32Path } from "node:path";
-import { splitAgyPathEnv } from "../agy";
+import { splitAgyPathEnv } from "../agy-binary";
 import { HARDWARE_UUID_CMD_TIMEOUT_MS, SW_VERS_CMD_TIMEOUT_MS } from "./timeouts";
 
 export function currentPlatform(): NodeJS.Platform {
@@ -247,7 +247,8 @@ export function runSyncChildWithTty(
   env: Record<string, string>,
   platform: NodeJS.Platform = process.platform,
 ): { exitCode: number; signaled: boolean; spawnError?: string } {
-  if (isWindowsPlatform(platform)) {
+  const bunRuntime = (globalThis as { Bun?: { spawnSync?: typeof Bun.spawnSync } }).Bun;
+  if (isWindowsPlatform(platform) || typeof bunRuntime?.spawnSync !== "function") {
     const res = spawnSync(resolved.cmd, resolved.args, {
       env,
       stdio: "inherit",
@@ -261,7 +262,7 @@ export function runSyncChildWithTty(
     return { exitCode: res.status ?? (res.signal ? 1 : 0), signaled };
   }
   try {
-    const res = Bun.spawnSync([resolved.cmd, ...resolved.args], {
+    const res = bunRuntime.spawnSync([resolved.cmd, ...resolved.args], {
       env,
       stdio: ["inherit", "inherit", "inherit"],
     });

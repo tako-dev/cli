@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
-import { AGY_SKIP_PERMISSIONS_FLAG, findAgyBinary, writeAgySessionSettingsFile } from "../agy";
+import { AGY_SKIP_PERMISSIONS_FLAG, findAgyBinary, writeAgySessionSettingsFile } from "../agy-binary";
 import { resolveCrossPlatformSpawn } from "../../mesh/spawn-safe";
 import { settleTerminalForExternalChild } from "../../terminal-control";
 import { formatSeatAccountDisplay } from "./access";

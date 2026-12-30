@@ -190,6 +190,7 @@ export {
   findLiveSharedBridgeRecord,
   inspectLocalSeatHealth,
   inspectSharedBridge,
+  isStandaloneSeatRuntimeEntry,
   persistSharedBridgeRecord,
   probeSharedBridgeHealthDetailed,
   readHomeSharedBridgeRecord,
@@ -263,6 +264,7 @@ export {
   type AgyShimStatusKind,
 } from "./shim";
 export {
+  normalizeClientKind,
   outputError,
   shouldPauseOnSeatError,
   waitForSeatErrorAck,

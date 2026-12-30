@@ -189,7 +189,7 @@ export async function runSeatSession(
             console.error("\n⚠ [Tako 云端席位] 席位租约已过期或被回收（401），请重新执行 `tako agy seat` 获取席位。\n");
             break;
           case "access_denied":
-            console.error("\n⚠ [Tako 云端席位] 坐席白名单权限已撤销（403 SEAT_ACCESS_DENIED）。\n");
+            console.error("\n⚠ [Tako 云端席位] 云端坐席访问权限已撤销（403 SEAT_ACCESS_DENIED）。\n");
             break;
           case "cloud_isolated":
             console.error("\n⚠ [Tako 云端席位] 该接口已由云端坐席隔离策略拦截（403）。\n");
@@ -203,7 +203,7 @@ export async function runSeatSession(
             console.error("\n⚠ [Tako 云端席位] 当前请求触发网关保护性限流（429），请稍后重试。\n");
             break;
           case "quota_exhausted":
-            console.error("\n⚠ [Tako 云端席位] 当前席位额度不足且暂无可换备车，请稍后重试或手动执行 `tako agy seat switch`。\n");
+            console.error("\n⚠ [Tako 云端席位] 当前席位额度不足且暂无可切换备用节点，请稍后重试或手动执行 `tako agy seat switch`。\n");
             break;
         }
       },

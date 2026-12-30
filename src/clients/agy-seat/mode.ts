@@ -17,6 +17,7 @@ import { SEAT_PURCHASE_URL } from "./constants";
 import { atomicWriteFile } from "./fs-util";
 import {
   getCarpoolHall,
+  resolveMySeatSummary,
   resolveSeatCredentials,
   type MySeatSummary,
   type PoolSummary,
@@ -25,7 +26,7 @@ import { openExternalUrlCommand } from "./platform";
 import { inspectLocalSeatHealth } from "./shared-bridge-state";
 import { syncAgySeatShimForMode, type AgyShimResult } from "./shim";
 
-export { SEAT_PURCHASE_URL };
+export { SEAT_PURCHASE_URL, resolveMySeatSummary };
 
 export type AgySeatMode = "proxy" | "cloud" | "local";
 
@@ -50,18 +51,6 @@ export function collectAgyDirectUnsetKeys(
     if (k.startsWith("AGY_LLM_GATEWAY_")) keys.add(k);
   }
   return [...keys];
-}
-
-export function resolveMySeatSummary(
-  raw: MySeatSummary | Record<string, MySeatSummary> | undefined | null,
-  provider = "gemini",
-): MySeatSummary | null {
-  if (!raw || typeof raw !== "object") return null;
-  if ("total_seats" in raw && typeof (raw as MySeatSummary).total_seats === "number") {
-    return raw as MySeatSummary;
-  }
-  const bucket = (raw as Record<string, MySeatSummary>)[provider];
-  return bucket && typeof bucket === "object" ? bucket : null;
 }
 
 export function normalizeAgySeatMode(raw: unknown, seatAllowed = true): AgySeatMode {
