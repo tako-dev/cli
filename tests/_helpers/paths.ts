@@ -20,7 +20,7 @@ export const getBunBin = () => {
 };
 
 /** Get project root directory */
-export const getProjectRoot = () => import.meta.dir.replace("/tests/_helpers", "");
+export const getProjectRoot = () => join(import.meta.dir, "..", "..");
 
 /** Get project src directory */
 export const getSrcDir = () => join(getProjectRoot(), "src");
