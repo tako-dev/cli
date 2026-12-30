@@ -1,5 +1,5 @@
 #!/bin/bash
-# 同步安装脚本到 Gitee（用于国内用户快速下载）
+# 同步安装脚本到历史 Gitee 镜像（国内安装已改用 tako.shiroha.tech 同源脚本）
 
 set -e
 
@@ -37,8 +37,8 @@ git push origin master
 echo "  ✓ 已同步到 Gitee (v$VERSION)"
 echo
 echo "国内安装命令:"
-echo "  curl -fsSL https://gitee.com/SHIR0HA/tako-cli/raw/master/install.sh | bash"
-echo "  irm https://gitee.com/SHIR0HA/tako-cli/raw/master/install.ps1 | iex"
+echo "  curl -fsSL https://tako.shiroha.tech/cli/install.sh | bash"
+echo '  powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://tako.shiroha.tech/cli/install.ps1 | iex"'
 
 # 清理
 rm -rf "$TEMP_DIR"

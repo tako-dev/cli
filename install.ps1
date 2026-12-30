@@ -1,7 +1,8 @@
 # Tako CLI Windows Install Script
-# Usage: irm https://cdn.jsdelivr.net/npm/tako-cli/install.ps1 | iex
+# Recommended (same-origin, mainland-friendly):
+#   powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://tako.shiroha.tech/cli/install.ps1 | iex"
+# Fallback: irm https://cdn.jsdelivr.net/npm/tako-cli/install.ps1 | iex
 # Fallback: irm https://unpkg.com/tako-cli/install.ps1 | iex
-# Or: powershell -c "irm https://cdn.jsdelivr.net/npm/tako-cli/install.ps1 | iex"
 
 $ErrorActionPreference = "Stop"
 
