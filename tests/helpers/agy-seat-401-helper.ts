@@ -270,7 +270,7 @@ export async function startRevocableSeatGateway() {
             res.end(JSON.stringify({ error: { code: 401, message: "TAKO_SEAT_EXPIRED" } }));
             return;
           }
-          const payload = JSON.stringify({ ok: true, lease_id: currentLeaseId, lease: currentToken, url });
+          const payload = JSON.stringify({ ok: true, lease_id: currentLeaseId, lease: currentToken, url, raw_body: rawBody });
           res.writeHead(200, {
             "Content-Type": "application/json",
             "Content-Length": String(Buffer.byteLength(payload)),

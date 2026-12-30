@@ -131,6 +131,7 @@ export async function startSeatLocalBridge(opts: {
   bindPort?: number;
   getHealthSnapshot?: () => Record<string, unknown>;
   beforeForward?: () => Promise<boolean | void> | boolean | void;
+  onLeaseInvalidRetry?: (failedTokenHash?: string) => Promise<boolean>;
   onStatus?: (ev: BridgeStatusEvent) => void;
   onProxySuccess?: (leaseTokenHash?: string) => void;
 }): Promise<SeatLocalBridge> {
@@ -145,6 +146,7 @@ export async function startSeatLocalBridge(opts: {
     gatewayBasePath: gatewayBase.pathname.replace(/\/+$/, ""),
     getLeaseState: () => ({ leaseToken: activeLeaseToken, leaseTokenHash: activeLeaseTokenHash }),
     beforeForward: opts.beforeForward,
+    onLeaseInvalidRetry: opts.onLeaseInvalidRetry,
     onStatus: opts.onStatus,
     onProxySuccess: opts.onProxySuccess,
   };
@@ -318,13 +320,32 @@ export async function startSeatLocalBridge(opts: {
     clientSocket.on("data", onFirstHead);
   });
 
-  await new Promise<void>((resolveListen, rejectListen) => {
-    proxyServer.once("error", rejectListen);
-    proxyServer.listen(opts.bindPort ?? 0, bindHost, () => {
-      proxyServer.off("error", rejectListen);
-      resolveListen();
+  const listenOnPort = (port: number) =>
+    new Promise<void>((resolveListen, rejectListen) => {
+      const onErr = (err: NodeJS.ErrnoException) => {
+        proxyServer.off("listening", onListening);
+        rejectListen(err);
+      };
+      const onListening = () => {
+        proxyServer.off("error", onErr);
+        resolveListen();
+      };
+      proxyServer.once("error", onErr);
+      proxyServer.once("listening", onListening);
+      proxyServer.listen(port, bindHost);
     });
-  });
+
+  const preferredPort = opts.bindPort && opts.bindPort > 0 ? opts.bindPort : 0;
+  try {
+    await listenOnPort(preferredPort);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (preferredPort > 0 && (code === "EADDRINUSE" || code === "EACCES")) {
+      await listenOnPort(0);
+    } else {
+      throw err;
+    }
+  }
 
   const addr = proxyServer.address() as AddressInfo;
   const proxyUrl = `http://${bindHost}:${addr.port}`;

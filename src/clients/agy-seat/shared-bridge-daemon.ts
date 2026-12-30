@@ -17,6 +17,7 @@ import {
   finalizeBridgeLocalResources,
   isLeaseInvalidationGatewayError,
   syncSeatReceiptAccount,
+  verifyBridgeLeaseWithGateway,
 } from "./shared-bridge-lease";
 import {
   consumeDaemonBootstrapEnv,
@@ -34,11 +35,13 @@ import {
 import { installDaemonPipeErrorGuards } from "./shared-bridge-spawn";
 import {
   persistSharedBridgeRecord,
+  readStickySharedBridgePort,
   removeSharedBridgeRecord,
   withSeatCoordLock,
 } from "./shared-bridge-state";
 import { migrateLegacySeatState } from "./state-store";
 import type { PlaceholderWriteResult } from "./storage";
+import { RESIDENT_RENEW_INTERVAL_MS } from "./timeouts";
 
 export async function runSharedBridgeDaemon(): Promise<number> {
   installDaemonPipeErrorGuards();
@@ -209,6 +212,9 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       triggerReacquire: (reason) => engine!.ensureLease({ force: true, invalidateCurrent: true, reason }),
     });
 
+    let lastAcquireError: unknown;
+    const stickyPort = readStickySharedBridgePort(cfg.homeDir);
+
     engine = new SeatBridgeEngine({
       homeDir: cfg.homeDir,
       stateDir: canonicalStateDir,
@@ -219,10 +225,14 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       accountCode: cfg.accountCode,
       autoSwitch: requestedAutoSwitch,
       clientAutoSwitch: true,
+      bindPort: stickyPort,
       readToken: () => takoToken,
       readInvite: () => cfg.inviteCode ?? "",
       reacquireMode: "window",
       beforeForward: () => leaseGuard.beforeForward(),
+      onAcquireError: (err) => {
+        lastAcquireError = err;
+      },
       onLeaseApplied: (nextLease, state) => {
         if (!bootstrapped) return;
         tokResult = applyLeaseToLocalState({
@@ -326,6 +336,25 @@ export async function runSharedBridgeDaemon(): Promise<number> {
           new Promise<void>((r) => { timer = setTimeout(r, BRIDGE_ATTACH_WAIT_FOR_REACQUIRE_MS); timer.unref?.(); }),
         ]).finally(() => { if (timer) clearTimeout(timer); });
       },
+      refreshLeaseIfNeeded: async (force) => {
+        if (!force && engine!.isLeaseReady()) return { ok: true };
+        lastAcquireError = undefined;
+        const ok = await engine!.ensureLease({
+          force: true,
+          invalidateCurrent: true,
+          reason: "attach_refresh",
+          retryOn409: true,
+        });
+        if (ok) {
+          persistRecord();
+          return { ok: true };
+        }
+        return {
+          ok: false,
+          leaseInvalidated: Boolean(reauthRequired || engine!.isShuttingDown),
+          error: lastAcquireError ?? new Error("刷新坐席租约失败"),
+        };
+      },
       switchAccountIfNeeded: async ({ requestedAccount, inviteCode, clientKind }) => {
         const currentAcc = engine!.currentLease?.accountCode ?? "";
         if (!requestedAccount || requestedAccount.toLowerCase() === "auto" || requestedAccount.toLowerCase() === currentAcc.toLowerCase()) {
@@ -413,6 +442,31 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       maybeShutdownIfIdle: () => maybeShutdownIfIdle(false, false),
       scheduleExit,
     });
+
+    // Keep gateway lease warm while live `agy` windows remain open so 30m reading/thinking pauses
+    // never reap an active desktop/CLI session mid-conversation.
+    engine.registerInterval(() => {
+      if (engine!.isShuttingDown || reauthRequired || engine!.pendingReacquire) return;
+      const hasLiveWindow = [...sessions.values()].some((entry) => isSessionAlive(entry));
+      if (!hasLiveWindow) return;
+      const cur = engine!.currentLease;
+      if (!cur) return;
+      const expMs = Date.parse(cur.expiresAt);
+      if (Number.isFinite(expMs) && expMs - Date.now() <= 15 * 60_000) {
+        void engine!.ensureLease({ force: true, invalidateCurrent: false, reason: "active_session_renew" });
+        return;
+      }
+      void verifyBridgeLeaseWithGateway({
+        gatewayUrl: cfg.gatewayUrl,
+        token: takoToken,
+        leaseId: cur.leaseId,
+      }).then((st) => {
+        if (engine!.isShuttingDown || reauthRequired || engine!.pendingReacquire) return;
+        if (st.state === "inactive") {
+          void engine!.ensureLease({ force: true, invalidateCurrent: true, reason: "active_session_keepalive" });
+        }
+      });
+    }, RESIDENT_RENEW_INTERVAL_MS);
 
     engine.attachSignals(() => {
       void performFinalCleanup({ forceRelease: false, forceRestore: false }).finally(() => scheduleExit());

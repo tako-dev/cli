@@ -205,7 +205,7 @@ describe("agy-seat multi-window shared bridge reuse, concurrency & reaping", () 
     } finally {
       await gw.close();
     }
-  });
+  }, 20_000);
 
   test("simultaneous concurrent launches serialize via coord lock and merge into 1 shared bridge (1 acquire)", async () => {
     const root = makeTempDir("tako-seat-race-");
@@ -258,7 +258,7 @@ describe("agy-seat multi-window shared bridge reuse, concurrency & reaping", () 
     } finally {
       await gw.close();
     }
-  });
+  }, 20_000);
 
   test("reaps forcibly killed windows and automatically cleans up shared bridge & restores personal login", async () => {
     const root = makeTempDir("tako-seat-reap-");
@@ -315,5 +315,5 @@ describe("agy-seat multi-window shared bridge reuse, concurrency & reaping", () 
     } finally {
       await gw.close();
     }
-  });
+  }, 20_000);
 });

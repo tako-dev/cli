@@ -87,8 +87,8 @@ describe("agy-seat shared bridge in-place 401 recovery & concurrent attach waits
       );
       const probe1 = await waitForFileJson<{ ok: boolean; status: number; body: string }>(join(ctrlDir, "win1.probe.json"));
       expect(probe1.ok).toBe(true);
-      expect(probe1.status).toBe(401);
-      expect(JSON.parse(probe1.body)).toEqual({ error: "invalid_grant", error_description: "TAKO_SEAT_EXPIRED" });
+      expect(probe1.status).toBe(200);
+      expect(JSON.parse(probe1.body).lease_id).toBe(102);
       rmSync(join(ctrlDir, "win1.probe.json"), { force: true });
 
       writeFileSync(

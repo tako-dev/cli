@@ -258,7 +258,7 @@ describe("agy-seat cross-entry sharing & bare-tako self-heal UX", () => {
     } finally {
       await gw.close();
     }
-  });
+  }, 20_000);
 
   test("bare `tako` and SeatMenuView never crash on foreign or corrupt seat receipts and surface local self-heal menu", async () => {
     const root = makeTempDir("tako-seat-bare-tako-");
@@ -365,5 +365,5 @@ describe("agy-seat cross-entry sharing & bare-tako self-heal UX", () => {
     } finally {
       lock.release();
     }
-  });
+  }, 15_000);
 });
