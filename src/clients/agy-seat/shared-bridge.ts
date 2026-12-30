@@ -76,6 +76,7 @@ export async function attachOrStartSharedBridge(
         let shouldTerminateAndReacquire = false;
         let terminationReason: string | undefined;
         let terminationLeaseInvalidated = false;
+        let needAttachLeaseRefresh = false;
 
         emitProgress("verifying_existing");
         const gwCheck = await verifyBridgeLeaseWithGateway({
@@ -84,21 +85,27 @@ export async function attachOrStartSharedBridge(
           leaseId: inspected.health.lease_id,
         });
         if (gwCheck.state === "inactive") {
-          let keepBridge = false;
-          if (gwCheck.reason === "no_active_lease" || gwCheck.reason === "lease_id_mismatch") {
-            const recheck = await probeSharedBridgeHealthDetailed(inspected.record);
-            if (recheck.state === "healthy" && recheck.health) {
-              keepBridge = shouldKeepBridgeAfterInactiveGatewayCheck({
+          const recheck = await probeSharedBridgeHealthDetailed(inspected.record);
+          if (recheck.state !== "healthy" || !recheck.health) {
+            shouldTerminateAndReacquire = true;
+            terminationReason = `gateway_lease_${gwCheck.reason}`;
+            terminationLeaseInvalidated = true;
+          } else {
+            const alreadyRefreshed =
+              (gwCheck.reason === "no_active_lease" || gwCheck.reason === "lease_id_mismatch") &&
+              shouldKeepBridgeAfterInactiveGatewayCheck({
                 gwCheck,
                 previousLeaseId: inspected.health.lease_id,
                 currentHealth: recheck.health,
               });
+            if (!alreadyRefreshed && recheck.health.lease_refreshing) {
+              shouldTerminateAndReacquire = true;
+              terminationReason = "gateway_lease_stale_refresh";
+              terminationLeaseInvalidated = true;
+            } else if (!alreadyRefreshed) {
+              // Refresh the lease IN-PLACE during /attach so existing open `agy` windows keep their proxy port.
+              needAttachLeaseRefresh = true;
             }
-          }
-          if (!keepBridge) {
-            shouldTerminateAndReacquire = true;
-            terminationReason = gwCheck.reason ?? "gateway_lease_inactive";
-            terminationLeaseInvalidated = true;
           }
         } else if (
           inspected.health.active_sessions === 0 &&
@@ -142,6 +149,7 @@ export async function attachOrStartSharedBridge(
                 invite_code: flags.invite?.trim() || undefined,
                 restore_on_exit: flags.restoreOnExit,
                 release_on_exit: flags.releaseOnExit,
+                refresh_lease: needAttachLeaseRefresh || undefined,
               },
               timeoutMs: BRIDGE_ATTACH_CLIENT_TIMEOUT_MS,
             });
@@ -197,6 +205,23 @@ export async function attachOrStartSharedBridge(
             return { retry: true as const, dyingPid: inspected.record.pid };
           }
           if (resp.status === 200 && resp.data?.ok && resp.data.bridge) {
+            if (
+              needAttachLeaseRefresh &&
+              resp.data.bridge.lease_id === inspected.health.lease_id &&
+              gwCheck.state === "inactive" &&
+              gwCheck.activeLeaseId !== resp.data.bridge.lease_id
+            ) {
+              // Legacy pre-0.3.105 daemon ignored `refresh_lease: true` and returned its stale inactive lease.
+              emitProgress("restarting_bridge");
+              await terminateInvalidatedSharedBridge({
+                homeDir: creds.homeDir,
+                stateDir: creds.stateDir,
+                record: inspected.record,
+                reason: "legacy_daemon_stale_lease",
+                leaseInvalidated: true,
+              });
+              return { retry: true as const, dyingPid: inspected.record.pid };
+            }
             return {
               retry: false as const,
               handle: {
@@ -206,6 +231,17 @@ export async function attachOrStartSharedBridge(
                 bridge: resp.data.bridge,
               },
             };
+          }
+          if (needAttachLeaseRefresh && (resp.status === 404 || resp.status >= 500)) {
+            emitProgress("restarting_bridge");
+            await terminateInvalidatedSharedBridge({
+              homeDir: creds.homeDir,
+              stateDir: creds.stateDir,
+              record: inspected.record,
+              reason: `attach_refresh_http_${resp.status}`,
+              leaseInvalidated: true,
+            });
+            return { retry: true as const, dyingPid: inspected.record.pid };
           }
           if (resp.data?.error && typeof resp.data.error === "object") {
             throw deserializeBridgeError(resp.data.error);

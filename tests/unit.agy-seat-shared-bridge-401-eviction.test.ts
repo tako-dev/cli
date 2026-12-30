@@ -346,14 +346,14 @@ setTimeout(() => { lock.release(); process.exit(0); }, 250);
       gw.setLeasesMeMode("other_lease");
 
       const h2 = await attachOrStartSharedBridge(creds, parseSeatArgs(["start", "cli", "--restore-on-exit"]), "cli");
-      expect(h2.reusedSharedBridge).toBe(false);
-      expect(h2.bridge.pid).not.toBe(oldPid);
+      expect(h2.reusedSharedBridge).toBe(true);
+      expect(h2.bridge.pid).toBe(oldPid);
       expect(h2.bridge.lease_id).toBe(102);
       expect(gw.acquireCount).toBe(2);
-      await waitUntil(() => !isPidAlive(oldPid), 5_000, "drifted old bridge terminated");
 
+      await detachSharedBridgeSession(h1);
       await detachSharedBridgeSession(h2, { forceRestore: true });
-      await waitUntil(() => !isPidAlive(h2.bridge.pid), 5_000, "replacement bridge exit");
+      await waitUntil(() => !isPidAlive(h2.bridge.pid), 5_000, "refreshed bridge exit");
     } finally {
       await gw.close();
     }

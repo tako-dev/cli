@@ -180,12 +180,20 @@ describe("agy-seat shared bridge 401 policy helpers & revoked-lease eviction", (
       );
 
       expect(gw.leasesMeCount).toBeGreaterThanOrEqual(1);
-      expect(handle.reusedSharedBridge).toBe(false);
+      expect(handle.reusedSharedBridge).toBe(true);
       expect(gw.acquireCount).toBe(2);
       expect(handle.bridge.lease_id).toBe(102);
-      expect(handle.bridge.pid).not.toBe(oldDaemonPid);
-      expect(handle.bridge.proxy_url).not.toBe(ready1.proxyUrl);
-      await waitUntil(() => !isPidAlive(oldDaemonPid), 5_000, "old zombie bridge terminated");
+      expect(handle.bridge.pid).toBe(oldDaemonPid);
+      expect(handle.bridge.proxy_url).toBe(ready1.proxyUrl);
+
+      // Existing win1 survives on the exact same proxy_url with refreshed lease 102!
+      writeFileSync(join(ctrlDir, "win1.probe"), "/v1internal:after-attach-refresh", "utf8");
+      const win1After = await waitForFileJson<{ ok: boolean; status: number; body: string }>(
+        join(ctrlDir, "win1.probe.json"),
+      );
+      expect(win1After.ok).toBe(true);
+      expect(win1After.status).toBe(200);
+      expect(JSON.parse(win1After.body).lease_id).toBe(102);
 
       const win2 = Bun.spawn(
         [

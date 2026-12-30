@@ -11,6 +11,7 @@ import {
   withSeatCoordLock,
 } from "./shared-bridge-protocol";
 import {
+  homeSeatStateDir,
   homeSharedBridgeRecordPath,
   isValidSharedBridgeRecord,
   legacyGeminiBridgePath,
@@ -211,6 +212,37 @@ export function writeSharedBridgeRecord(stateDir: string, rec: SharedBridgeRecor
   try { safeUnlink(legacyLocalBridgePath(stateDir)); } catch { /* ignore */ }
 }
 
+export function stickyBridgePortPath(homeDir: string): string {
+  return join(homeSeatStateDir(homeDir), "bridge-port.json");
+}
+
+export function readStickySharedBridgePort(homeDir: string): number | undefined {
+  const p = stickyBridgePortPath(homeDir);
+  if (!existsSync(p)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(p, "utf8")) as { port?: unknown };
+    const port = Number(parsed?.port);
+    if (Number.isInteger(port) && port >= 1024 && port <= 65535) return port;
+  } catch {
+    // ignore corrupt hint
+  }
+  return undefined;
+}
+
+function writeStickySharedBridgePort(homeDir: string, proxyUrl: string): void {
+  try {
+    const port = Number(new URL(proxyUrl).port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return;
+    atomicWriteFile(
+      stickyBridgePortPath(homeDir),
+      JSON.stringify({ port, updated_at: new Date().toISOString() }) + "\n",
+      0o600,
+    );
+  } catch {
+    // best-effort sticky port hint
+  }
+}
+
 /**
  * Single atomic write into `~/.tako/agy-seat/state.json` — eliminates the legacy
  * non-atomic dual-write split-brain between `<stateDir>/shared-bridge.json` and
@@ -218,6 +250,7 @@ export function writeSharedBridgeRecord(stateDir: string, rec: SharedBridgeRecor
  */
 export function persistSharedBridgeRecord(homeDir: string, stateDir: string, rec: SharedBridgeRecord): void {
   mutateSeatStateFile(homeDir, (doc) => ({ ...doc, shared_bridge: rec }));
+  writeStickySharedBridgePort(homeDir, rec.proxy_url);
   // Remove any stale legacy duplicate files once committed to the single authoritative state.json.
   try { safeUnlink(legacyGeminiBridgePath(homeDir)); } catch { /* ignore */ }
   try { safeUnlink(legacyLocalBridgePath(stateDir)); } catch { /* ignore */ }

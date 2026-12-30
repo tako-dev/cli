@@ -53,6 +53,7 @@ export class SeatBridgeEngine {
   private reacquireStartedAt: string | undefined;
   private switchInFlight: Promise<void> | null = null;
   private shuttingDown = false;
+  private invalidated = false;
   private closed = false;
   private shutdownPromise: Promise<void> | null = null;
 
@@ -116,6 +117,18 @@ export class SeatBridgeEngine {
       bindPort: this.opts.bindPort,
       getHealthSnapshot: this.opts.getHealthSnapshot,
       beforeForward: this.opts.beforeForward,
+      onLeaseInvalidRetry: async (failedHash) => {
+        if (this.shuttingDown || this.invalidated) return false;
+        if (failedHash && this.lease?.leaseTokenHash && failedHash !== this.lease.leaseTokenHash) {
+          return Boolean(this.lease?.leaseToken);
+        }
+        return this.ensureLease({
+          force: true,
+          invalidateCurrent: true,
+          reason: "PROXY_401_RETRY",
+          retryOn409: this.opts.reacquireMode === "cooldown",
+        });
+      },
       onStatus: (ev) => this.handleBridgeStatus(ev),
       onProxySuccess: (tokHash) => {
         if (!tokHash || tokHash === this.lease?.leaseTokenHash) this.leaseSawSuccess = true;
@@ -193,7 +206,7 @@ export class SeatBridgeEngine {
     expectedTokenHash?: string;
     retryOn409?: boolean;
   } = {}): Promise<boolean> {
-    if (this.shuttingDown) return Promise.resolve(false);
+    if (this.shuttingDown || this.invalidated) return Promise.resolve(false);
     if (this.reacquireInFlight) return this.reacquireInFlight;
     if (!reqOpts.force && this.isLeaseReady()) return Promise.resolve(true);
 
@@ -207,13 +220,18 @@ export class SeatBridgeEngine {
       }
       if (reqOpts.invalidateCurrent) this.lastInvalidReacquireAtMs = Date.now();
     } else if (this.opts.reacquireMode === "window") {
+      const voluntaryRefresh =
+        reqOpts.reason === "attach_refresh" ||
+        reqOpts.reason === "active_session_keepalive" ||
+        reqOpts.reason === "active_session_renew";
       const gate = canAttemptBridgeReacquire({
         timestamps: this.recentReacquireTimestamps,
         now: Date.now(),
-        leaseSawSuccess: this.leaseSawSuccess,
+        leaseSawSuccess: voluntaryRefresh ? true : this.leaseSawSuccess,
       });
       this.recentReacquireTimestamps = gate.nextTimestamps;
       if (!gate.allowed) {
+        this.invalidated = true;
         this.opts.onInvalidated?.(`${reqOpts.reason ?? "reacquire"}:${gate.reason ?? "reacquire_blocked"}`);
         return Promise.resolve(false);
       }
@@ -266,6 +284,7 @@ export class SeatBridgeEngine {
         }
         this.opts.onAcquireError?.(err);
         if (this.opts.reacquireMode === "window") {
+          this.invalidated = true;
           const detail = err instanceof Error ? err.message : String(err);
           this.opts.onInvalidated?.(`${reqOpts.reason ?? "reacquire"}: ${detail}`);
         }
@@ -316,7 +335,7 @@ export class SeatBridgeEngine {
   }
 
   private handleBridgeStatus(ev: BridgeStatusEvent): void {
-    if (this.shuttingDown) return;
+    if (this.shuttingDown || this.invalidated) return;
     const hdrs = ev.headers ?? {};
     const hdrAccount = (hdrs["x-tako-seat-account"] ?? "").trim();
     const hdrSwitched = (hdrs["x-tako-seat-switched"] ?? "").trim().toLowerCase() === "true";

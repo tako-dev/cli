@@ -27,6 +27,7 @@ export interface SharedBridgeControlHooks {
   buildRecord(): SharedBridgeRecord;
   isUnavailable(): { unavailable: boolean; reauthRequired: boolean };
   waitForPendingReacquire(): Promise<void>;
+  refreshLeaseIfNeeded?(force: boolean): Promise<SharedBridgeSwitchResult>;
   switchAccountIfNeeded(opts: {
     requestedAccount?: string;
     inviteCode?: string;
@@ -86,6 +87,7 @@ export function createSharedBridgeControlServer(hooks: SharedBridgeControlHooks)
           invite_code?: string;
           restore_on_exit?: boolean;
           release_on_exit?: boolean;
+          refresh_lease?: boolean;
         }>(req);
         const sessionId = (body.session_id || randomUUID()).trim();
         const pid = Number(body.pid || 0);
@@ -93,6 +95,18 @@ export function createSharedBridgeControlServer(hooks: SharedBridgeControlHooks)
         if (!Number.isInteger(pid) || pid <= 0) {
           sendControlJson(res, 400, { ok: false, error: "invalid pid" });
           return;
+        }
+
+        if (hooks.refreshLeaseIfNeeded) {
+          const rfRes = await hooks.refreshLeaseIfNeeded(Boolean(body.refresh_lease));
+          if (!rfRes.ok) {
+            if (rfRes.leaseInvalidated) {
+              sendUnavailable(res, true);
+              return;
+            }
+            sendControlJson(res, 422, { ok: false, error: serializeBridgeError(rfRes.error) });
+            return;
+          }
         }
 
         const swRes = await hooks.switchAccountIfNeeded({
