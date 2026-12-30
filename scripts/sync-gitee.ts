@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * 同步安装脚本到 Gitee
- * 用于国内用户快速下载
+ * 同步安装脚本到历史 Gitee 镜像
+ * 国内安装已改用 tako.shiroha.tech 同源脚本
  */
 
 import { $ } from "bun";
@@ -39,8 +39,8 @@ async function main() {
 
     console.log(`  ✓ 已同步到 Gitee (v${version})`);
     console.log(`\n国内安装命令:`);
-    console.log(`  curl -fsSL https://gitee.com/SHIR0HA/tako-cli/raw/master/install.sh | bash`);
-    console.log(`  irm https://gitee.com/SHIR0HA/tako-cli/raw/master/install.ps1 | iex`);
+    console.log(`  curl -fsSL https://tako.shiroha.tech/cli/install.sh | bash`);
+    console.log(`  powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://tako.shiroha.tech/cli/install.ps1 | iex"`);
   } catch (error) {
     // 可能没有改动，忽略错误
     if (String(error).includes("nothing to commit")) {
