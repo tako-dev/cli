@@ -532,7 +532,20 @@ describe("3. spawnDetachedManagedRun 0ms registration, sidecar PID (zero TOCTOU)
     const bus = new MeshBus({ dbPath, takoHome: dir });
     (bus as any).lastRefreshAt = Date.now();
 
+    // Warm up schema migration + file I/O once so the timed launch below measures
+    // steady-state 0ms registration rather than first-run SQLite/OS file-scan cost
+    // on shared CI runners (observed >700ms cold on windows-latest).
+    await bus.launchSession({
+      client: "claude",
+      cwd: dir,
+      prompt: "warmup",
+      async: true,
+      workerSpawner: () => ({ pid: process.pid }),
+    });
+
     let spawnedRunFile = "";
+    let spawnedAt = 0;
+    let preSpawnState: { liveStatus?: string; metaExists: boolean; streamExists: boolean } | undefined;
     const t0 = Date.now();
     const res = await bus.launchSession({
       client: "claude",
@@ -540,12 +553,27 @@ describe("3. spawnDetachedManagedRun 0ms registration, sidecar PID (zero TOCTOU)
       prompt: "重构登录模块并补充单测",
       model: "claude-sonnet-4-6",
       async: true,
-      workerSpawner: (runFilePath) => {
+      idWaitMs: 5_000,
+      workerSpawner: (runFilePath, meta) => {
+        spawnedAt = Date.now();
         spawnedRunFile = runFilePath;
+        // Registration must be durable synchronously before the worker spawns.
+        const probeDb = new SessionDatabase(dbPath);
+        preSpawnState = {
+          liveStatus: probeDb.getLiveSession(meta.sessionKey)?.status,
+          metaExists: existsSync(getManagedRunMetaPath(meta.sessionKey, dir)),
+          streamExists: existsSync(getManagedRunStreamPath(meta.sessionKey, dir)),
+        };
+        probeDb.close();
         return { pid: process.pid };
       },
     });
-    expect(Date.now() - t0).toBeLessThan(500);
+    expect(preSpawnState).toEqual({ liveStatus: "running", metaExists: true, streamExists: true });
+    expect(spawnedAt).toBeGreaterThanOrEqual(t0);
+    // POSIX runners finish registration in tens of ms; shared Windows runners can
+    // stall for hundreds of ms on NTFS/Defender I/O, so allow a calibrated bound
+    // there while keeping idWaitMs far above it to catch accidental polling waits.
+    expect(spawnedAt - t0).toBeLessThan(process.platform === "win32" ? 2_000 : 500);
     expect(res.ok).toBe(true);
     expect(res.async).toBe(true);
     expect(res.running).toBe(true);

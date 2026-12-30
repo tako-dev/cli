@@ -15,19 +15,18 @@ import { getProjectRoot } from "./_helpers/paths";
 const projectRoot = getProjectRoot();
 const ps1Path = join(projectRoot, "install.ps1");
 
-function findShell(candidates: string[]): string | undefined {
-  for (const shell of candidates) {
-    const probe = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], {
-      stdio: "ignore",
-    });
-    if (!probe.error && probe.status === 0) {
-      return shell;
-    }
-  }
-  return undefined;
+// Cold-starting the PowerShell runtime on shared CI runners (especially Ubuntu)
+// can take several seconds, so availability probing and parsing run in a single
+// subprocess invocation and both the subprocess and the test have headroom.
+const PS_SUBPROCESS_TIMEOUT_MS = 20_000;
+const PS_TEST_TIMEOUT_MS = 30_000;
+
+interface ParseAttempt {
+  shell?: string;
+  errors: string[];
 }
 
-function parseErrors(shell: string): string[] {
+function parseWithFirstAvailableShell(candidates: string[]): ParseAttempt {
   const escaped = ps1Path.replace(/'/g, "''");
   const script = [
     "$tokens = $null; $errors = $null",
@@ -35,13 +34,27 @@ function parseErrors(shell: string): string[] {
     "if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Output $_.Message }; exit 1 }",
     "Write-Output 'PARSE_OK'",
   ].join("; ");
-  const res = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", script], {
-    encoding: "utf8",
-  });
-  if (res.status === 0 && res.stdout.includes("PARSE_OK")) {
-    return [];
+  for (const shell of candidates) {
+    const res = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+      timeout: PS_SUBPROCESS_TIMEOUT_MS,
+    });
+    const spawnError = res.error as NodeJS.ErrnoException | undefined;
+    if (spawnError?.code === "ENOENT") {
+      continue;
+    }
+    if (spawnError) {
+      return { shell, errors: [`spawn failed: ${spawnError.message}`] };
+    }
+    if (res.status === 0 && res.stdout.includes("PARSE_OK")) {
+      return { shell, errors: [] };
+    }
+    return {
+      shell,
+      errors: [`${res.stdout ?? ""}${res.stderr ?? ""}`.trim() || `exit=${res.status}`],
+    };
   }
-  return [`${res.stdout ?? ""}${res.stderr ?? ""}`.trim() || `exit=${res.status}`];
+  return { errors: [] };
 }
 
 describe("install.ps1 — Windows PowerShell 5.1/7 compatibility", () => {
@@ -71,21 +84,23 @@ describe("install.ps1 — Windows PowerShell 5.1/7 compatibility", () => {
   });
 
   it("parses cleanly under Windows PowerShell 5.1 when available", () => {
-    const shell = findShell(process.platform === "win32" ? ["powershell.exe"] : ["powershell"]);
+    const { shell, errors } = parseWithFirstAvailableShell(
+      process.platform === "win32" ? ["powershell.exe"] : ["powershell"],
+    );
     if (!shell) {
       if (process.platform === "win32") {
         throw new Error("Windows PowerShell 5.1 is required on Windows runners");
       }
       return;
     }
-    expect(parseErrors(shell)).toEqual([]);
-  });
+    expect(errors).toEqual([]);
+  }, PS_TEST_TIMEOUT_MS);
 
   it("parses cleanly under PowerShell 7 when available", () => {
-    const shell = findShell(["pwsh", "pwsh.exe"]);
+    const { shell, errors } = parseWithFirstAvailableShell(["pwsh", "pwsh.exe"]);
     if (!shell) {
       return;
     }
-    expect(parseErrors(shell)).toEqual([]);
-  });
+    expect(errors).toEqual([]);
+  }, PS_TEST_TIMEOUT_MS);
 });
