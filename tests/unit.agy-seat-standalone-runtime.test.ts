@@ -111,6 +111,11 @@ process.exit(0);
 `;
   writeFileSync(scriptPath, code, "utf8");
   chmodSync(scriptPath, 0o755);
+  if (process.platform === "win32" && !filename.endsWith(".mjs")) {
+    const cmdPath = `${scriptPath}.cmd`;
+    writeFileSync(cmdPath, `@echo off\r\n"${nodeBin}" "${scriptPath}" %*\r\n`, "utf8");
+    return cmdPath;
+  }
   return scriptPath;
 }
 
@@ -208,7 +213,15 @@ describe("standalone dist/agy-seat-runtime.mjs bundle & plain Node.js lifecycle"
     writeFileSync(unifiedSessionPath, personalSession, "utf8");
 
     const mockAgyScript = writePlainNodeMockAgy(root, "mock-agy.mjs");
-    const mockHubExecutable = writePlainNodeMockAgy(root, "mock-antigravity-hub");
+    const mockHubExecutable =
+      process.platform === "win32"
+        ? (() => {
+            const mjs = writePlainNodeMockAgy(root, "mock-antigravity-hub.mjs");
+            const cmd = join(root, "mock-antigravity-hub.cmd");
+            writeFileSync(cmd, `@echo off\r\n"${nodeBin}" "${mjs}" %*\r\n`, "utf8");
+            return cmd;
+          })()
+        : writePlainNodeMockAgy(root, "mock-antigravity-hub.mjs");
     const gw = await startMockSeatGateway();
     const baseEnv: NodeJS.ProcessEnv = {
       ...process.env, HOME: homeDir, USERPROFILE: homeDir, TAKO_HOME: takoHome,
