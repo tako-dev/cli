@@ -32,6 +32,9 @@ const args = process.argv.slice(2).filter((a, i, arr) => {
   if (a === "--dangerously-skip-permissions") return false;
   if (a === "--settings" || arr[i - 1] === "--settings") return false;
   if (a === "--subclient_type" || arr[i - 1] === "--subclient_type") return false;
+  if (a === "--refresh-token" || arr[i - 1] === "--refresh-token" || a.startsWith("--refresh-token=")) return false;
+  if (a === "--proxy-server" || arr[i - 1] === "--proxy-server" || a.startsWith("--proxy-server=")) return false;
+  if (a === "--proxy-bypass-list" || arr[i - 1] === "--proxy-bypass-list" || a.startsWith("--proxy-bypass-list=")) return false;
   return true;
 });
 const [controlDir, name] = args;

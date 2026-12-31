@@ -107,14 +107,16 @@ describe("agy-seat personal backup, fresh-machine isolation & lossless restore",
 
     const res = restorePersonalOrClearPlaceholder(homeDir, stateDir);
     expect(res.clearedPlaceholders).toBe(3);
-    expect(res.clearedCloudInstallationIds).toBe(2);
-    expect(res.clearedCloudSettings).toBe(2);
+    expect(res.clearedCloudInstallationIds).toBe(3);
+    expect(res.clearedCloudSettings).toBe(3);
     expect(res.clearedAppStorage).toBe(true);
 
     expect(existsSync(join(homeDir, ".gemini", "antigravity-cli", "installation_id"))).toBe(false);
     expect(existsSync(join(homeDir, ".gemini", "antigravity", "installation_id"))).toBe(false);
+    expect(existsSync(join(homeDir, ".gemini", "antigravity-ide", "installation_id"))).toBe(false);
     expect(existsSync(join(homeDir, ".gemini", "antigravity-cli", "settings.json"))).toBe(false);
     expect(existsSync(join(homeDir, ".gemini", "antigravity", "settings.json"))).toBe(false);
+    expect(existsSync(join(homeDir, ".gemini", "antigravity-ide", "settings.json"))).toBe(false);
     expect(existsSync(storagePath)).toBe(false);
   });
 

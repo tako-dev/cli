@@ -67,6 +67,7 @@ export interface AttachedSessionEntry {
   sessionId: string;
   pid: number;
   childPid?: number;
+  detached?: boolean;
   clientKind: SeatClientKind;
   restoreOnExit: boolean;
   releaseOnExit: boolean;
@@ -263,6 +264,9 @@ export async function postHandshake(
 }
 
 export function isSessionAlive(entry: AttachedSessionEntry): boolean {
+  if (entry.detached) {
+    return Boolean(entry.childPid && isPidAlive(entry.childPid));
+  }
   if (isPidAlive(entry.pid)) return true;
   if (entry.childPid && isPidAlive(entry.childPid)) return true;
   return false;

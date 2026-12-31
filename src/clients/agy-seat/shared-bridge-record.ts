@@ -9,6 +9,7 @@ export interface SharedBridgeRecordContext {
   instanceId: string;
   ownerHash: string;
   canonicalStateDir: string;
+  backupStateDir?: string;
   gatewayHash: string;
   identityHash: string;
   deviceFp: string;
@@ -30,6 +31,7 @@ export function buildSharedBridgeRecordSnapshot(ctx: SharedBridgeRecordContext):
     pid: process.pid,
     owner: ctx.ownerHash,
     state_dir: ctx.canonicalStateDir,
+    ...(ctx.backupStateDir ? { backup_state_dir: ctx.backupStateDir } : {}),
     gateway: ctx.gatewayHash,
     identity: ctx.identityHash,
     device_fingerprint: ctx.deviceFp,
@@ -59,6 +61,7 @@ export function buildSharedBridgeHealthSnapshot(opts: {
   reauthReason?: string;
   reauthAt?: string;
   activeSessions: number;
+  managedChildPids?: number[];
 }): SharedBridgeHealth {
   const healthy = !opts.engine.isShuttingDown && !opts.reauthRequired;
   const startedRefresh = opts.engine.pendingReacquireStartedAt;
@@ -74,5 +77,6 @@ export function buildSharedBridgeHealthSnapshot(opts: {
     ...(opts.reauthAt ? { reauth_at: opts.reauthAt } : {}),
     ...opts.record,
     active_sessions: opts.activeSessions,
+    ...(opts.managedChildPids ? { managed_child_pids: opts.managedChildPids } : {}),
   };
 }

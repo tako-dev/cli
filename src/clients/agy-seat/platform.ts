@@ -3,7 +3,17 @@ import { existsSync, readFileSync } from "node:fs";
 import { release } from "node:os";
 import { join, posix as posixPath, win32 as win32Path } from "node:path";
 import { splitAgyPathEnv } from "../agy-binary";
+import type { SeatClientKind } from "./cli-args";
 import { HARDWARE_UUID_CMD_TIMEOUT_MS, SW_VERS_CMD_TIMEOUT_MS } from "./timeouts";
+
+export type DesktopBinaryFlavor = "antigravity-ide" | "antigravity-hub";
+
+export function detectDesktopBinaryFlavor(binPath: string): DesktopBinaryFlavor {
+  const lower = binPath.toLowerCase();
+  return lower.includes("antigravity ide") || lower.includes("antigravity-ide")
+    ? "antigravity-ide"
+    : "antigravity-hub";
+}
 
 export function currentPlatform(): NodeJS.Platform {
   return process.platform;
@@ -109,21 +119,49 @@ export function resolveDesktopAppBinaryCandidates(
   homeDir: string,
   platform: NodeJS.Platform = process.platform,
   env: Record<string, string | undefined> = process.env,
+  kind?: SeatClientKind,
 ): string[] {
+  const pathImpl = pathModuleForPlatform(platform);
+  let ideCandidates: string[];
+  let hubCandidates: string[];
+
   if (isMacPlatform(platform)) {
-    return [
+    ideCandidates = [
+      "/Applications/Antigravity IDE.app/Contents/MacOS/Electron",
+      pathImpl.join(homeDir, "Applications", "Antigravity IDE.app", "Contents", "MacOS", "Electron"),
+      "/Applications/Antigravity IDE.app/Contents/MacOS/Antigravity IDE",
+      pathImpl.join(homeDir, "Applications", "Antigravity IDE.app", "Contents", "MacOS", "Antigravity IDE"),
+    ];
+    hubCandidates = [
       "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
-      join(homeDir, "Applications", "Antigravity.app", "Contents", "MacOS", "Antigravity"),
+      pathImpl.join(homeDir, "Applications", "Antigravity.app", "Contents", "MacOS", "Antigravity"),
+    ];
+  } else if (isWindowsPlatform(platform)) {
+    const localAppData = env.LOCALAPPDATA?.trim() || pathImpl.join(homeDir, "AppData", "Local");
+    const programFiles = env.ProgramFiles?.trim() || "C:\\Program Files";
+    ideCandidates = [
+      pathImpl.join(localAppData, "Programs", "Antigravity IDE", "Antigravity IDE.exe"),
+      pathImpl.join(localAppData, "Antigravity IDE", "Antigravity IDE.exe"),
+      pathImpl.join(programFiles, "Antigravity IDE", "Antigravity IDE.exe"),
+    ];
+    hubCandidates = [
+      pathImpl.join(localAppData, "Programs", "Antigravity", "Antigravity.exe"),
+      pathImpl.join(localAppData, "Antigravity", "Antigravity.exe"),
+      pathImpl.join(programFiles, "Antigravity", "Antigravity.exe"),
+    ];
+  } else {
+    ideCandidates = [
+      pathImpl.join(homeDir, ".local", "share", "antigravity-ide", "antigravity-ide"),
+      "/usr/share/antigravity-ide/antigravity-ide",
+      "/opt/Antigravity IDE/antigravity-ide",
+    ];
+    hubCandidates = [
+      pathImpl.join(homeDir, ".local", "share", "antigravity", "antigravity"),
+      "/usr/share/antigravity/antigravity",
     ];
   }
-  if (isWindowsPlatform(platform)) {
-    const localAppData = env.LOCALAPPDATA?.trim() || join(homeDir, "AppData", "Local");
-    return [
-      join(localAppData, "Programs", "Antigravity", "Antigravity.exe"),
-      join(localAppData, "Antigravity", "Antigravity.exe"),
-    ];
-  }
-  return [];
+
+  return kind === "ide" ? [...ideCandidates, ...hubCandidates] : [...hubCandidates, ...ideCandidates];
 }
 
 export function resolveAgyShimCandidates(

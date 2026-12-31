@@ -35,7 +35,7 @@ export interface SharedBridgeControlHooks {
   }): Promise<SharedBridgeSwitchResult>;
   ensureDesktopPrepared(clientKind: SeatClientKind): void;
   attachSession(entry: AttachedSessionEntry): number;
-  updateSessionChildPid(sessionId: string, childPid: number): void;
+  updateSessionChildPid(sessionId: string, childPid: number, detached?: boolean): boolean | void;
   detachSession(opts: {
     sessionId?: string;
     forceRelease: boolean;
@@ -155,9 +155,15 @@ export function createSharedBridgeControlServer(hooks: SharedBridgeControlHooks)
       }
 
       if (method === "POST" && urlPath === "/update-child") {
-        const body = await readControlJsonBody<{ session_id?: string; child_pid?: number }>(req);
-        if (body.session_id && typeof body.child_pid === "number" && body.child_pid > 0) {
-          hooks.updateSessionChildPid(body.session_id, body.child_pid);
+        const body = await readControlJsonBody<{ session_id?: string; child_pid?: number; detached?: boolean }>(req);
+        if (!body.session_id || typeof body.child_pid !== "number" || body.child_pid <= 0) {
+          sendControlJson(res, 400, { ok: false, error: "invalid session_id or child_pid" });
+          return;
+        }
+        const updated = hooks.updateSessionChildPid(body.session_id, body.child_pid, Boolean(body.detached));
+        if (updated === false) {
+          sendControlJson(res, 410, { ok: false, error: "session not found" });
+          return;
         }
         sendControlJson(res, 200, { ok: true });
         return;

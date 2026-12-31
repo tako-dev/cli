@@ -23,9 +23,12 @@ export type ManagedFileKey =
   | "hub_token"
   | "cli_iid"
   | "hub_iid"
+  | "ide_iid"
   | "cli_settings"
   | "hub_settings"
-  | "app_storage";
+  | "ide_settings"
+  | "app_storage"
+  | "ide_vscdb";
 
 export interface ManagedFileEntry {
   existedBefore: boolean;
@@ -82,10 +85,12 @@ export interface RestoreResult {
   restoredHub: boolean;
   restoredInstallationId: boolean;
   restoredAppStorage: boolean;
+  restoredIdeVscdb?: boolean;
   clearedPlaceholders: number;
   clearedCloudInstallationIds: number;
   clearedCloudSettings: number;
   clearedAppStorage: boolean;
+  clearedIdeVscdb?: boolean;
   /** Personal unified-session bytes were written back. */
   unifiedSessionRestored: boolean;
   /**
@@ -93,6 +98,11 @@ export interface RestoreResult {
    * is a new personal login and the session file was not overwritten.
    */
   unifiedSessionBackupRetained: boolean;
+  /**
+   * Verified IDE `state.vscdb` backup was retained because SQLite was unavailable or
+   * the database was locked/unwritable during restore; a subsequent restore retries idempotently.
+   */
+  ideVscdbBackupRetained?: boolean;
 }
 
 export class UntracedSeatPlaceholderError extends Error {
@@ -166,6 +176,7 @@ export interface TokenPaths {
   geminiDir: string;
   cliDir: string;
   hubDir: string;
+  ideDir: string;
   backupDir: string;
   cliTokenPath: string;
   cliUnifiedTokenPath: string;
@@ -173,8 +184,10 @@ export interface TokenPaths {
   hubTokenPath: string;
   cliInstallIdPath: string;
   hubInstallIdPath: string;
+  ideInstallIdPath: string;
   cliSettingsPath: string;
   hubSettingsPath: string;
+  ideSettingsPath: string;
   manifestPath: string;
   bindPath: string;
 }
@@ -183,11 +196,13 @@ export function tokenPaths(homeDir: string, stateDir: string): TokenPaths {
   const geminiDir = join(homeDir, ".gemini");
   const cliDir = join(geminiDir, "antigravity-cli");
   const hubDir = join(geminiDir, "antigravity");
+  const ideDir = join(geminiDir, "antigravity-ide");
   const backupDir = personalBackupDir(stateDir);
   return {
     geminiDir,
     cliDir,
     hubDir,
+    ideDir,
     backupDir,
     cliTokenPath: join(cliDir, "antigravity-oauth-token"),
     cliUnifiedTokenPath: join(cliDir, "antigravity-oauth-token-unified"),
@@ -195,8 +210,10 @@ export function tokenPaths(homeDir: string, stateDir: string): TokenPaths {
     hubTokenPath: join(geminiDir, "jetski-standalone-oauth-token"),
     cliInstallIdPath: join(cliDir, "installation_id"),
     hubInstallIdPath: join(hubDir, "installation_id"),
+    ideInstallIdPath: join(ideDir, "installation_id"),
     cliSettingsPath: join(cliDir, "settings.json"),
     hubSettingsPath: join(hubDir, "settings.json"),
+    ideSettingsPath: join(ideDir, "settings.json"),
     manifestPath: join(backupDir, "gemini-session-manifest.json"),
     bindPath: join(backupDir, "gemini-placeholder.bind"),
   };

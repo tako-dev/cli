@@ -34,6 +34,9 @@ export const KNOWN_AUTO_UPDATE_HOST =
 
 export function isBlockedAutoUpdateHost(host: string): boolean {
   const lower = host.trim().toLowerCase();
+  // Antigravity IDE v2.10.0 bootstraps ~/.gemini/bin/agy(.exe) from antigravity-cli-auto-updater-*.run.app;
+  // allow CLI runtime downloads through direct CONNECT while continuing to block desktop Hub/IDE auto-updaters.
+  if (lower.startsWith("antigravity-cli-auto-updater")) return false;
   return (
     lower === KNOWN_AUTO_UPDATE_HOST ||
     (lower.includes("auto-updater") && lower.endsWith(".run.app"))

@@ -39,6 +39,7 @@ export interface ParsedFlags {
   forgetLease: boolean;
   claimUntraced: boolean;
   json: boolean;
+  detachDesktop: boolean;
   restoreOnExit: boolean;
   releaseOnExit: boolean;
   help: boolean;
@@ -102,6 +103,7 @@ export function printSeatHelp(): void {
   --no-auto-switch     禁用额度见底自动零重启换席
   --no-skip-permissions  禁用默认 --dangerously-skip-permissions 跳过权限确认
   --bin <PATH>         覆盖本地 agy / Antigravity 可执行文件路径
+  --detach-desktop     桌面端（hub / ide）分离启动并由共享桥守护进程接管生命周期
   --restore-on-exit    退出时自动无损恢复原有个人 Google 登录态
   --release-on-exit    退出时自动归还云端席位
   --forget-lease       restore-personal 专用：已确认远端租约失效时清除本地归还回执
@@ -146,6 +148,7 @@ export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
     forgetLease: false,
     claimUntraced: false,
     json: false,
+    detachDesktop: false,
     restoreOnExit: false,
     releaseOnExit: false,
     help: false,
@@ -166,6 +169,8 @@ export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
       out.help = true;
     } else if (a === "--json") {
       out.json = true;
+    } else if (a === "--detach-desktop") {
+      out.detachDesktop = true;
     } else if (a === "--restore-on-exit") {
       out.restoreOnExit = true;
     } else if (a === "--release-on-exit") {

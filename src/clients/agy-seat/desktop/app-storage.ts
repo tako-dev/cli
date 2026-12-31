@@ -13,6 +13,7 @@ import {
   type RestoreResult,
 } from "../storage";
 import { resolveDesktopAppStoragePath } from "../platform";
+import { prepareDesktopIdeVscdb } from "./ide-vscdb";
 
 export { resolveDesktopAppStoragePath };
 
@@ -111,6 +112,7 @@ export function prepareDesktopAppStorage(
   if (supersededBackup) {
     cleanupSessionBackupFile(stateDir, supersededBackup);
   }
+  prepareDesktopIdeVscdb(homeDir, stateDir, platform, env);
 }
 
 export function restoreAppStorageEntry(

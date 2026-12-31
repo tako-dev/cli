@@ -88,20 +88,37 @@ export async function isStaleUnverifiedSharedBridgeLock(
 export async function updateSharedBridgeChildPid(
   handle: AttachedSharedBridgeHandle,
   childPid: number | undefined,
-): Promise<void> {
-  if (!childPid || childPid <= 0) return;
-  try {
-    await requestSharedBridgeControl({
-      port: handle.bridge.control_port,
-      secret: handle.bridge.bridge_secret,
-      method: "POST",
-      path: "/update-child",
-      body: { session_id: handle.sessionId, child_pid: childPid },
-      timeoutMs: BRIDGE_UPDATE_CHILD_TIMEOUT_MS,
-    });
-  } catch {
-    // best-effort child pid hint
+  opts?: { detached?: boolean },
+): Promise<boolean> {
+  if (!childPid || childPid <= 0) return false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await requestSharedBridgeControl<{ ok?: boolean }>({
+        port: handle.bridge.control_port,
+        secret: handle.bridge.bridge_secret,
+        method: "POST",
+        path: "/update-child",
+        body: {
+          session_id: handle.sessionId,
+          child_pid: childPid,
+          ...(opts?.detached ? { detached: true } : {}),
+        },
+        timeoutMs: BRIDGE_UPDATE_CHILD_TIMEOUT_MS,
+      });
+      if (resp.status === 200 && resp.data?.ok !== false) {
+        return true;
+      }
+    } catch {
+      // retry once on transient control-plane failure
+    }
+    if (attempt === 0) {
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, 100);
+        t.unref?.();
+      });
+    }
   }
+  return false;
 }
 
 export async function detachSharedBridgeSession(

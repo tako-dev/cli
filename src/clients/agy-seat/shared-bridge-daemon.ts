@@ -8,7 +8,7 @@ import { canonicalizeSeatPath, sha256Hex } from "./fs-util";
 import { acquireSeat, buildDeviceFingerprint } from "./gateway-client";
 import { computeSeatOwnerHash } from "./ownership";
 import { normalizeClientOs } from "./platform";
-import { acquireSeatLock, validateSessionContinuity } from "./session";
+import { acquireSeatLock, isPidAlive, validateSessionContinuity } from "./session";
 import { createSharedBridgeControlServer } from "./shared-bridge-control";
 import {
   applyLeaseToLocalState,
@@ -149,7 +149,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
 
     const buildRecord = () =>
       buildSharedBridgeRecordSnapshot({
-        instanceId, ownerHash, canonicalStateDir, gatewayHash, identityHash,
+        instanceId, ownerHash, canonicalStateDir, backupStateDir, gatewayHash, identityHash,
         deviceFp, bridgeSecret, startedAt, controlPort,
         personalBackedUp: tokResult.personalBackedUp, desktopPrepared, engine: engine!,
       });
@@ -325,6 +325,9 @@ export async function runSharedBridgeDaemon(): Promise<number> {
           reauthReason,
           reauthAt,
           activeSessions: sessions.size,
+          managedChildPids: [...sessions.values()]
+            .map((s) => s.childPid)
+            .filter((p): p is number => typeof p === "number" && p > 0 && isPidAlive(p)),
         }),
       isUnavailable: () => ({ unavailable: engine!.isShuttingDown || reauthRequired, reauthRequired }),
       waitForPendingReacquire: async () => {
@@ -390,9 +393,12 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         pendingReleaseOnExit = pendingReleaseOnExit || entry.releaseOnExit;
         return sessions.size;
       },
-      updateSessionChildPid: (sessionId, childPid) => {
+      updateSessionChildPid: (sessionId, childPid, detached) => {
         const entry = sessions.get(sessionId);
-        if (entry) entry.childPid = childPid;
+        if (!entry) return false;
+        entry.childPid = childPid;
+        if (detached) entry.detached = true;
+        return true;
       },
       detachSession: async ({ sessionId, forceRelease, forceRestore }) => {
         if (sessionId) {

@@ -29,6 +29,8 @@ import {
   UntracedSeatPlaceholderError,
   writeIsolatedBackup,
   writeManifest,
+  type ManagedFileEntry,
+  type ManagedFileKey,
   type PersonalAuthInspection,
   type PlaceholderWriteResult,
   type RestoreOptions,
@@ -83,8 +85,11 @@ export class PlaceholderManager {
     const hasBackupHub = readVerifiedBackup(this.stateDir, manifest?.files.hub_token) !== null;
     const hasBackupIid =
       readVerifiedBackup(this.stateDir, manifest?.files.cli_iid) !== null ||
-      readVerifiedBackup(this.stateDir, manifest?.files.hub_iid) !== null;
-    const hasBackupAppStorage = readVerifiedBackup(this.stateDir, manifest?.files.app_storage) !== null;
+      readVerifiedBackup(this.stateDir, manifest?.files.hub_iid) !== null ||
+      readVerifiedBackup(this.stateDir, manifest?.files.ide_iid) !== null;
+    const hasBackupAppStorage =
+      readVerifiedBackup(this.stateDir, manifest?.files.app_storage) !== null ||
+      readVerifiedBackup(this.stateDir, manifest?.files.ide_vscdb) !== null;
 
     const hasLivePersonalCliLegacy = hasLivePersonalToken(cliRaw);
     const hasLivePersonalCliUnified = hasLivePersonalToken(cliUnifiedRaw);
@@ -183,6 +188,7 @@ export class PlaceholderManager {
     for (const st of [
       { key: "cli_settings" as const, path: p.cliSettingsPath },
       { key: "hub_settings" as const, path: p.hubSettingsPath },
+      { key: "ide_settings" as const, path: p.ideSettingsPath },
     ]) {
       if (!existsSync(st.path)) {
         atomicWriteFile(st.path, defaultSettingsContent, 0o600);
@@ -222,6 +228,7 @@ export class PlaceholderManager {
     for (const target of [
       { key: "cli_iid" as const, livePath: p.cliInstallIdPath, bakName: "cli_installation_id.bak" },
       { key: "hub_iid" as const, livePath: p.hubInstallIdPath, bakName: "hub_installation_id.bak" },
+      { key: "ide_iid" as const, livePath: p.ideInstallIdPath, bakName: "ide_installation_id.bak" },
     ]) {
       const existingRaw = readOptionalText(target.livePath);
       const prev = manifest.files[target.key];
@@ -268,13 +275,18 @@ export class PlaceholderManager {
       clearedAppStorage: false,
       unifiedSessionRestored: false,
       unifiedSessionBackupRetained: false,
+      ideVscdbBackupRetained: false,
     };
 
     const clearLivePlaceholdersOnly = () => {
       for (const target of PLACEHOLDER_TARGETS) {
         const livePath = target.resolvePath(p);
         const liveRaw = readOptionalText(livePath);
-        if (liveRaw !== null && isPlaceholderTokenContent(liveRaw) && safeUnlink(livePath)) {
+        if (
+          liveRaw !== null &&
+          (isPlaceholderTokenContent(liveRaw) || isNullSignedOutTokenStub(liveRaw)) &&
+          safeUnlink(livePath)
+        ) {
           res.clearedPlaceholders++;
         }
       }
@@ -352,6 +364,7 @@ export class PlaceholderManager {
     for (const target of [
       { key: "cli_iid" as const, livePath: p.cliInstallIdPath },
       { key: "hub_iid" as const, livePath: p.hubInstallIdPath },
+      { key: "ide_iid" as const, livePath: p.ideInstallIdPath },
     ]) {
       const entry = manifest.files[target.key];
       if (!entry) continue;
@@ -371,6 +384,7 @@ export class PlaceholderManager {
     for (const st of [
       { key: "cli_settings" as const, livePath: p.cliSettingsPath },
       { key: "hub_settings" as const, livePath: p.hubSettingsPath },
+      { key: "ide_settings" as const, livePath: p.ideSettingsPath },
     ]) {
       const entry = manifest.files[st.key];
       if (!entry || entry.existedBefore || !entry.cloudHash) continue;
@@ -383,14 +397,24 @@ export class PlaceholderManager {
     if (manifest.files.app_storage && this.desktopHook) {
       this.desktopHook.restoreAppStorage(this.homeDir, this.stateDir, manifest.files.app_storage, opts?.platform, env, backupsToRemove, res);
     }
+    if (manifest.files.ide_vscdb && this.desktopHook?.restoreIdeVscdb) {
+      this.desktopHook.restoreIdeVscdb(this.homeDir, this.stateDir, manifest.files.ide_vscdb, opts?.platform, env, backupsToRemove, res);
+    }
 
     for (const bakPath of backupsToRemove) cleanupSessionBackupFile(this.stateDir, bakPath);
     safeUnlink(p.bindPath);
+    const retainedFiles: Partial<Record<ManagedFileKey, ManagedFileEntry>> = {};
     if (sessionOutcome.retainedBackup && manifest.files.cli_unified_session) {
+      retainedFiles.cli_unified_session = manifest.files.cli_unified_session;
+    }
+    if (res.ideVscdbBackupRetained && manifest.files.ide_vscdb) {
+      retainedFiles.ide_vscdb = manifest.files.ide_vscdb;
+    }
+    if (Object.keys(retainedFiles).length > 0) {
       writeManifest(this.stateDir, {
         version: 1,
         provider: "gemini",
-        files: { cli_unified_session: manifest.files.cli_unified_session },
+        files: retainedFiles,
       });
     } else {
       safeUnlink(p.manifestPath);

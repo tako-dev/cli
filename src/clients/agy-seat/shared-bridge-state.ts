@@ -40,6 +40,7 @@ export interface SharedBridgeRecord {
   pid: number;
   owner: string;
   state_dir?: string;
+  backup_state_dir?: string;
   gateway: string;
   identity: string;
   device_fingerprint: string;
@@ -76,6 +77,7 @@ export interface SharedBridgeHealth {
   pid: number;
   owner: string;
   state_dir?: string;
+  backup_state_dir?: string;
   gateway: string;
   identity: string;
   proxy_url: string;
@@ -93,6 +95,7 @@ export interface SharedBridgeHealth {
   personal_backed_up: boolean;
   desktop_prepared?: boolean;
   active_sessions: number;
+  managed_child_pids?: number[];
 }
 
 export interface SharedBridgeAttachResponse {
