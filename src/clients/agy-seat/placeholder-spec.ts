@@ -65,6 +65,7 @@ export function buildPlaceholderTokenPayload(opts: {
     },
     auth_method: PLACEHOLDER_AUTH_METHOD,
     id_token_email: opts.accountEmail?.trim() || DEFAULT_PLACEHOLDER_EMAIL,
+    aicode_scope_sign_out_attempted_at: 1798600000,
   };
   if (opts.unified) base.unified = true;
   return JSON.stringify(base, null, 2) + "\n";

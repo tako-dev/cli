@@ -142,6 +142,26 @@ export function isPlaceholderTokenContent(raw: string): boolean {
   }
 }
 
+/**
+ * Recognizes Antigravity 2.41+ sign-out marker stubs (`{"token": null, "aicode_scope_sign_out_attempted_at": ...}`)
+ * so they are never mistaken for a real personal Google OAuth token or backed up over an existing personal backup.
+ */
+export function isNullSignedOutTokenStub(raw: string): boolean {
+  if (!raw.trim()) return false;
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+    return "token" in obj && obj.token === null;
+  } catch {
+    return false;
+  }
+}
+
+export function hasLivePersonalToken(raw: string | null): boolean {
+  if (raw === null || !raw.trim()) return false;
+  return !isPlaceholderTokenContent(raw) && !isNullSignedOutTokenStub(raw);
+}
+
 export interface TokenPaths {
   geminiDir: string;
   cliDir: string;

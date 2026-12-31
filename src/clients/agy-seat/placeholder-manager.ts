@@ -12,6 +12,8 @@ import {
   atomicWriteFile,
   backupAndClearUnifiedSession,
   cleanupSessionBackupFile,
+  hasLivePersonalToken,
+  isNullSignedOutTokenStub,
   isPlaceholderOwnedByStateDir,
   isPlaceholderTokenContent,
   loadOrInitManifest,
@@ -84,14 +86,13 @@ export class PlaceholderManager {
       readVerifiedBackup(this.stateDir, manifest?.files.hub_iid) !== null;
     const hasBackupAppStorage = readVerifiedBackup(this.stateDir, manifest?.files.app_storage) !== null;
 
-    const hasLivePersonalCliLegacy = cliRaw !== null && cliRaw.trim().length > 0 && !cliIsPlaceholder;
-    const hasLivePersonalCliUnified =
-      cliUnifiedRaw !== null && cliUnifiedRaw.trim().length > 0 && !cliUnifiedIsPlaceholder;
+    const hasLivePersonalCliLegacy = hasLivePersonalToken(cliRaw);
+    const hasLivePersonalCliUnified = hasLivePersonalToken(cliUnifiedRaw);
 
     return {
       hasLivePersonalCliToken: hasLivePersonalCliLegacy || hasLivePersonalCliUnified,
       hasLivePersonalCliUnifiedToken: hasLivePersonalCliUnified,
-      hasLivePersonalHubToken: hubRaw !== null && hubRaw.trim().length > 0 && !hubIsPlaceholder,
+      hasLivePersonalHubToken: hasLivePersonalToken(hubRaw),
       hasLivePlaceholder: cliIsPlaceholder || cliUnifiedIsPlaceholder || hubIsPlaceholder,
       hasBackupCliToken: hasBackupCli,
       hasBackupHubToken: hasBackupHub,
@@ -150,7 +151,7 @@ export class PlaceholderManager {
       const liveRaw = readOptionalText(livePath);
       const prev = manifest.files[target.key];
 
-      if (liveRaw && liveRaw.trim() && !isPlaceholderTokenContent(liveRaw)) {
+      if (liveRaw && hasLivePersonalToken(liveRaw)) {
         const snap = writeIsolatedBackup(this.stateDir, target.bakName, liveRaw);
         const oldAbs = resolveSafeBackupPath(this.stateDir, prev?.backupRelPath);
         if (oldAbs) supersededBackups.push(oldAbs);
@@ -317,8 +318,9 @@ export class PlaceholderManager {
       const livePath = target.resolvePath(p);
       const entry = manifest.files[target.key];
       const liveRaw = readOptionalText(livePath);
-      const liveIsPersonal = liveRaw !== null && liveRaw.trim().length > 0 && !isPlaceholderTokenContent(liveRaw);
-      const liveIsPlaceholder = liveRaw !== null && isPlaceholderTokenContent(liveRaw);
+      const liveIsPersonal = hasLivePersonalToken(liveRaw);
+      const liveIsPlaceholder =
+        liveRaw !== null && (isPlaceholderTokenContent(liveRaw) || isNullSignedOutTokenStub(liveRaw));
       const verifiedBak = readVerifiedBackup(this.stateDir, entry);
 
       if (target.key === "cli_unified_token" && liveIsPersonal && !(verifiedBak !== null && verifiedBak.raw === liveRaw)) {
