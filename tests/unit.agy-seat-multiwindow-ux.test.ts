@@ -139,6 +139,10 @@ describe("agy-seat multi-window UX, error pauses, dist bundle & coord lock", () 
 
     expect(formatSeatError(new SeatGatewayError(409, "SEAT_IN_USE", "in use"))).toContain("https://tako.shiroha.tech/seats");
     expect(formatSeatError(new SeatGatewayError(403, "MONTHLY_DEVICE_LIMIT_REACHED", "本月已达设备上限（2/2 台）"))).toContain("本月已达设备上限");
+    const noSeatMsg = formatSeatError(new SeatGatewayError(429, "NO_SEAT_AVAILABLE", "no seat available"));
+    expect(noSeatMsg).toContain("https://tako.shiroha.tech/seats");
+    expect(noSeatMsg).not.toContain("3 人拼车");
+    expect(noSeatMsg).not.toContain("单号最多 3 人");
 
     const fakeStdin = Object.assign(new EventEmitter(), {
       isTTY: true,
