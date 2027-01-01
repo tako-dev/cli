@@ -39,6 +39,7 @@ export interface ParsedFlags {
   forgetLease: boolean;
   claimUntraced: boolean;
   json: boolean;
+  detachDesktop: boolean;
   restoreOnExit: boolean;
   releaseOnExit: boolean;
   help: boolean;
@@ -47,7 +48,7 @@ export interface ParsedFlags {
 export function normalizeClientKind(raw: string | undefined): SeatClientKind {
   const v = (raw ?? "cli").trim().toLowerCase();
   if (v === "hub" || v === "antigravity-hub") return "hub";
-  if (v === "ide" || v === "antigravity-ide") return "ide";
+  if (v === "ide" || v === "desktop" || v === "antigravity-ide" || v === "antigravity-desktop") return "ide";
   return "cli";
 }
 
@@ -66,7 +67,7 @@ export function printSeatHelp(): void {
   console.log(`Tako Antigravity 云端席位模式（tako agy seat）
 
 用法:
-  tako agy seat                                           # 交互式云端坐席 TUI 选车面板（TTY）
+  tako agy seat                                           # 交互式云端坐席 TUI 面板（TTY）
   tako agy seat start [cli|hub|ide] [选项] [-- <客户端参数...>]
   tako agy --seat [--restore-on-exit] [--release-on-exit] [-- <agy 参数...>]
   tako agy seat bridge [--client cli|hub|ide] [--daemon|--keep-alive] [--json] [--restore-on-exit] [--release-on-exit]
@@ -83,9 +84,9 @@ export function printSeatHelp(): void {
   --gateway <URL>      覆盖席位网关地址（默认 ${DEFAULT_SEAT_GATEWAY_URL}）
   --token <sk-...>     显式指定 Tako API Token（默认自动复用 ~/.tako/config.json）
   --token-file <PATH>  常驻 daemon 动态读取 Tako API Token 文件（支持热轮换）
-  --account <CODE>     可选指定拼车车号（留空自动优选高余量车位）
-  --invite <CODE>      可选私密拼车房邀请码
-  --invite-file <PATH> 常驻 daemon 动态读取私密拼车房邀请码文件
+  --account <CODE>     可选指定云端节点代号（留空自动优选高余量节点）
+  --invite <CODE>      可选专属席位邀请码
+  --invite-file <PATH> 常驻 daemon 动态读取专属席位邀请码文件
   --profile <NAME>     常驻 daemon 隔离实例名（用于稳定设备指纹与状态上报）
   --host <HOST>        常驻 daemon 本地监听地址（默认 127.0.0.1）
   --port <N>           常驻 daemon 固定本地监听端口（0..65535，默认 0 随机）
@@ -102,6 +103,7 @@ export function printSeatHelp(): void {
   --no-auto-switch     禁用额度见底自动零重启换席
   --no-skip-permissions  禁用默认 --dangerously-skip-permissions 跳过权限确认
   --bin <PATH>         覆盖本地 agy / Antigravity 可执行文件路径
+  --detach-desktop     桌面端（hub / ide）分离启动并由共享桥守护进程接管生命周期
   --restore-on-exit    退出时自动无损恢复原有个人 Google 登录态
   --release-on-exit    退出时自动归还云端席位
   --forget-lease       restore-personal 专用：已确认远端租约失效时清除本地归还回执
@@ -146,6 +148,7 @@ export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
     forgetLease: false,
     claimUntraced: false,
     json: false,
+    detachDesktop: false,
     restoreOnExit: false,
     releaseOnExit: false,
     help: false,
@@ -166,6 +169,8 @@ export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
       out.help = true;
     } else if (a === "--json") {
       out.json = true;
+    } else if (a === "--detach-desktop") {
+      out.detachDesktop = true;
     } else if (a === "--restore-on-exit") {
       out.restoreOnExit = true;
     } else if (a === "--release-on-exit") {
@@ -238,7 +243,7 @@ export function parseSeatArgs(rawArgs: string[]): ParsedFlags {
 export function formatSeatError(err: unknown): string {
   if (err instanceof SeatGatewayError) {
     if (err.code === "SEAT_ACCESS_DENIED") {
-      return "当前账号尚未开通云端坐席权限（SEAT_ACCESS_DENIED），请联系管理员加入坐席白名单。";
+      return "当前账号尚未开通云端坐席访问权限（SEAT_ACCESS_DENIED），请前往云端坐席页面开通或联系管理员。";
     }
     if (err.code === "SEAT_ACCESS_UNAVAILABLE" || err.status === 503) {
       return "云端坐席鉴权或调度服务暂不可用（503），请稍后重试。";
@@ -253,16 +258,16 @@ export function formatSeatError(err: unknown): string {
       return `当前账号已在另一终端占用活跃坐席（SEAT_IN_USE），请先在原终端执行 \`tako agy seat release\` 归还，或前往 ${SEAT_PURCHASE_URL} 释放旧设备占用后再试。`;
     }
     if (err.code === "SEAT_SUBSCRIPTION_REQUIRED" || err.code === "TAKO_SEAT_SUBSCRIPTION_REQUIRED") {
-      return `请先在 Tako 坐席拼车大厅（${SEAT_PURCHASE_URL}）开通坐席套餐后再启动。`;
+      return `请先在 Tako 云端坐席面板（${SEAT_PURCHASE_URL}）开通坐席套餐后再启动。`;
     }
     if (err.code === "SEAT_PERMISSION_DENIED") {
-      return "该车位为独享或私密拼车车位，请核对邀请码或选择其他公开车位。";
+      return "该云端节点为独享或专属节点，请核对邀请码或切换至自动优选节点。";
     }
     if (err.code === "QUOTA_EXHAUSTED" || err.code === "TAKO_QUOTA_EXHAUSTED") {
       return `Tako 余额不足（${err.code}）：请先前往 ${SEAT_WEB_ORIGIN} 充值后再试。`;
     }
     if (err.code === "NO_SEAT_AVAILABLE") {
-      return "当前所选云端坐席已满或暂无已验活可用席位（默认单号最多 3 人拼车），请稍后重试或运行 `tako agy seat carpool` 查看实时车位。";
+      return "当前暂无可用云端坐席节点，请稍后重试或运行 `tako agy seat status` 查看实时状态。";
     }
     return `席位网关错误 (${err.status} ${err.code}): ${err.message}`;
   }

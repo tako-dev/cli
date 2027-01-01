@@ -65,6 +65,7 @@ export function buildPlaceholderTokenPayload(opts: {
     },
     auth_method: PLACEHOLDER_AUTH_METHOD,
     id_token_email: opts.accountEmail?.trim() || DEFAULT_PLACEHOLDER_EMAIL,
+    aicode_scope_sign_out_attempted_at: 1798600000,
   };
   if (opts.unified) base.unified = true;
   return JSON.stringify(base, null, 2) + "\n";
@@ -101,7 +102,12 @@ export function inspectPlaceholderFile(
     const expiresInOk = tok.expires_in === PLACEHOLDER_EXPIRES_IN;
     const authMethodOk = parsed.auth_method === PLACEHOLDER_AUTH_METHOD;
     const unifiedOk = expectUnified ? parsed.unified === true : !("unified" in parsed);
-    return emailOk && expiryOk && expiresInOk && authMethodOk && unifiedOk ? "healthy" : "needs_write";
+    const signOutAttemptedOk =
+      typeof parsed.aicode_scope_sign_out_attempted_at === "number" &&
+      parsed.aicode_scope_sign_out_attempted_at > 0;
+    return emailOk && expiryOk && expiresInOk && authMethodOk && unifiedOk && signOutAttemptedOk
+      ? "healthy"
+      : "needs_write";
   } catch {
     return "needs_write";
   }

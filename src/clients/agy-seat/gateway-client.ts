@@ -27,6 +27,7 @@ import type {
   AcquireSeatRequest,
   AcquireSeatResponse,
   CarpoolHallResponse,
+  MySeatSummary,
   ReleaseReceiptRequest,
   ReleaseSeatResponse,
   ResolvedSeatCredentials,
@@ -34,6 +35,18 @@ import type {
   SwitchSeatRequest,
   SwitchSeatResponse,
 } from "./gateway-types";
+
+export function resolveMySeatSummary(
+  raw: MySeatSummary | Record<string, MySeatSummary> | undefined | null,
+  provider = "gemini",
+): MySeatSummary | null {
+  if (!raw || typeof raw !== "object") return null;
+  if ("total_seats" in raw && typeof (raw as MySeatSummary).total_seats === "number") {
+    return raw as MySeatSummary;
+  }
+  const bucket = (raw as Record<string, MySeatSummary>)[provider];
+  return bucket && typeof bucket === "object" ? bucket : null;
+}
 
 export {
   DEFAULT_SEAT_GATEWAY_URL,

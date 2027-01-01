@@ -15,6 +15,12 @@
   "bin": {
     "tako": "./dist/index.js"
   },
+  "exports": {
+    ".": "./dist/index.js",
+    "./agy-seat-runtime": "./dist/agy-seat-runtime.mjs",
+    "./dist/*": "./dist/*",
+    "./package.json": "./package.json"
+  },
   "files": [
     "install.sh",
     "install.ps1",

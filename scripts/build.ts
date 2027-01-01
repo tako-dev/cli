@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 /**
- * 构建脚本 - 打包为 JS bundle
+ * 构建脚本 - 打包为 JS bundle（全量 CLI + 独立无 TUI agy-seat-runtime.mjs）
  */
-import { mkdirSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "fs";
 
 const pkg = await Bun.file("package.json").json();
 const version = pkg.version;
@@ -34,22 +34,51 @@ const result = await Bun.build({
   },
 });
 
-if (result.success) {
-  const entryFile = result.outputs.find((o) => o.path.endsWith("/dist/index.js") || o.path.endsWith("\\dist\\index.js")) ?? result.outputs[0];
-  const size = (entryFile.size / 1024).toFixed(2);
-  const totalSize = (result.outputs.reduce((acc, o) => acc + o.size, 0) / 1024).toFixed(2);
-  console.log(`  ✓ dist/index.js (${size} KB headless entry, ${totalSize} KB total across ${result.outputs.length} chunks)`);
-
-  // 确保有 shebang，这样 Unix 系统可以直接执行
-  // Windows 不使用 shebang，有没有都不影响
-  let content = await Bun.file("dist/index.js").text();
-  if (!content.startsWith("#!/usr/bin/env bun")) {
-    content = "#!/usr/bin/env bun\n" + content;
-    await Bun.write("dist/index.js", content);
-    console.log(`  ✓ 已添加 shebang`);
-  }
-} else {
-  console.error("Build failed:");
+if (!result.success) {
+  console.error("CLI Build failed:");
   result.logs.forEach((log) => console.error(log));
   process.exit(1);
 }
+
+const entryFile =
+  result.outputs.find((o) => o.path.endsWith("/dist/index.js") || o.path.endsWith("\\dist\\index.js")) ??
+  result.outputs[0];
+const size = (entryFile.size / 1024).toFixed(2);
+const totalSize = (result.outputs.reduce((acc, o) => acc + o.size, 0) / 1024).toFixed(2);
+console.log(`  ✓ dist/index.js (${size} KB headless entry, ${totalSize} KB total across ${result.outputs.length} chunks)`);
+
+let content = await Bun.file("dist/index.js").text();
+if (!content.startsWith("#!/usr/bin/env bun")) {
+  content = "#!/usr/bin/env bun\n" + content;
+  await Bun.write("dist/index.js", content);
+  console.log("  ✓ 已为 dist/index.js 添加 bun shebang");
+}
+
+const runtimeResult = await Bun.build({
+  entrypoints: ["src/clients/agy-seat/runtime-entry.ts"],
+  outdir: "dist",
+  splitting: false,
+  format: "esm",
+  naming: {
+    entry: "agy-seat-runtime.mjs",
+  },
+  minify: true,
+  target: "node" as const,
+  packages: "bundle" as const,
+  define: {
+    "process.env.VERSION": JSON.stringify(version),
+  },
+});
+
+if (!runtimeResult.success) {
+  console.error("Standalone agy-seat-runtime build failed:");
+  runtimeResult.logs.forEach((log) => console.error(log));
+  process.exit(1);
+}
+
+let runtimeContent = await Bun.file("dist/agy-seat-runtime.mjs").text();
+runtimeContent = `#!/usr/bin/env node\n${runtimeContent.replace(/^#!.*\r?\n/, "")}`;
+await Bun.write("dist/agy-seat-runtime.mjs", runtimeContent);
+chmodSync("dist/agy-seat-runtime.mjs", 0o755);
+const runtimeBytes = Bun.file("dist/agy-seat-runtime.mjs").size;
+console.log(`  ✓ dist/agy-seat-runtime.mjs (${(runtimeBytes / 1024).toFixed(2)} KB standalone Node/Bun runtime)`);

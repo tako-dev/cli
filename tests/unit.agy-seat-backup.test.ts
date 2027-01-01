@@ -107,14 +107,16 @@ describe("agy-seat personal backup, fresh-machine isolation & lossless restore",
 
     const res = restorePersonalOrClearPlaceholder(homeDir, stateDir);
     expect(res.clearedPlaceholders).toBe(3);
-    expect(res.clearedCloudInstallationIds).toBe(2);
-    expect(res.clearedCloudSettings).toBe(2);
+    expect(res.clearedCloudInstallationIds).toBe(3);
+    expect(res.clearedCloudSettings).toBe(3);
     expect(res.clearedAppStorage).toBe(true);
 
     expect(existsSync(join(homeDir, ".gemini", "antigravity-cli", "installation_id"))).toBe(false);
     expect(existsSync(join(homeDir, ".gemini", "antigravity", "installation_id"))).toBe(false);
+    expect(existsSync(join(homeDir, ".gemini", "antigravity-ide", "installation_id"))).toBe(false);
     expect(existsSync(join(homeDir, ".gemini", "antigravity-cli", "settings.json"))).toBe(false);
     expect(existsSync(join(homeDir, ".gemini", "antigravity", "settings.json"))).toBe(false);
+    expect(existsSync(join(homeDir, ".gemini", "antigravity-ide", "settings.json"))).toBe(false);
     expect(existsSync(storagePath)).toBe(false);
   });
 
@@ -305,5 +307,30 @@ describe("agy-seat personal backup, fresh-machine isolation & lossless restore",
     const claimed = restorePersonalOrClearPlaceholder(homeDir, stateB, { claimUntraced: true });
     expect(claimed.clearedPlaceholders).toBe(3);
     expect(readSeatReceipt(homeDir)).toBeNull();
+  });
+
+  test("placeholder includes aicode_scope_sign_out_attempted_at and never backs up Antigravity 2.41+ null-token signout stub over personal backup", () => {
+    const homeDir = makeTempDir("tako-seat-aicode-");
+    const stateDir = join(homeDir, ".tako", "agy-seat");
+    const hubPath = join(homeDir, ".gemini", "jetski-standalone-oauth-token");
+    mkdirSync(join(homeDir, ".gemini"), { recursive: true });
+
+    const realPersonal = JSON.stringify({ token: { access_token: "ya29.real-personal-hub", refresh_token: "1//real" } });
+    writeFileSync(hubPath, realPersonal, "utf8");
+
+    // 1. First seat session backs up real personal hub token and writes aicode_scope_sign_out_attempted_at
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.s1", "u@tako.local");
+    const writtenPlaceholder = JSON.parse(readFileSync(hubPath, "utf8")) as Record<string, unknown>;
+    expect(typeof writtenPlaceholder.aicode_scope_sign_out_attempted_at).toBe("number");
+    expect(Number(writtenPlaceholder.aicode_scope_sign_out_attempted_at)).toBeGreaterThan(0);
+
+    // 2. Simulate Antigravity 2.41.1 writing {"token": null, "aicode_scope_sign_out_attempted_at": ...}
+    writeFileSync(hubPath, '{"token":null,"aicode_scope_sign_out_attempted_at":1798688439}\n', "utf8");
+
+    // 3. Re-entering seat mode must NOT overwrite realPersonal backup with the null-token stub!
+    writePlaceholderTokens(homeDir, stateDir, "ya29.tako-seat.s2", "u@tako.local");
+    const restored = restorePersonalOrClearPlaceholder(homeDir, stateDir);
+    expect(restored.restoredHub).toBe(true);
+    expect(readFileSync(hubPath, "utf8")).toBe(realPersonal);
   });
 });

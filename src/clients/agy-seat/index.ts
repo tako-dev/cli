@@ -103,12 +103,36 @@ export {
   type SwitchSeatResponse,
 } from "./gateway-client";
 export {
+  IDE_VSCDB_AUTH_KEYS,
+  applyDesktopLoginShellGuard,
   desktopSeatHook,
+  detectDesktopBinaryFlavor,
+  extractExecutableFromCmdLine,
+  findRunningDesktopMainPids,
   isDesktopClientKind,
+  isSeatIdeVscdbOAuthValue,
+  isSeatShellGuardScript,
+  openItemTableAdapter,
+  openSqlite3CliItemTableAdapter,
+  parsePosixDesktopMainPids,
   prepareDesktopAppStorage,
+  prepareDesktopIdeVscdb,
   resolveDesktopAppStoragePath,
+  resolveIdeVscdbCandidatePaths,
+  restoreIdeVscdbEntry,
+  terminateDesktopPidsGracefully,
+  type DesktopBinaryFlavor,
+  type DesktopLaunchArgsOptions,
   type DesktopSeatHook,
+  type IdeVscdbAuthKey,
+  type IdeVscdbBackupDbEntry,
+  type IdeVscdbBackupPayload,
+  type IdeVscdbRowSnapshot,
+  type ItemTableAdapter,
+  type LoginShellGuardResult,
+  type RestoreIdeVscdbOptions,
 } from "./desktop";
+export { resolveDesktopAppBinaryCandidates } from "./platform";
 export {
   PlaceholderManager,
   PLACEHOLDER_TARGETS,
@@ -190,6 +214,7 @@ export {
   findLiveSharedBridgeRecord,
   inspectLocalSeatHealth,
   inspectSharedBridge,
+  isStandaloneSeatRuntimeEntry,
   persistSharedBridgeRecord,
   probeSharedBridgeHealthDetailed,
   readHomeSharedBridgeRecord,
@@ -263,6 +288,7 @@ export {
   type AgyShimStatusKind,
 } from "./shim";
 export {
+  normalizeClientKind,
   outputError,
   shouldPauseOnSeatError,
   waitForSeatErrorAck,

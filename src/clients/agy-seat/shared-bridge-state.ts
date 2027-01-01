@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { compareVersions } from "../../updater-verify";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { atomicWriteFile, safeUnlink, sha256Hex } from "./fs-util";
 import type { ResolvedSeatCredentials } from "./gateway-client";
 import { inspectLocalSeatHealth, type LocalSeatHealth, type LocalSeatHealthStatus } from "./local-health";
@@ -40,6 +40,7 @@ export interface SharedBridgeRecord {
   pid: number;
   owner: string;
   state_dir?: string;
+  backup_state_dir?: string;
   gateway: string;
   identity: string;
   device_fingerprint: string;
@@ -76,6 +77,7 @@ export interface SharedBridgeHealth {
   pid: number;
   owner: string;
   state_dir?: string;
+  backup_state_dir?: string;
   gateway: string;
   identity: string;
   proxy_url: string;
@@ -93,6 +95,7 @@ export interface SharedBridgeHealth {
   personal_backed_up: boolean;
   desktop_prepared?: boolean;
   active_sessions: number;
+  managed_child_pids?: number[];
 }
 
 export interface SharedBridgeAttachResponse {
@@ -322,15 +325,23 @@ export function currentBridgeCliVersion(
   return v;
 }
 
-export function isSharedBridgeVersionOutdated(
-  bridgeVersion: string | undefined,
-  currentVersion: string | undefined,
-): boolean {
+function compareSemver(a: string, b: string): number {
+  const parse = (v: string) => v.trim().replace(/^v/i, "").split("-")[0]!.split(".").map((p) => Number.parseInt(p, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+export function isSharedBridgeVersionOutdated(bridgeVersion?: string, currentVersion?: string): boolean {
   const cur = currentVersion?.trim();
   if (!cur || cur === "dev" || !/^\d+\.\d+\.\d+/.test(cur)) return false;
   const old = bridgeVersion?.trim();
   if (!old || old === "dev" || !/^\d+\.\d+\.\d+/.test(old)) return true;
-  return compareVersions(old, cur) < 0;
+  return compareSemver(old, cur) < 0;
 }
 
 export function classifySharedBridgeHealth(
@@ -449,20 +460,38 @@ export async function inspectSharedBridge(
   return { status: "healthy", record: matchedRec, health };
 }
 
+function currentModuleFilePath(): string | undefined {
+  try {
+    if (typeof import.meta.url === "string" && import.meta.url.startsWith("file:")) return fileURLToPath(import.meta.url);
+  } catch { /* ignore non-file URLs */ }
+  return undefined;
+}
+
+export function isStandaloneSeatRuntimeEntry(entryPath: string): boolean {
+  return /(?:^|[/\\])(?:tako-)?(?:agy-seat-runtime|runtime-entry)(?:-[^/\\]+)?\.[cm]?[jt]s$/i.test(entryPath.trim());
+}
+
+function buildSeatDaemonArgv(execPath: string, entryPath: string): string[] {
+  return isStandaloneSeatRuntimeEntry(entryPath)
+    ? [execPath, entryPath, "_bridge-daemon"]
+    : [execPath, entryPath, "agy", "seat", "_bridge-daemon"];
+}
+
 export function resolveSeatDaemonCommand(
   env: Record<string, string | undefined> = process.env,
   argv: string[] = process.argv,
   execPath: string = process.execPath,
 ): string[] {
   const explicitEntry = env.TAKO_SEAT_DAEMON_ENTRY?.trim();
-  if (explicitEntry) return [execPath, explicitEntry, "agy", "seat", "_bridge-daemon"];
-
+  if (explicitEntry) return buildSeatDaemonArgv(execPath, explicitEntry);
   const argv1 = argv[1]?.trim();
-  if (argv1 && existsSync(argv1) && !/\.test\.[cm]?[jt]sx?$/i.test(argv1)) {
-    return [execPath, argv1, "agy", "seat", "_bridge-daemon"];
+  if (argv1 && existsSync(argv1) && !/\.test\.[cm]?[jt]sx?$/i.test(argv1)) return buildSeatDaemonArgv(execPath, argv1);
+  const moduleFile = currentModuleFilePath();
+  if (moduleFile && isStandaloneSeatRuntimeEntry(moduleFile) && existsSync(moduleFile)) {
+    return [execPath, moduleFile, "_bridge-daemon"];
   }
-
-  const dir = import.meta.dir;
+  const metaDir = (import.meta as ImportMeta & { dir?: string }).dir;
+  const dir = (typeof metaDir === "string" && metaDir) || (moduleFile ? dirname(moduleFile) : process.cwd());
   for (const cand of [resolve(dir, "../../index.ts"), resolve(dir, "../index.js"), resolve(dir, "index.js")]) {
     if (existsSync(cand)) return [execPath, cand, "agy", "seat", "_bridge-daemon"];
   }

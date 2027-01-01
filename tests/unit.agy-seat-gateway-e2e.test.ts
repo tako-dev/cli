@@ -115,7 +115,7 @@ describe("agy-seat classification, credentials, env stripping, and v1.0.1 gatewa
     expect(env.TAKO_API_KEY).toBeUndefined();
     expect(env.TAKO_SEAT_API_KEY).toBeUndefined();
 
-    expect(formatSeatError(new SeatGatewayError(403, "SEAT_ACCESS_DENIED", "denied"))).toContain("白名单");
+    expect(formatSeatError(new SeatGatewayError(403, "SEAT_ACCESS_DENIED", "denied"))).toContain("SEAT_ACCESS_DENIED");
     expect(formatSeatError(new SeatGatewayError(409, "SEAT_IN_USE", "busy"))).toContain("另一终端");
   });
 
