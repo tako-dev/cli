@@ -262,7 +262,7 @@ export function formatSeatError(err: unknown): string {
       return `Tako 余额不足（${err.code}）：请先前往 ${SEAT_WEB_ORIGIN} 充值后再试。`;
     }
     if (err.code === "NO_SEAT_AVAILABLE") {
-      return "当前所选云端坐席已满或暂无已验活可用席位（默认单号最多 3 人拼车），请稍后重试或运行 `tako agy seat carpool` 查看实时车位。";
+      return `当前暂无可用云端坐席或所选席位已满，请稍后重试或前往 ${SEAT_PURCHASE_URL} 查看实时坐席状态。`;
     }
     return `席位网关错误 (${err.status} ${err.code}): ${err.message}`;
   }
