@@ -20,7 +20,6 @@ import {
   BRIDGE_GRACEFUL_TERMINATE_TIMEOUT_MS,
   BRIDGE_SHUTDOWN_TIMEOUT_MS,
   BRIDGE_UPDATE_CHILD_TIMEOUT_MS,
-  DAEMON_HANDSHAKE_TIMEOUT_MS,
 } from "./timeouts";
 
 export interface AttachedSharedBridgeHandle {
@@ -56,13 +55,19 @@ export async function isStaleUnverifiedSharedBridgeLock(
     probeFn?: typeof probeSharedBridgeHealthDetailed;
     maxAttempts?: number;
     retryDelayMs?: number;
+    candidateRecords?: SharedBridgeRecord[];
   },
 ): Promise<boolean> {
   if (!lockInfo.alive) return true;
   if (lockInfo.mode !== "shared-bridge" || lockInfo.pid === process.pid) return false;
 
-  const rec = readHomeSharedBridgeRecord(homeDir);
-  if (rec && rec.pid === lockInfo.pid && (!lockInfo.instance_id || rec.instance_id === lockInfo.instance_id)) {
+  const matchesLock = (rec: SharedBridgeRecord | null | undefined): rec is SharedBridgeRecord =>
+    Boolean(rec && rec.pid === lockInfo.pid && (!lockInfo.instance_id || rec.instance_id === lockInfo.instance_id));
+  let rec: SharedBridgeRecord | null = readHomeSharedBridgeRecord(homeDir);
+  if (!matchesLock(rec)) {
+    rec = (opts?.candidateRecords ?? []).find((cand) => matchesLock(cand)) ?? null;
+  }
+  if (matchesLock(rec)) {
     const probeFn = opts?.probeFn ?? probeSharedBridgeHealthDetailed;
     const maxAttempts = Math.max(1, opts?.maxAttempts ?? 3);
     const retryDelayMs = opts?.retryDelayMs ?? 250;
@@ -81,8 +86,12 @@ export async function isStaleUnverifiedSharedBridgeLock(
     return true;
   }
 
-  const createdMs = lockInfo.created_at ? Date.parse(lockInfo.created_at) : NaN;
-  return Number.isFinite(createdMs) && Date.now() - createdMs > DAEMON_HANDSHAKE_TIMEOUT_MS;
+  // An alive `shared-bridge` lock without a matching bridge record (e.g. a daemon that already
+  // removed its record in `performFinalCleanup()` while still finalizing local resources) is NOT
+  // stale purely because it is older than the handshake window: a healthy daemon's lock lives for
+  // hours/days. Let the caller route same-account locks through `waitForPidExit`/graceful
+  // termination and keep cross-account/cross-gateway rejection intact.
+  return false;
 }
 
 export async function updateSharedBridgeChildPid(

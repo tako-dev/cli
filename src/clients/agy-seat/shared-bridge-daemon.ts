@@ -191,6 +191,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
     };
 
     const invalidateAndExit = async (reason: string, deferCloseMs = 0): Promise<void> => {
+      engine?.markInvalidated();
       if (!reauthRequired) {
         reauthRequired = true;
         reauthReason = reason;
@@ -234,7 +235,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         lastAcquireError = err;
       },
       onLeaseApplied: (nextLease, state) => {
-        if (!bootstrapped) return;
+        if (!bootstrapped || engine?.isInvalidated) return;
         tokResult = applyLeaseToLocalState({
           homeDir: cfg.homeDir,
           backupStateDir,
@@ -411,6 +412,7 @@ export async function runSharedBridgeDaemon(): Promise<number> {
         return { closedNow, activeSessions: sessions.size };
       },
       forceShutdown: async ({ leaseInvalidated, reason }) => {
+        if (leaseInvalidated) engine?.markInvalidated();
         if (leaseInvalidated && !reauthRequired) {
           reauthRequired = true;
           reauthReason = reason || "lease_invalidated";

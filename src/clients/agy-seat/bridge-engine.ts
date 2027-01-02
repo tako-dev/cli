@@ -85,6 +85,7 @@ export class SeatBridgeEngine {
   get port(): number { return this.bridgeInstance?.port ?? 0; }
   get currentLease(): EngineLeaseSnapshot | null { return this.lease; }
   get isShuttingDown(): boolean { return this.shuttingDown; }
+  get isInvalidated(): boolean { return this.invalidated; }
   get isClosed(): boolean { return this.closed; }
   get observedSwitches(): number { return this.switchesObserved; }
   get pendingReacquire(): Promise<boolean> | null { return this.reacquireInFlight; }
@@ -92,9 +93,14 @@ export class SeatBridgeEngine {
   getOpenSocketsCount(): number { return this.bridgeInstance?.getOpenSocketsCount() ?? 0; }
 
   isLeaseReady(): boolean {
-    if (this.shuttingDown || !this.lease?.leaseToken) return false;
+    if (this.shuttingDown || this.invalidated || !this.lease?.leaseToken) return false;
     const expMs = Date.parse(this.lease.expiresAt);
     return !Number.isFinite(expMs) || expMs > Date.now() + RESIDENT_LEASE_EXPIRY_SKEW_MS;
+  }
+
+  /** Latches the engine as invalidated so no further lease acquire / auto-switch can start. */
+  markInvalidated(): void {
+    this.invalidated = true;
   }
 
   registerInterval(fn: () => void, intervalMs: number): void {
@@ -257,25 +263,25 @@ export class SeatBridgeEngine {
           expectedTokenHash: this.opts.reacquireMode === "window" ? prevHash : undefined,
           forceNewAccount: this.opts.reacquireMode === "window" ? false : undefined,
         });
-        if (this.shuttingDown) {
+        if (this.shuttingDown || this.invalidated) {
           await this.releaseLateAcquire(takoToken, acquired.lease_token);
           return false;
         }
         this.applyAcquireResponse(acquired);
         return true;
       } catch (err) {
-        if (this.shuttingDown) return false;
+        if (this.shuttingDown || this.invalidated) return false;
         if (reqOpts.retryOn409 && err instanceof SeatGatewayError && err.status === 409 && prevToken) {
           try {
             const retried = await this.requestGatewayAcquire(takoToken, { reuseToken: prevToken });
-            if (this.shuttingDown) {
+            if (this.shuttingDown || this.invalidated) {
               await this.releaseLateAcquire(takoToken, retried.lease_token);
               return false;
             }
             this.applyAcquireResponse(retried);
             return true;
           } catch (retryErr) {
-            if (this.shuttingDown) return false;
+            if (this.shuttingDown || this.invalidated) return false;
             err = retryErr;
           }
         }
@@ -311,6 +317,7 @@ export class SeatBridgeEngine {
     inviteCode?: string;
     requireActualSwitch: boolean;
   }): Promise<{ accountCode: string; slotNo?: number; switched: boolean; alreadySwitched: boolean }> {
+    if (this.shuttingDown || this.invalidated) throw new Error("当前坐席租约已失效");
     if (!this.lease) throw new Error("当前没有活跃坐席租约");
     const result = await switchBridgeSeatLease({
       homeDir: this.opts.homeDir,
@@ -326,6 +333,7 @@ export class SeatBridgeEngine {
       requireActualSwitch: req.requireActualSwitch,
       fetchFn: this.fetchFn,
     });
+    if (this.shuttingDown || this.invalidated) throw new Error("当前坐席租约已失效");
     this.lease = {
       ...this.lease,
       accountCode: result.accountCode,

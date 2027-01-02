@@ -24,7 +24,7 @@ import {
 import { SEAT_LOCK_CORRUPT_STALE_MS, SEAT_LOCK_EMPTY_STALE_MS } from "./timeouts";
 import type { SeatSessionReceipt } from "./session";
 import type { SharedBridgeRecord } from "./shared-bridge-state";
-import type { GeminiSessionManifest, ManagedFileKey } from "./storage";
+import { readVerifiedBackup, type GeminiSessionManifest, type ManagedFileKey } from "./storage";
 
 export interface SeatStateDocument {
   version: 2;
@@ -228,11 +228,21 @@ export function migrateLegacyGeminiStateFiles(homeDir: string, stateDir?: string
 
   const liveLegacyLock = existsSync(legLock) && !isLegacyLockStale(legLock);
   const statePath = seatStateFilePath(homeDir);
+  const stateExists = existsSync(statePath);
+  let stateIsFile = false;
+  if (stateExists) {
+    try { stateIsFile = statSync(statePath).isFile(); } catch { stateIsFile = false; }
+  }
   const currentRaw = readOptionalText(statePath);
   const currentDoc = currentRaw ? parseStateDocumentRaw(currentRaw) : null;
-  const currentCorrupt = currentRaw !== null && currentDoc === null;
+  // An existing but unreadable state.json file must be treated as corrupt so we never overwrite
+  // it or unlink legacy files that could still hold recoverable state. Non-file entries (e.g. a
+  // directory blocking the path) keep the old behavior and surface the write error.
+  const currentCorrupt = (stateIsFile && currentRaw === null) || (currentRaw !== null && currentDoc === null);
   const doc: SeatStateDocument = currentDoc ? { ...currentDoc } : { version: 2 };
   let dirty = false;
+  let corruptLegacyStateRaw: string | null = null;
+  let corruptLegacySessionPath: string | null = null;
   const filesToUnlinkAfterWrite: string[] = [];
 
   if (existsSync(legSession)) {
@@ -242,21 +252,31 @@ export function migrateLegacyGeminiStateFiles(homeDir: string, stateDir?: string
       if (parsed?.receipt && !doc.receipt && !currentCorrupt) {
         doc.receipt = parsed.receipt;
         dirty = true;
+        if (!liveLegacyLock) filesToUnlinkAfterWrite.push(legSession);
+      } else if (parsed === null && raw.trim().length > 0) {
+        // Corrupt legacy receipt: preserve fail-closed diagnostics. Defer the unlink decision
+        // until after the bridge loop so we know whether the raw bytes were actually committed
+        // to state.json (strict write-before-unlink).
+        corruptLegacyStateRaw = raw;
+        corruptLegacySessionPath = legSession;
+      } else if (!liveLegacyLock && !currentCorrupt) {
+        filesToUnlinkAfterWrite.push(legSession);
       }
     }
-    if (!liveLegacyLock && !currentCorrupt) filesToUnlinkAfterWrite.push(legSession);
+    // raw === null (unreadable): never unlink a legacy file we could not read.
   }
 
   for (const bridgeFile of [legBridge, legLocal].filter(Boolean)) {
     if (!existsSync(bridgeFile)) continue;
     const raw = readOptionalText(bridgeFile);
+    if (raw === null) continue;
     let bridgeAlive = false;
     let bridgeExternalLive = false;
-    if (raw !== null) {
-      const parsed = parseStateDocumentRaw(raw);
-      bridgeAlive = Boolean(parsed?.shared_bridge && isPidAliveQuick(parsed.shared_bridge.pid));
-      bridgeExternalLive = Boolean(bridgeAlive && parsed?.shared_bridge?.pid !== process.pid);
-      if (parsed?.shared_bridge && !doc.shared_bridge && bridgeAlive && !currentCorrupt) {
+    const parsed = parseStateDocumentRaw(raw);
+    if (parsed) {
+      bridgeAlive = Boolean(parsed.shared_bridge && isPidAliveQuick(parsed.shared_bridge.pid));
+      bridgeExternalLive = Boolean(bridgeAlive && parsed.shared_bridge?.pid !== process.pid);
+      if (parsed.shared_bridge && !doc.shared_bridge && bridgeAlive && !currentCorrupt) {
         doc.shared_bridge = parsed.shared_bridge;
         dirty = true;
       }
@@ -267,10 +287,25 @@ export function migrateLegacyGeminiStateFiles(homeDir: string, stateDir?: string
   }
 
   // Write-before-unlink: commit state.json atomically before deleting any legacy file.
+  let promotedCorruptLegacyState = false;
   if (dirty) {
     doc.updated_at = new Date().toISOString();
     atomicWriteFile(statePath, JSON.stringify(doc, null, 2) + "\n", 0o600);
+  } else if (corruptLegacyStateRaw !== null && !currentCorrupt && !currentDoc && !liveLegacyLock) {
+    atomicWriteFile(statePath, corruptLegacyStateRaw, 0o600);
+    promotedCorruptLegacyState = true;
   }
+
+  // Only unlink a corrupt legacy session receipt when its raw bytes were actually promoted into
+  // state.json, or when state.json already holds a valid authoritative receipt that supersedes
+  // it. Otherwise keep the file intact so fail-closed corrupt-receipt diagnostics are not lost.
+  if (
+    corruptLegacySessionPath &&
+    (promotedCorruptLegacyState || (Boolean(doc.receipt) && !liveLegacyLock && !currentCorrupt))
+  ) {
+    filesToUnlinkAfterWrite.push(corruptLegacySessionPath);
+  }
+
   for (const file of filesToUnlinkAfterWrite) {
     try { safeUnlink(file); } catch { /* ignore */ }
   }
@@ -368,10 +403,13 @@ export function migrateLegacyBackupDir(stateDir: string, homeDir?: string): void
       const legacyFile = join(dir, spec.filename);
       if (!existsSync(legacyFile)) continue;
       const content = readOptionalText(legacyFile);
-      if (content !== null && content.length > 0) {
+      // Unreadable legacy backup: preserve the file (never unlink data we could not read).
+      if (content === null) continue;
+      if (content.length > 0) {
         if (!manifest) manifest = { version: 1, provider: "gemini", files: {} };
         const existing = manifest.files[spec.key];
-        if (!existing?.backedUp || !existing.backupRelPath) {
+        const verifiedExisting = existing ? readVerifiedBackup(stateDir, existing) : null;
+        if (!verifiedExisting) {
           const relPath = join("sessions", "migrated-legacy", spec.filename);
           atomicWriteFile(join(newDir, relPath), content, 0o600);
           manifest.files[spec.key] = {

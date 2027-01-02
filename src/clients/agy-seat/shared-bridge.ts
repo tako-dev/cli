@@ -292,19 +292,20 @@ export async function attachOrStartSharedBridge(
         );
       }
 
-      if (inspected.status === "stale") {
-        const staleList = inspected.staleRecords?.length
-          ? inspected.staleRecords
-          : inspected.record
-            ? [inspected.record]
-            : [];
-        for (const staleRec of staleList) {
-          cleanupSharedBridgeCandidate(creds.homeDir, creds.stateDir, staleRec);
-        }
-      }
+      const staleList =
+        inspected.status === "stale"
+          ? inspected.staleRecords?.length
+            ? inspected.staleRecords
+            : inspected.record
+              ? [inspected.record]
+              : []
+          : [];
 
       let lockInfo = readSeatLockInfo(creds.homeDir);
-      if (lockInfo && (await isStaleUnverifiedSharedBridgeLock(creds.homeDir, lockInfo))) {
+      if (
+        lockInfo &&
+        (await isStaleUnverifiedSharedBridgeLock(creds.homeDir, lockInfo, { candidateRecords: staleList }))
+      ) {
         safeUnlinkStaleSeatLock(creds.homeDir, lockInfo.pid, lockInfo.instance_id);
         lockInfo = readSeatLockInfo(creds.homeDir);
       }
@@ -367,6 +368,15 @@ export async function attachOrStartSharedBridge(
             needClaimUntraced: true,
           }),
         );
+      }
+
+      if (inspected.status === "stale") {
+        // Clean stale bridge records only AFTER lock verification/termination above: the
+        // `isStaleUnverifiedSharedBridgeLock` retry loop needs the record to probe `/health`
+        // multiple times, and live/exiting daemons must keep their record until they drain.
+        for (const staleRec of staleList) {
+          cleanupSharedBridgeCandidate(creds.homeDir, creds.stateDir, staleRec);
+        }
       }
 
       emitProgress("acquiring_lease");

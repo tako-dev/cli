@@ -243,6 +243,9 @@ describe("isClientInstalledFast & UX Polish UI / CLI contracts", () => {
       stdin.ref = () => stdin;
       stdin.unref = () => stdin;
 
+      let rendered = "";
+      stdout.on("data", (chunk) => { rendered += chunk.toString(); });
+
       const app = render(
         React.createElement(ProviderMenuView, {
           initialClientId: "agy",
@@ -252,8 +255,17 @@ describe("isClientInstalledFast & UX Polish UI / CLI contracts", () => {
         { stdout, stdin, debug: true, exitOnCtrlC: false },
       );
 
-      await Bun.sleep(250);
+      // Wait until the async provider refresh switches the view into the rekey input screen
+      // before typing, so keystrokes are not consumed by the list screen on slower CI runners.
+      for (let i = 0; i < 200 && !rendered.includes("Enter API Key") && !rendered.includes("输入 API Key"); i++) {
+        await Bun.sleep(25);
+      }
       stdin.write("sk-brand-new-key");
+      // Wait until the typed key is rendered (state committed and useInput re-subscribed with
+      // the updated addKey closure) before sending Enter; a fixed sleep can race on slow runners.
+      for (let i = 0; i < 200 && !rendered.includes("sk-brand-new-key"); i++) {
+        await Bun.sleep(25);
+      }
       await Bun.sleep(80);
       stdin.write("\\r");
       for (let i = 0; i < 40 && !doneCalled; i++) { await Bun.sleep(50); }
