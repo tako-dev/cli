@@ -136,4 +136,65 @@ describe("Windows handoff script", () => {
     expect(decoded).toContain("市场与销售\\抽奖");
     expect(decoded).toContain("$env:TAKO_TEST_VALUE = '中文''value'");
   });
+
+  it("supports seatBridge lifecycle hooks, clearScreen='none', and restores mutated env before relaunch", () => {
+    const script = buildWindowsHandoffScript({
+      command: ["C:\\Tools\\agy.exe", "--dangerously-skip-permissions"],
+      cwd: "C:\\repo",
+      env: {
+        HTTPS_PROXY: "http://127.0.0.1:45678",
+        https_proxy: "http://127.0.0.1:45678",
+        TAKO_AGY_SEAT_ACTIVE: "1",
+        TAKO_AGY_SHIM_BYPASS: "1",
+      },
+      unsetEnv: ["TAKO_API_KEY", "ALL_PROXY"],
+      cleanupFiles: ["C:\\Temp\\seat-settings.json"],
+      relaunchCommand: ["C:\\Tako\\bin\\tako.cmd"],
+      clearScreen: "none",
+      seatBridge: {
+        controlPort: 45679,
+        bridgeSecret: "sec'ret-token",
+        sessionId: "sess-win-001",
+      },
+    });
+
+    expect(script).not.toContain("$esc[2J$esc[3J$esc[H");
+    expect(script).toContain("$req.Proxy = $null");
+    expect(script).toContain("$script:__takoSeatControlPort = 45679");
+    expect(script).toContain("$script:__takoSeatBridgeSecret = 'sec''ret-token'");
+
+    const saveIdx = script.indexOf("$__takoSavedEnv = @{}");
+    const unsetIdx = script.indexOf("Remove-Item -Path Env:TAKO_API_KEY");
+    const setEnvIdx = script.indexOf("$env:HTTPS_PROXY = 'http://127.0.0.1:45678'");
+    const updateIdx = script.indexOf("Invoke-TakoSeatControl '/update-child'");
+    const runIdx = script.indexOf("& 'C:\\Tools\\agy.exe' @argv");
+    const removeSelfIdx = script.indexOf("Remove-Item -LiteralPath $scriptPath -Force");
+    const detachIdx = script.indexOf("Invoke-TakoSeatControl '/detach'");
+    const clearSecretIdx = script.indexOf("$script:__takoSeatBridgeSecret = $null");
+    const restoreEnvIdx = script.indexOf("foreach ($k in @($__takoSavedEnv.Keys))");
+    const relaunchIdx = script.indexOf("& 'C:\\Tako\\bin\\tako.cmd' @relaunchArgv");
+
+    expect(saveIdx).toBeGreaterThan(-1);
+    expect(unsetIdx).toBeGreaterThan(saveIdx);
+    expect(setEnvIdx).toBeGreaterThan(unsetIdx);
+    expect(updateIdx).toBeGreaterThan(setEnvIdx);
+    expect(runIdx).toBeGreaterThan(updateIdx);
+    expect(removeSelfIdx).toBeGreaterThan(runIdx);
+    expect(detachIdx).toBeGreaterThan(removeSelfIdx);
+    expect(clearSecretIdx).toBeGreaterThan(detachIdx);
+    expect(restoreEnvIdx).toBeGreaterThan(clearSecretIdx);
+    expect(relaunchIdx).toBeGreaterThan(restoreEnvIdx);
+    expect(script).toContain('{"session_id":"sess-win-001","child_pid":');
+    expect(script).toContain('{"session_id":"sess-win-001","force_restore":false,"force_release":false}');
+  });
+
+  it("rejects invalid seatBridge controlPort", () => {
+    expect(() =>
+      buildWindowsHandoffScript({
+        command: ["C:\\Tools\\agy.exe"],
+        cwd: "C:\\repo",
+        seatBridge: { controlPort: 0, bridgeSecret: "sec", sessionId: "s1" },
+      }),
+    ).toThrow("invalid seatBridge controlPort");
+  });
 });

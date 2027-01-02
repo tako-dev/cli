@@ -14,6 +14,10 @@ import type {
   SharedBridgeHealth,
   SharedBridgeRecord,
 } from "./shared-bridge-state";
+import {
+  BRIDGE_WINDOWS_HANDOFF_MAX_GRACE_MS,
+  BRIDGE_WINDOWS_HANDOFF_MIN_GRACE_MS,
+} from "./timeouts";
 
 export interface SharedBridgeSwitchResult {
   ok: boolean;
@@ -36,6 +40,7 @@ export interface SharedBridgeControlHooks {
   ensureDesktopPrepared(clientKind: SeatClientKind): void;
   attachSession(entry: AttachedSessionEntry): number;
   updateSessionChildPid(sessionId: string, childPid: number): void;
+  armSessionHandoff?(sessionId: string, graceMs: number): boolean;
   detachSession(opts: {
     sessionId?: string;
     forceRelease: boolean;
@@ -155,11 +160,29 @@ export function createSharedBridgeControlServer(hooks: SharedBridgeControlHooks)
       }
 
       if (method === "POST" && urlPath === "/update-child") {
-        const body = await readControlJsonBody<{ session_id?: string; child_pid?: number }>(req);
+        const body = await readControlJsonBody<{
+          session_id?: string;
+          child_pid?: number;
+          handoff_grace_ms?: number;
+        }>(req);
+        let handoffArmed = false;
         if (body.session_id && typeof body.child_pid === "number" && body.child_pid > 0) {
           hooks.updateSessionChildPid(body.session_id, body.child_pid);
         }
-        sendControlJson(res, 200, { ok: true });
+        if (
+          body.session_id &&
+          typeof body.handoff_grace_ms === "number" &&
+          Number.isFinite(body.handoff_grace_ms) &&
+          body.handoff_grace_ms > 0 &&
+          hooks.armSessionHandoff
+        ) {
+          const clampedGrace = Math.min(
+            BRIDGE_WINDOWS_HANDOFF_MAX_GRACE_MS,
+            Math.max(BRIDGE_WINDOWS_HANDOFF_MIN_GRACE_MS, Math.round(body.handoff_grace_ms)),
+          );
+          handoffArmed = hooks.armSessionHandoff(body.session_id, clampedGrace);
+        }
+        sendControlJson(res, 200, { ok: true, ...(handoffArmed ? { handoff_armed: true } : {}) });
         return;
       }
 

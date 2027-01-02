@@ -368,12 +368,22 @@ export async function runCli(main: UiMain): Promise<void> {
     (effectiveArgs[0] === "agy" || effectiveArgs[0] === "antigravity") &&
     (effectiveArgs[1] === "seat" || effectiveArgs[1] === "--seat")
   ) {
-    const { runAgySeatCommand } = await import("./clients/agy-seat");
     const seatArgs =
       effectiveArgs[1] === "--seat"
         ? ["start", "cli", ...effectiveArgs.slice(2)]
         : effectiveArgs.slice(2);
-    const code = await runAgySeatCommand(seatArgs);
+    const subLower = seatArgs[0]?.toLowerCase();
+    if (subLower !== "_bridge-daemon" && subLower !== "daemon" && !seatArgs.includes("--json")) {
+      await repairWindowsWrapperIfStale();
+    }
+    const { runAgySeatCommand } = await import("./clients/agy-seat");
+    let seatHandoffWritten = false;
+    const code = await runAgySeatCommand(seatArgs, {
+      onWindowsHandoffWritten: () => {
+        seatHandoffWritten = true;
+      },
+    });
+    if (seatHandoffWritten) process.exit(0);
     if (code !== 0) process.exit(code);
     return;
   }

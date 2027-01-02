@@ -18,6 +18,7 @@ import {
   waitForPidExit,
 } from "./shared-bridge-lease";
 import {
+  armSharedBridgeHandoff,
   detachSharedBridgeSession,
   isStaleUnverifiedSharedBridgeLock,
   safeUnlinkStaleSeatLock,
@@ -49,6 +50,7 @@ import {
 
 export { runSharedBridgeDaemon } from "./shared-bridge-daemon";
 export {
+  armSharedBridgeHandoff,
   detachSharedBridgeSession,
   stopIdleSharedBridgeOrDescribeActive,
   updateSharedBridgeChildPid,

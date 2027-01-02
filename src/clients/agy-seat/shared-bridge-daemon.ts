@@ -392,7 +392,16 @@ export async function runSharedBridgeDaemon(): Promise<number> {
       },
       updateSessionChildPid: (sessionId, childPid) => {
         const entry = sessions.get(sessionId);
-        if (entry) entry.childPid = childPid;
+        if (entry) {
+          entry.childPid = childPid;
+          entry.handoffUntil = undefined;
+        }
+      },
+      armSessionHandoff: (sessionId, graceMs) => {
+        const entry = sessions.get(sessionId);
+        if (!entry) return false;
+        entry.handoffUntil = Date.now() + graceMs;
+        return true;
       },
       detachSession: async ({ sessionId, forceRelease, forceRestore }) => {
         if (sessionId) {
