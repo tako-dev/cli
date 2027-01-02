@@ -67,6 +67,8 @@ export interface AttachedSessionEntry {
   sessionId: string;
   pid: number;
   childPid?: number;
+  /** Epoch ms deadline keeping the session alive while Windows outer-wrapper handoff launches the child host. */
+  handoffUntil?: number;
   clientKind: SeatClientKind;
   restoreOnExit: boolean;
   releaseOnExit: boolean;
@@ -262,9 +264,10 @@ export async function postHandshake(
   });
 }
 
-export function isSessionAlive(entry: AttachedSessionEntry): boolean {
-  if (isPidAlive(entry.pid)) return true;
+export function isSessionAlive(entry: AttachedSessionEntry, now = Date.now()): boolean {
   if (entry.childPid && isPidAlive(entry.childPid)) return true;
+  if (typeof entry.handoffUntil === "number" && now < entry.handoffUntil) return true;
+  if (isPidAlive(entry.pid)) return true;
   return false;
 }
 

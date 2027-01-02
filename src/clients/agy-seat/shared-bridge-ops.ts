@@ -20,6 +20,7 @@ import {
   BRIDGE_GRACEFUL_TERMINATE_TIMEOUT_MS,
   BRIDGE_SHUTDOWN_TIMEOUT_MS,
   BRIDGE_UPDATE_CHILD_TIMEOUT_MS,
+  BRIDGE_WINDOWS_HANDOFF_GRACE_MS,
   DAEMON_HANDSHAKE_TIMEOUT_MS,
 } from "./timeouts";
 
@@ -101,6 +102,25 @@ export async function updateSharedBridgeChildPid(
     });
   } catch {
     // best-effort child pid hint
+  }
+}
+
+export async function armSharedBridgeHandoff(
+  handle: AttachedSharedBridgeHandle,
+  graceMs: number = BRIDGE_WINDOWS_HANDOFF_GRACE_MS,
+): Promise<boolean> {
+  try {
+    const resp = await requestSharedBridgeControl<{ ok?: boolean; handoff_armed?: boolean }>({
+      port: handle.bridge.control_port,
+      secret: handle.bridge.bridge_secret,
+      method: "POST",
+      path: "/update-child",
+      body: { session_id: handle.sessionId, handoff_grace_ms: graceMs },
+      timeoutMs: BRIDGE_UPDATE_CHILD_TIMEOUT_MS,
+    });
+    return resp.status === 200 && Boolean(resp.data?.handoff_armed);
+  } catch {
+    return false;
   }
 }
 

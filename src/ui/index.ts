@@ -25,6 +25,7 @@ export async function main(): Promise<void> {
       } catch {
         // ignore missing directory
       }
+      let seatHandoffWritten = false;
       try {
         const { runAgySeatCommand } = await import("../clients/agy-seat");
         const { AGY_SKIP_PERMISSIONS_FLAG, agySeatMenuArgs } = await import("../clients/agy");
@@ -41,7 +42,12 @@ export async function main(): Promise<void> {
         }
         const args = result.client === "cli" ? agySeatMenuArgs(result.args ?? []) : result.args;
         if (args?.length) seatArgs.push("--", ...args);
-        await runAgySeatCommand(seatArgs, { interactiveLauncher: true });
+        await runAgySeatCommand(seatArgs, {
+          interactiveLauncher: true,
+          onWindowsHandoffWritten: () => {
+            seatHandoffWritten = true;
+          },
+        });
       } catch (err) {
         const { outputError, waitForSeatErrorAck } = await import("../clients/agy-seat");
         outputError(false, err);
@@ -53,6 +59,7 @@ export async function main(): Promise<void> {
           // ignore
         }
       }
+      if (seatHandoffWritten) process.exit(0);
       continue;
     }
 

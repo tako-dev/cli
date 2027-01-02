@@ -1,8 +1,12 @@
 import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TAKO_DIR } from "../../config";
 import { AGY_SKIP_PERMISSIONS_FLAG, findAgyBinary, writeAgySessionSettingsFile } from "../agy";
 import { resolveCrossPlatformSpawn } from "../../mesh/spawn-safe";
 import { settleTerminalForExternalChild } from "../../terminal-control";
+import { WINDOWS_HANDOFF_ENV, writeWindowsHandoffScript } from "../../windows-handoff";
 import { formatSeatAccountDisplay } from "./access";
 import { buildSeatChildEnv } from "./bridge";
 import { attachNamedSignalHandlers } from "./bridge-engine";
@@ -15,19 +19,32 @@ import {
 import { AGY_SHIM_BYPASS_ENV_VAR } from "./constants";
 import { desktopSeatHook, type DesktopSeatHook } from "./desktop";
 import type { ResolvedSeatCredentials } from "./gateway-client";
-import { runSyncChildWithTty } from "./platform";
+import { currentPlatform, isWindowsPlatform, runSyncChildWithTty } from "./platform";
 import {
+  armSharedBridgeHandoff,
   attachOrStartSharedBridge,
   detachSharedBridgeSession,
   updateSharedBridgeChildPid,
   type AttachedSharedBridgeHandle,
 } from "./shared-bridge";
 import { resolveRealAgyBinary } from "./shim";
-import { FAST_EXIT_ERROR_WINDOW_MS } from "./timeouts";
+import { BRIDGE_WINDOWS_HANDOFF_GRACE_MS, FAST_EXIT_ERROR_WINDOW_MS } from "./timeouts";
 
 export interface RunSeatSessionOptions {
   interactiveLauncher?: boolean;
   desktopHook?: DesktopSeatHook | null;
+  /** Invoked after writing a Windows outer-wrapper handoff script so the caller exits Bun cleanly. */
+  onWindowsHandoffWritten?: () => void;
+  /** Test seams (default to runtime platform/env/TTY). */
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  isTty?: boolean;
+  settleTerminal?: () => Promise<void>;
+  runFallbackPowerShell?: (
+    handoffPath: string,
+    childEnv: Record<string, string>,
+    cwd: string,
+  ) => { exitCode: number; signaled: boolean; spawnError?: string };
 }
 
 export function isAgyExecutablePath(binPath: string): boolean {
@@ -67,6 +84,31 @@ function suspendNamedSignalListeners(): () => void {
   };
 }
 
+function runWindowsPowerShellHandoffSync(
+  handoffPath: string,
+  env: Record<string, string>,
+  cwd: string,
+): { exitCode: number; signaled: boolean; spawnError?: string } {
+  try {
+    const res = Bun.spawnSync(
+      ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", handoffPath],
+      {
+        env,
+        cwd,
+        stdio: ["inherit", "inherit", "inherit"],
+      },
+    );
+    const signaled = res.signalCode === "SIGINT" || res.signalCode === "SIGTERM";
+    return { exitCode: res.exitCode ?? (res.signalCode ? 1 : 0), signaled };
+  } catch (err) {
+    return {
+      exitCode: 1,
+      signaled: false,
+      spawnError: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export async function runStartWithSharedBridge(
   clientKind: SeatClientKind,
   flags: ParsedFlags,
@@ -75,6 +117,9 @@ export async function runStartWithSharedBridge(
 ): Promise<number> {
   const pauseCtx = opts?.interactiveLauncher ? "launcher" : "standalone";
   const desktopHook = opts?.desktopHook === undefined ? desktopSeatHook : opts.desktopHook;
+  const runtimePlatform = opts?.platform ?? currentPlatform();
+  const runtimeEnv = opts?.env ?? process.env;
+  const isWindows = isWindowsPlatform(runtimePlatform);
   let binPath = flags.binPath?.trim() || null;
   const childArgs: string[] = [];
   let ephemeralSettingsPath: string | null = null;
@@ -114,6 +159,7 @@ export async function runStartWithSharedBridge(
 
   let attached: AttachedSharedBridgeHandle | null = null;
   let spawnFailed = false;
+  let handoffTransferred = false;
   try {
     const writeProgress = (msg: string) => {
       try { process.stdout.write(`${msg}\n`); } catch { /* ignore */ }
@@ -147,16 +193,20 @@ export async function runStartWithSharedBridge(
         : undefined,
     );
     const { bridge, reusedSharedBridge, activeWindowCount } = attached;
-    const { env: childEnv } = buildSeatChildEnv(
-      process.env,
+    const { env: childEnv, setEnv, unsetEnv } = buildSeatChildEnv(
+      runtimeEnv,
       bridge.proxy_url,
       bridge.ca_cert_path,
       bridge.ca_bundle_path,
       creds.gatewayUrl,
     );
     childEnv[AGY_SHIM_BYPASS_ENV_VAR] = "1";
+    const handoffEnv: Record<string, string> = {
+      ...setEnv,
+      [AGY_SHIM_BYPASS_ENV_VAR]: "1",
+    };
 
-    const hasTty = Boolean(process.stdin.isTTY || process.stdout.isTTY);
+    const hasTty = opts?.isTty ?? Boolean(process.stdin.isTTY || process.stdout.isTTY);
     if (opts?.interactiveLauncher && clientKind === "cli" && process.stdout.isTTY) {
       try { process.stdout.write("\x1b[2J\x1b[H"); } catch { /* ignore */ }
     }
@@ -174,18 +224,81 @@ export async function runStartWithSharedBridge(
       );
     }
 
-    if (hasTty) await settleTerminalForExternalChild();
+    const settleTty = () => (opts?.settleTerminal ? opts.settleTerminal() : settleTerminalForExternalChild());
+    if (hasTty) await settleTty();
 
-    const resolved = resolveCrossPlatformSpawn(binPath!, childArgs, { env: childEnv });
+    const resolved = resolveCrossPlatformSpawn(binPath!, childArgs, {
+      platform: runtimePlatform,
+      env: childEnv,
+    });
+    const windowsCommand = resolved.windowsVerbatimArguments
+      ? [binPath!, ...childArgs]
+      : [resolved.cmd, ...resolved.args];
+
+    // Windows 交互式 CLI 必须走 PowerShell handoff，由外层 tako.cmd / tako.ps1 wrapper
+    // 在 Bun 完全退出后执行 —— 否则 Bun 持有控制台输入队列且 spawnSync 阻塞事件循环，
+    // 导致 agy 画面渲染正常但无法输入、Ctrl+C 也完全失效。
+    if (isWindows && clientKind === "cli" && hasTty && !flags.json) {
+      const handoffPath = runtimeEnv[WINDOWS_HANDOFF_ENV]?.trim();
+      if (handoffPath) {
+        await armSharedBridgeHandoff(attached, BRIDGE_WINDOWS_HANDOFF_GRACE_MS);
+        const relaunchCommand = opts?.interactiveLauncher
+          ? [runtimeEnv.TAKO_WINDOWS_RELAUNCH_COMMAND || join(TAKO_DIR, "bin", "tako.cmd")]
+          : undefined;
+        await writeWindowsHandoffScript(handoffPath, {
+          command: windowsCommand,
+          cwd: process.cwd(),
+          env: handoffEnv,
+          unsetEnv,
+          cleanupFiles: ephemeralSettingsPath ? [ephemeralSettingsPath] : [],
+          relaunchCommand,
+          clearScreen: "none",
+          seatBridge: {
+            controlPort: bridge.control_port,
+            bridgeSecret: bridge.bridge_secret,
+            sessionId: attached.sessionId,
+          },
+        });
+        handoffTransferred = true;
+        attached = null;
+        opts?.onWindowsHandoffWritten?.();
+        return 0;
+      }
+    }
+
     const startedAt = Date.now();
     let userSignaled = false;
     const restorePrevSignals = suspendNamedSignalListeners();
 
     let exitCode: number;
-    if (clientKind === "cli" && hasTty) {
+    if (isWindows && clientKind === "cli" && hasTty) {
+      // 无外层 wrapper handoff（如直跑 bun 或旧 wrapper 首次自愈前）：
+      // 走临时 PowerShell handoff 子进程，且不在 Windows 注册 JS SIGINT 监听器以免吞掉 Ctrl+C。
+      const tempHandoffPath = join(tmpdir(), `tako-seat-handoff-${process.pid}-${Date.now()}.ps1`);
+      try {
+        await writeWindowsHandoffScript(tempHandoffPath, {
+          command: windowsCommand,
+          cwd: process.cwd(),
+          cleanupFiles: ephemeralSettingsPath ? [ephemeralSettingsPath] : [],
+          clearScreen: "none",
+        });
+        const res = opts?.runFallbackPowerShell
+          ? opts.runFallbackPowerShell(tempHandoffPath, childEnv, process.cwd())
+          : runWindowsPowerShellHandoffSync(tempHandoffPath, childEnv, process.cwd());
+        if (res.spawnError) {
+          spawnFailed = true;
+          console.error(`\n✗ 启动客户端失败: ${res.spawnError}\n`);
+        }
+        if (res.signaled) userSignaled = true;
+        exitCode = res.exitCode;
+      } finally {
+        restorePrevSignals();
+        try { rmSync(tempHandoffPath, { force: true }); } catch { /* ignore */ }
+      }
+    } else if (clientKind === "cli" && hasTty) {
       const detachSync = attachNamedSignalHandlers(() => { userSignaled = true; });
       try {
-        const res = runSyncChildWithTty(resolved, childEnv);
+        const res = runSyncChildWithTty(resolved, childEnv, runtimePlatform);
         if (res.spawnError) {
           spawnFailed = true;
           console.error(`\n✗ 启动客户端失败: ${res.spawnError}\n`);
@@ -249,7 +362,7 @@ export async function runStartWithSharedBridge(
     await waitForSeatErrorAck({ json: flags.json, context: pauseCtx });
     return code;
   } finally {
-    if (ephemeralSettingsPath) {
+    if (!handoffTransferred && ephemeralSettingsPath) {
       try { rmSync(ephemeralSettingsPath, { force: true }); } catch { /* ignore */ }
     }
     if (attached) {

@@ -13,6 +13,12 @@ function psArray(values: string[]): string {
   return `@(${values.map(psSingleQuoted).join(", ")})`;
 }
 
+export interface WindowsSeatBridgeHandoffOptions {
+  controlPort: number;
+  bridgeSecret: string;
+  sessionId: string;
+}
+
 export interface WindowsHandoffScriptOptions {
   command: string[];
   cwd: string;
@@ -37,6 +43,18 @@ export interface WindowsHandoffScriptOptions {
   relaunchCommand?: string[];
   /** Ephemeral client config files removed after the child exits. */
   cleanupFiles?: string[];
+  /**
+   * 控制台清屏模式：
+   * - `"full"`（默认）：清空可见区域与滚动历史（`$esc[2J$esc[3J$esc[H`）
+   * - `"none"`：保留前置状态输出与历史（用于云端坐席启动横幅）
+   */
+  clearScreen?: "full" | "none";
+  /**
+   * 云端坐席共享桥接守护进程交接参数：
+   * 启动子进程前向本机控制端口 POST `/update-child` 登记当前 PowerShell `$PID`，
+   * 子进程退出后在 `finally` 中自删脚本并 POST `/detach` 释放本窗口会话。
+   */
+  seatBridge?: WindowsSeatBridgeHandoffOptions;
 }
 
 export function encodeWindowsPowerShellScript(script: string): Uint8Array {
@@ -61,7 +79,7 @@ export async function writeWindowsHandoffScript(
  *
  * On Windows, interactive TUIs spawned directly by Bun can render but fail to
  * receive console input. The outer wrapper runs this script after Bun exits so
- * Claude/Codex inherit the terminal from PowerShell/CMD instead of from Bun.
+ * Claude/Codex/Agy inherit the terminal from PowerShell/CMD instead of from Bun.
  *
  * 脚本用 try/finally 保证无论子进程如何退出（含 Ctrl+C）都自删，避免含 token
  * 的临时脚本残留在 %TEMP%。清屏用 [char]27 而非 `e（PowerShell 5.1 不支持 `e）。
@@ -70,37 +88,121 @@ export function buildWindowsHandoffScript(options: WindowsHandoffScriptOptions):
   const [exe, ...args] = options.command;
   if (!exe) throw new Error("handoff command is empty");
 
+  const validUnset: string[] = [];
+  for (const key of options.unsetEnv ?? []) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    validUnset.push(key);
+  }
+
+  const validEnv: Array<[string, string]> = [];
+  for (const [key, value] of Object.entries(options.env ?? {})) {
+    if (value === undefined) continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    validEnv.push([key, String(value)]);
+  }
+
+  const relaunch = options.relaunchCommand ?? [];
+  const savedEnvKeys: string[] = [];
+  if (relaunch.length > 0 && (validUnset.length > 0 || validEnv.length > 0)) {
+    const seenLower = new Set<string>();
+    for (const key of [...validUnset, ...validEnv.map(([k]) => k)]) {
+      const lower = key.toLowerCase();
+      if (seenLower.has(lower)) continue;
+      seenLower.add(lower);
+      savedEnvKeys.push(key);
+    }
+  }
+
+  const seatBridge = options.seatBridge;
+  if (seatBridge) {
+    if (!Number.isInteger(seatBridge.controlPort) || seatBridge.controlPort <= 0 || seatBridge.controlPort > 65535) {
+      throw new Error("invalid seatBridge controlPort");
+    }
+    if (!seatBridge.bridgeSecret || !seatBridge.sessionId) {
+      throw new Error("seatBridge requires bridgeSecret and sessionId");
+    }
+  }
+
   const lines: string[] = [
     "$ErrorActionPreference = 'Stop'",
     "$scriptPath = $PSCommandPath",
   ];
 
-  for (const key of options.unsetEnv ?? []) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+  if (savedEnvKeys.length > 0) {
+    lines.push("$__takoSavedEnv = @{}");
+    for (const key of savedEnvKeys) {
+      lines.push(
+        `$__takoSavedEnv[${psSingleQuoted(key)}] = [System.Environment]::GetEnvironmentVariable(${psSingleQuoted(key)}, 'Process')`,
+      );
+    }
+  }
+
+  for (const key of validUnset) {
     lines.push(`Remove-Item -Path Env:${key} -ErrorAction SilentlyContinue`);
   }
 
-  for (const [key, value] of Object.entries(options.env ?? {})) {
-    if (value === undefined) continue;
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-    lines.push(`$env:${key} = ${psSingleQuoted(String(value))}`);
+  for (const [key, value] of validEnv) {
+    lines.push(`$env:${key} = ${psSingleQuoted(value)}`);
+  }
+
+  if (seatBridge) {
+    lines.push(
+      `$script:__takoSeatControlPort = ${seatBridge.controlPort}`,
+      `$script:__takoSeatBridgeSecret = ${psSingleQuoted(seatBridge.bridgeSecret)}`,
+      "function Invoke-TakoSeatControl([string]$Path, [string]$BodyJson, [int]$TimeoutMs) {",
+      "  try {",
+      '    $req = [System.Net.HttpWebRequest][System.Net.WebRequest]::Create(("http://127.0.0.1:" + $script:__takoSeatControlPort + $Path))',
+      "    $req.Method = 'POST'",
+      "    $req.Proxy = $null",
+      "    $req.KeepAlive = $false",
+      "    $req.Timeout = $TimeoutMs",
+      "    $req.ReadWriteTimeout = $TimeoutMs",
+      "    $req.ContentType = 'application/json'",
+      "    $req.Headers.Add('X-Tako-Bridge-Secret', $script:__takoSeatBridgeSecret)",
+      "    $bytes = [System.Text.Encoding]::UTF8.GetBytes($BodyJson)",
+      "    $req.ContentLength = $bytes.Length",
+      "    $stream = $req.GetRequestStream()",
+      "    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Close() }",
+      "    $resp = $req.GetResponse()",
+      "    try { } finally { $resp.Close() }",
+      "  } catch {}",
+      "}",
+    );
   }
 
   lines.push(
     "try { [Console]::InputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
     "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
     `Set-Location -LiteralPath ${psSingleQuoted(options.cwd)}`,
-    // ESC = [char]27，兼容 Windows 自带的 PowerShell 5.1（`e 是 7+ 才支持）
-    "$esc = [char]27",
-    "try { [Console]::Write(\"$esc[2J$esc[3J$esc[H\") } catch {}",
+  );
+
+  if (options.clearScreen !== "none") {
+    lines.push(
+      // ESC = [char]27，兼容 Windows 自带的 PowerShell 5.1（`e 是 7+ 才支持）
+      "$esc = [char]27",
+      'try { [Console]::Write("$esc[2J$esc[3J$esc[H") } catch {}',
+    );
+  }
+
+  lines.push(
     `$argv = ${psArray(args)}`,
     "$code = 0",
     "try {",
+  );
+
+  if (seatBridge) {
+    const updatePrefix = `{"session_id":${JSON.stringify(seatBridge.sessionId)},"child_pid":`;
+    lines.push(
+      `  Invoke-TakoSeatControl '/update-child' (${psSingleQuoted(updatePrefix)} + $PID + '}') 2000`,
+    );
+  }
+
+  lines.push(
     `  & ${psSingleQuoted(exe)} @argv`,
     "  $code = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }",
     "} finally {",
-    // 无论子进程正常退出 / 抛错 / Ctrl+C，都先删掉含 token 的临时脚本，
-    // 再（可选）重开 Tako。先删除是为了即使重开命令抛错也不残留 token。
+    // 无论子进程正常退出 / 抛错 / Ctrl+C，都先删掉含 token/secret 的临时脚本，
+    // 再通知共享桥解绑并（可选）重开 Tako。先删除是为了即使后续步骤抛错也不残留凭证。
     "  Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue",
   );
 
@@ -108,7 +210,26 @@ export function buildWindowsHandoffScript(options: WindowsHandoffScriptOptions):
     lines.push(`  Remove-Item -LiteralPath ${psSingleQuoted(path)} -Force -ErrorAction SilentlyContinue`);
   }
 
-  const relaunch = options.relaunchCommand ?? [];
+  if (seatBridge) {
+    const detachBody = JSON.stringify({
+      session_id: seatBridge.sessionId,
+      force_restore: false,
+      force_release: false,
+    });
+    lines.push(
+      `  Invoke-TakoSeatControl '/detach' ${psSingleQuoted(detachBody)} 5000`,
+      "  $script:__takoSeatBridgeSecret = $null",
+    );
+  }
+
+  if (savedEnvKeys.length > 0) {
+    lines.push(
+      "  foreach ($k in @($__takoSavedEnv.Keys)) {",
+      "    if ($null -eq $__takoSavedEnv[$k]) { Remove-Item -Path ('Env:' + $k) -ErrorAction SilentlyContinue } else { [System.Environment]::SetEnvironmentVariable($k, $__takoSavedEnv[$k], 'Process') }",
+      "  }",
+    );
+  }
+
   if (relaunch.length > 0) {
     const [relaunchExe, ...relaunchArgs] = relaunch;
     lines.push(

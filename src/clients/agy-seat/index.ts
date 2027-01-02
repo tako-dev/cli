@@ -222,6 +222,7 @@ export {
   type GatewayLeaseCheckResult,
 } from "./shared-bridge-lease";
 export {
+  armSharedBridgeHandoff,
   attachOrStartSharedBridge,
   detachSharedBridgeSession,
   runSharedBridgeDaemon,
