@@ -120,7 +120,7 @@ describe("Platform - Path handling", () => {
         },
       });
 
-      const proc = Bun.spawnSync(
+      const proc = Bun.spawn(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", handoffPath],
         {
           env: {
@@ -133,10 +133,13 @@ describe("Platform - Path handling", () => {
         },
       );
 
-      const stdout = new TextDecoder().decode(proc.stdout);
-      const stderr = new TextDecoder().decode(proc.stderr);
+      const [exitCode, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
       expect(stderr).toBe("");
-      expect(proc.exitCode).toBe(0);
+      expect(exitCode).toBe(0);
       expect(stdout).toContain("CHILD_ENV:1:1:UNSET");
       expect(stdout).toContain("RELAUNCH_ENV:http://orig-proxy.local:8080:orig-user-key:UNSET");
       expect(existsSync(handoffPath)).toBe(false);
@@ -160,5 +163,5 @@ describe("Platform - Path handling", () => {
       srv.close();
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 });
